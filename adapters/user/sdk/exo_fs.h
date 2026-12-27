@@ -121,6 +121,11 @@ struct exo_fs_msg {
     uint8_t  data[FS_MAX_CHUNK];
 };
 _Static_assert(sizeof(struct exo_fs_msg) <= ARCH_PAGE_SIZE, "filesystem message exceeds its frame");
+/* A listing is written into `data` as directory entries, so `data` must begin where one
+ * may: on a machine that insists on alignment a field put before it could otherwise make
+ * every listing a fault. */
+_Static_assert(offsetof(struct exo_fs_msg, data) % _Alignof(struct exo_fs_dir_entry) == 0,
+               "a filesystem message's data is not aligned for the entries of a listing");
 
 static inline int exo_fs_rpc(exo_task_t fs_tid, uint64_t scratch_vaddr,
                              uint32_t op, const char *name,

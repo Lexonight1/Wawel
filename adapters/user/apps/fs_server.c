@@ -273,7 +273,9 @@ static void handle_ls(struct fs_work *pkt, uint64_t uid, uint64_t gid) {
         pkt->status = -1;
         return;
     }
-    struct exo_fs_dir_entry *out = (struct exo_fs_dir_entry *)pkt->data;
+    /* The buffer is a page of the pool or a message's `data`, and both are aligned for an
+     * entry (exo_fs.h asserts the second). */
+    struct exo_fs_dir_entry *out = (void *)pkt->data;
     uint32_t count = 0;
     for (uint32_t i = 0; i < sb.file_count; i++) {
         if (!exofs_check_access(&sb.entries[i], uid, gid, 4))

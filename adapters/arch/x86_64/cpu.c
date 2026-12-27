@@ -60,6 +60,12 @@ bool arch_entropy_hardware(uint64_t *out) {
     return false;
 }
 
+/* A register's four bytes as text, lowest byte first: how CPUID spells the vendor and the
+ * brand. A byte at a time, because the text does not begin where a 32-bit number may. */
+static void put_register(char *text, uint32_t value) {
+    for (int i = 0; i < 4; i++) text[i] = (char)(value >> (8 * i));
+}
+
 void cpu_detect(struct cpu_info *info) {
     uint32_t eax, ebx, ecx, edx;
 
@@ -68,9 +74,9 @@ void cpu_detect(struct cpu_info *info) {
     cpuid(0, 0, &eax, &ebx, &ecx, &edx);
     info->max_basic_leaf = eax;
 
-    *(uint32_t *)&info->vendor[0] = ebx;
-    *(uint32_t *)&info->vendor[4] = edx;
-    *(uint32_t *)&info->vendor[8] = ecx;
+    put_register(&info->vendor[0], ebx);
+    put_register(&info->vendor[4], edx);
+    put_register(&info->vendor[8], ecx);
     info->vendor[12] = '\0';
 
     if (info->max_basic_leaf >= 1) {
@@ -94,10 +100,14 @@ void cpu_detect(struct cpu_info *info) {
     }
 
     if (info->max_ext_leaf >= 0x80000004u) {
-        uint32_t *brand_u32 = (uint32_t *)info->brand;
-        cpuid(0x80000002u, 0, &brand_u32[0], &brand_u32[1], &brand_u32[2], &brand_u32[3]);
-        cpuid(0x80000003u, 0, &brand_u32[4], &brand_u32[5], &brand_u32[6], &brand_u32[7]);
-        cpuid(0x80000004u, 0, &brand_u32[8], &brand_u32[9], &brand_u32[10], &brand_u32[11]);
+        for (uint32_t part = 0; part < 3; part++) {
+            cpuid(0x80000002u + part, 0, &eax, &ebx, &ecx, &edx);
+            char *text = &info->brand[part * 16];
+            put_register(text, eax);
+            put_register(text + 4, ebx);
+            put_register(text + 8, ecx);
+            put_register(text + 12, edx);
+        }
         info->brand[48] = '\0';
     }
 }

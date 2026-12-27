@@ -58,6 +58,9 @@ struct gpu_resource_flush { struct gpu_header header; struct gpu_rect rect; uint
 enum { GPU_REQUEST_OFFSET = 0, GPU_RESPONSE_OFFSET = 256 };
 _Static_assert(sizeof(struct gpu_attach_backing) <= GPU_RESPONSE_OFFSET, "the longest request fits");
 _Static_assert(GPU_RESPONSE_OFFSET + sizeof(struct gpu_header) <= VIRTIO_QUEUE_BUFFER_BYTES, "and its answer");
+VIRTIO_BUFFER_ALIGNED(struct gpu_attach_backing, GPU_REQUEST_OFFSET); /* the request of the strictest alignment */
+VIRTIO_BUFFER_ALIGNED(struct gpu_header, GPU_REQUEST_OFFSET);
+VIRTIO_BUFFER_ALIGNED(struct gpu_header, GPU_RESPONSE_OFFSET);
 
 struct virtio_gpu {
     struct virtio_queue control;
@@ -160,9 +163,9 @@ static inline uint32_t gpu_changed_row(struct virtio_gpu *gpu, const volatile ui
 
 /* A request of `size` bytes and kind `type`, cleared, in the queue frame. */
 static inline void *gpu_request(struct virtio_gpu *gpu, uint32_t type, uint32_t size) {
-    uint8_t *request = gpu->control.frame->buffers + GPU_REQUEST_OFFSET;
-    for (uint32_t i = 0; i < size; i++) request[i] = 0;
-    ((struct gpu_header *)request)->type = type;
+    struct gpu_header *request = virtio_queue_buffer(gpu->control.frame, GPU_REQUEST_OFFSET);
+    for (uint32_t i = 0; i < size; i++) ((uint8_t *)request)[i] = 0;
+    request->type = type;
     gpu->control.frame->desc[0].len = size;
     return request;
 }
@@ -224,7 +227,8 @@ static inline enum virtio_gpu_step virtio_gpu_step(struct virtio_gpu *gpu,
         }
     }
     /* An answer the device does not write is not an answer. */
-    ((struct gpu_header *)(gpu->control.frame->buffers + GPU_RESPONSE_OFFSET))->type = 0;
+    struct gpu_header *answer = virtio_queue_buffer(gpu->control.frame, GPU_RESPONSE_OFFSET);
+    answer->type = 0;
     gpu->busy = true;
     virtio_queue_offer(&gpu->control, 0);
     virtio_queue_notify(&gpu->control);
@@ -241,7 +245,7 @@ static inline enum virtio_gpu_result virtio_gpu_interrupt(struct virtio_gpu *gpu
         if (!gpu->busy || done.id != 0) return GPU_BROKEN;
         gpu->busy = false;
         const volatile struct gpu_header *answer =
-            (const volatile struct gpu_header *)(gpu->control.frame->buffers + GPU_RESPONSE_OFFSET);
+            virtio_queue_buffer(gpu->control.frame, GPU_RESPONSE_OFFSET);
         if (done.len < sizeof(*answer) || answer->type != GPU_RESP_OK_NODATA) return GPU_REFUSED;
         if (gpu->stage != GPU_DRAWING) gpu->stage++;
         result = GPU_DONE;

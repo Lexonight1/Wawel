@@ -1,4 +1,5 @@
 #include "smp.h"
+#include "acpi.h"
 #include "lapic.h"
 #include "cpu.h"
 #include "gdt.h"
@@ -32,48 +33,6 @@ struct __attribute__((packed)) ap_mailbox {
     uint64_t entry_fn;
     uint64_t pml4_phys;
     uint32_t cpu_idx;
-};
-
-struct __attribute__((packed)) acpi_rsdp {
-    char     signature[8];
-    uint8_t  checksum;
-    char     oem_id[6];
-    uint8_t  revision;
-    uint32_t rsdt_addr;
-    uint32_t length;
-    uint64_t xsdt_addr;
-    uint8_t  ext_checksum;
-    uint8_t  reserved[3];
-};
-
-struct __attribute__((packed)) acpi_sdt_hdr {
-    char     signature[4];
-    uint32_t length;
-    uint8_t  revision;
-    uint8_t  checksum;
-    char     oem_id[6];
-    char     oem_table_id[8];
-    uint32_t oem_revision;
-    uint32_t creator_id;
-    uint32_t creator_revision;
-};
-
-struct __attribute__((packed)) madt_hdr {
-    struct acpi_sdt_hdr hdr;
-    uint32_t lapic_addr;
-    uint32_t flags;
-};
-
-struct __attribute__((packed)) madt_entry_hdr {
-    uint8_t type;
-    uint8_t length;
-};
-
-struct __attribute__((packed)) madt_lapic {
-    struct madt_entry_hdr hdr;
-    uint8_t  acpi_proc_id;
-    uint8_t  apic_id;
-    uint32_t flags;
 };
 
 extern const uint8_t ap_trampoline_start[];
@@ -155,11 +114,10 @@ uint64_t arch_cpu_idle_stack_top(void) {
     return cpu_locals[cpu_idx].idle_stack_top;
 }
 
-static bool acpi_checksum_ok(const void *ptr, uint32_t len) {
-    const uint8_t *p = (const uint8_t *)ptr;
-    uint8_t sum = 0;
-    for (uint32_t i = 0; i < len; i++) sum = (uint8_t)(sum + p[i]);
-    return sum == 0;
+/* Where the kernel can read an ACPI table: in the first gigabyte, which is mapped at its
+ * own addresses. A table the firmware put higher is out of reach and is passed over. */
+const void *acpi_table_at(uint64_t address) {
+    return address && address < 0x40000000ULL ? (const void *)(uintptr_t)address : NULL;
 }
 
 static uint16_t read_ebda_segment(void) {
@@ -192,41 +150,6 @@ static const struct acpi_rsdp *find_rsdp(void) {
             r->signature[6] == 'R' && r->signature[7] == ' ' &&
             acpi_checksum_ok(r, 20)) {
             return r;
-        }
-    }
-    return NULL;
-}
-
-static const struct madt_hdr *find_madt(const struct acpi_rsdp *rsdp) {
-    if (!rsdp) return NULL;
-    if (rsdp->revision >= 2 && rsdp->xsdt_addr != 0 && rsdp->xsdt_addr < 0x40000000ULL) {
-        const struct acpi_sdt_hdr *xsdt = (const struct acpi_sdt_hdr *)(uintptr_t)rsdp->xsdt_addr;
-        if (acpi_checksum_ok(xsdt, xsdt->length)) {
-            uint32_t entries = (xsdt->length - (uint32_t)sizeof(*xsdt)) / 8U;
-            const uint64_t *ptrs = (const uint64_t *)((const uint8_t *)xsdt + sizeof(*xsdt));
-            for (uint32_t i = 0; i < entries; i++) {
-                const struct acpi_sdt_hdr *h = (const struct acpi_sdt_hdr *)(uintptr_t)ptrs[i];
-                if (h && h->signature[0] == 'A' && h->signature[1] == 'P' &&
-                    h->signature[2] == 'I' && h->signature[3] == 'C' &&
-                    acpi_checksum_ok(h, h->length)) {
-                    return (const struct madt_hdr *)h;
-                }
-            }
-        }
-    }
-    if (rsdp->rsdt_addr != 0 && rsdp->rsdt_addr < 0x40000000ULL) {
-        const struct acpi_sdt_hdr *rsdt = (const struct acpi_sdt_hdr *)(uintptr_t)rsdp->rsdt_addr;
-        if (acpi_checksum_ok(rsdt, rsdt->length)) {
-            uint32_t entries = (rsdt->length - (uint32_t)sizeof(*rsdt)) / 4U;
-            const uint32_t *ptrs = (const uint32_t *)((const uint8_t *)rsdt + sizeof(*rsdt));
-            for (uint32_t i = 0; i < entries; i++) {
-                const struct acpi_sdt_hdr *h = (const struct acpi_sdt_hdr *)(uintptr_t)ptrs[i];
-                if (h && h->signature[0] == 'A' && h->signature[1] == 'P' &&
-                    h->signature[2] == 'I' && h->signature[3] == 'C' &&
-                    acpi_checksum_ok(h, h->length)) {
-                    return (const struct madt_hdr *)h;
-                }
-            }
         }
     }
     return NULL;
@@ -266,7 +189,7 @@ void arch_smp_init(uint64_t bsp_idle_stack_top) {
     }
 
     const struct acpi_rsdp *rsdp = find_rsdp();
-    const struct madt_hdr *madt  = find_madt(rsdp);
+    const struct madt_hdr *madt  = acpi_find_madt(rsdp);
     uint64_t lapic_phys = 0xFEE00000ULL;
 
     if (madt) {

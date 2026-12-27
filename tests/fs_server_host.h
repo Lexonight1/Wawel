@@ -43,6 +43,7 @@ static _Alignas(4096) uint8_t pool[EXO_FS_POOL_SLOTS][ARCH_PAGE_SIZE];
 static struct user_block_req submitted[EXO_FS_POOL_SLOTS];
 static bool outstanding[EXO_FS_POOL_SLOTS];
 static bool fail_sync_write;
+static uint32_t last_sync_write_lba; /* where the worker's last blocking write went: a table's, after a write's data */
 static uint64_t power_budget = UINT64_MAX; /* sector writes left before power fails */
 static bool power_lost;
 static bool tear_on_power_loss;
@@ -79,6 +80,7 @@ static int64_t fake_disk_read(cap_id_t cap, uint32_t lba, uint8_t count, void *b
 }
 static int64_t fake_disk_write(cap_id_t cap, uint32_t lba, uint8_t count, const void *buf) {
     (void)cap;
+    last_sync_write_lba = lba;
     return fail_sync_write || !disk_write(lba, count, buf) ? EXO_DISK_EIO : 0;
 }
 static int64_t fake_block_submit(cap_id_t cap, const struct user_block_req *request) {
@@ -121,7 +123,7 @@ static enum routed_result request(uint32_t slot, uint32_t op, const char *name,
 }
 
 /* The same request on a backend without async block I/O: the worker blocks on each write. */
-static bool request_sync(uint32_t slot, uint32_t op, const char *name, const char *data) {
+static __attribute__((unused)) bool request_sync(uint32_t slot, uint32_t op, const char *name, const char *data) {
     struct exo_fs_desc desc = {.sequence = 1, .op = op, .status = -1,
                                .length = data ? (uint32_t)strlen(data) : 0};
     strcpy(desc.name, name);

@@ -12,7 +12,7 @@ include adapters/arch/$(ARCH)/arch.mk
 
 CFLAGS  = $(ARCH_CFLAGS) -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns \
           -nostdlib -fno-pic -fno-pie -fstack-protector-strong \
-          -Wall -Wextra -Os -MMD -MP \
+          -Wall -Wextra -Werror=cast-align -Wcast-align=strict -Os -MMD -MP \
           -Icore -Icore/cap -Icore/elf -Icore/mm -Icore/sched \
           -Iports -Iports/inbound -Iports/outbound \
           -Iadapters -Iadapters/arch/$(ARCH) \
@@ -57,7 +57,7 @@ print-user-toolchain:
 $(BUILD):
 	mkdir -p $(BUILD)
 
-.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-riscv-mmu test-riscv-memory-map test-fdt test-elf-loader test-tsc test-syscall-frame test-fs-ring test-console-ring test-ring-races test-fs-router-pool test-fs-server-async test-fs-power-loss test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-elf-loader fuzz-exofs-mount dev-image run-dev
+.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-riscv-mmu test-riscv-memory-map test-fdt test-elf-loader test-tsc test-acpi test-syscall-frame test-fs-ring test-console-ring test-ring-races test-fs-router-pool test-fs-server-async test-fs-power-loss test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-elf-loader fuzz-exofs-mount dev-image run-dev
 force_cflags:
 
 # Host tests: Linux programs built from the kernel's own sources.
@@ -187,6 +187,9 @@ test-fs-power-loss: | $(BUILD)
 test-tsc: | $(BUILD)
 	$(call host_test,tsc_test,tests/tsc_test.c)
 
+test-acpi: | $(BUILD)
+	$(call host_test,acpi_test,tests/acpi_test.c adapters/arch/x86_64/acpi.c)
+
 test-syscall-frame: | $(BUILD)
 	$(call host_test,syscall_frame_test,tests/syscall_frame_test.c)
 
@@ -286,12 +289,27 @@ check-unique-objects:
 DRIVER_OBJS = $(addprefix $(BUILD)/,$(addsuffix .o,$(ARCH_DRIVER_OBJS)))
 NM          = $(patsubst %objcopy,%nm,$(OBJCOPY))
 
+# A cast that raises alignment is refused (-Werror=cast-align -Wcast-align=strict in
+# CFLAGS): what it points at may not lie where the type must, and on a machine that
+# insists on alignment that is a fault at run time. The two flags only work in that
+# order. Written the other way round, the first asks for the strict check and the second,
+# which implies the plain one, puts it back: on a PC, where the plain check never fires,
+# the build then accepts every such cast without a word (found 2026-12-27 by trying it).
+# So the check is itself checked on every build: the compiler must refuse the probe, and
+# for that reason.
+.PHONY: check-cast-align
+check-cast-align:
+	@$(CC) $(filter-out -MMD -MP,$(CFLAGS)) -fsyntax-only tools/cast_align_probe.c 2>&1 | \
+		grep -q "error: cast increases required alignment" || { \
+		echo "ERROR: $(CC) accepts a cast that raises alignment (tools/cast_align_probe.c):"; \
+		echo "       the flags in CFLAGS do not do what they are there for"; exit 1; }
+
 .PHONY: check-driver-symbols
 check-driver-symbols: $(DRIVER_OBJS)
 	@python3 tools/check_driver_symbols.py $(NM) $(DRIVER_OBJS)
 
 # Order-only: the checks run on every build without forcing a relink.
-$(BUILD)/kernel.elf: $(KERNEL_OBJS) $(ASM_OBJS) $(ARCH_LINKER_SCRIPT) | check-unique-objects check-driver-symbols
+$(BUILD)/kernel.elf: $(KERNEL_OBJS) $(ASM_OBJS) $(ARCH_LINKER_SCRIPT) | check-unique-objects check-driver-symbols check-cast-align
 	$(LD) -z noexecstack -T $(ARCH_LINKER_SCRIPT) $(KERNEL_OBJS) $(ASM_OBJS) -o $@
 
 $(BUILD)/kernel.bin: $(BUILD)/kernel.elf Makefile

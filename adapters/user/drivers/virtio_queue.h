@@ -32,6 +32,24 @@ struct virtio_queue_frame {
 };
 _Static_assert(sizeof(struct virtio_queue_frame) == 4096, "the queue and its buffers are one frame");
 
+/* What a driver keeps in the buffers must sit where it may: the buffers begin on an
+ * 8-byte boundary of a frame, so a structure at an offset that is a multiple of its own
+ * alignment, and of no stricter alignment than 8, is aligned. A driver says so of each
+ * structure it puts there with VIRTIO_BUFFER_ALIGNED(), and reaches it through
+ * virtio_queue_buffer(), never by casting the bytes: on a machine that insists on
+ * alignment a structure in the wrong place is a fault, and the build refuses a cast that
+ * raises alignment (-Werror=cast-align). */
+#define VIRTIO_BUFFER_ALIGN 8U
+_Static_assert(offsetof(struct virtio_queue_frame, buffers) % VIRTIO_BUFFER_ALIGN == 0,
+               "the buffers do not begin where the drivers' structures may");
+#define VIRTIO_BUFFER_ALIGNED(type, offset) \
+    _Static_assert(_Alignof(type) <= VIRTIO_BUFFER_ALIGN && (offset) % _Alignof(type) == 0, \
+                   #type " would not be aligned at " #offset " in a queue's buffers")
+
+static inline void *virtio_queue_buffer(struct virtio_queue_frame *frame, uint32_t offset) {
+    return frame->buffers + offset;
+}
+
 struct virtio_queue {
     volatile uint32_t *registers;
     struct virtio_queue_frame *frame;

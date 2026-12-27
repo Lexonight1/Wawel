@@ -17,7 +17,7 @@ ARCH_CFLAGS = -m64 -mno-red-zone -mno-sse -mno-sse2 -mno-mmx -mcmodel=small \
 # split has no meaning beyond keeping the kernel binary byte for byte what it was.
 ARCH_TASK_OBJS    = mmu context
 ARCH_MACHINE_OBJS = cpu gdt idt pic pit tsc serial init memory_map boot_volume boot_tasks devices \
-                    machine_syscall smp ata_pio pci ahci ahci_dma
+                    machine_syscall acpi smp ata_pio pci ahci ahci_dma
 ARCH_ASM_OBJS     = trap ap_trampoline
 # The built-in Ring-3 drivers this machine boots with, from adapters/user/drivers.
 ARCH_DRIVER_OBJS  = init_task init_pc kbd_driver shell_loader ahci_probe

@@ -24,6 +24,7 @@ enum { INPUT_CONFIG_SELECT = REG_CONFIG, INPUT_CONFIG_SUBSEL = REG_CONFIG + 1,
 struct virtio_input_event { uint16_t type, code; uint32_t value; };
 _Static_assert(VIRTIO_QUEUE_SIZE * sizeof(struct virtio_input_event) <= VIRTIO_QUEUE_BUFFER_BYTES,
                "a buffer for every descriptor");
+VIRTIO_BUFFER_ALIGNED(struct virtio_input_event, 0); /* an array of them from the start */
 
 struct virtio_kbd {
     struct virtio_queue events;
@@ -104,8 +105,8 @@ static inline enum virtio_kbd_result virtio_kbd_serve(struct virtio_kbd *kbd,
     while (virtio_queue_take(&kbd->events, &done)) {
         if (done.id >= kbd->events.size) return VIRTIO_KBD_BROKEN;
         /* The buffer is memory the device can still write: each field is read once. */
-        const volatile struct virtio_input_event *event =
-            (const volatile struct virtio_input_event *)kbd->events.frame->buffers + done.id;
+        const volatile struct virtio_input_event *events = virtio_queue_buffer(kbd->events.frame, 0);
+        const volatile struct virtio_input_event *event = events + done.id;
         if (done.len >= sizeof(*event) &&
             virtio_kbd_event(kbd, event->type, event->code, event->value, ring)) typed = true;
         virtio_queue_offer(&kbd->events, (uint16_t)done.id);
