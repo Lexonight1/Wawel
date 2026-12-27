@@ -1,0 +1,287 @@
+# Wawel: a 64-bit capability exokernel
+
+Named for Wawel, the castle hill in Kraków.
+
+A minimal, freestanding 64-bit x86_64 exokernel built from scratch in C and NASM assembly (it also runs on 64-bit RISC-V; see "The Same System on 64-bit RISC-V" below), structured around **Hexagonal Architecture (Ports & Adapters)** enforced by hardware privilege rings. Physical memory frames, IRQs, I/O ports, MMIO regions, disk sectors, and task inspection are multiplexed through unforgeable, generation-tagged **capabilities**, while device drivers, name resolution (`ns.elf`), filesystems (`ExoFS`), and interactive user applications run isolated in Ring 3.
+
+---
+
+## Hexagonal Directory Structure
+
+```text
+├── core/                       # Pure policy & hardware-independent mechanisms
+│   ├── block/                  # Block backend registry & boot-disk selection
+│   ├── cap/                    # Generation-tagged capability table, rights, revocation & DMA pins
+│   ├── elf/                    # ELF64 validation and isolated address-space loader
+│   ├── exofs/                  # Filesystem format, validation, shard geometry and access policy
+│   ├── mm/                     # Physical frame bitmap allocator (PMM)
+│   ├── sched/                  # Preemptive round-robin scheduler, blocking states & zombie reaper
+│   └── smp/                    # Experimental per-core mailboxes
+├── ports/                      # Boundary contracts & hypercall ABI
+│   ├── inbound/                # INT 0x80 hypercall dispatchers (mem, cap/IPC, sync IPC, notify, io, async block)
+│   └── outbound/               # Hardware contracts (block.h, block_cq.h, smp.h, mmu.h, memory_map.h, console.h, exo_config.h)
+├── adapters/                   # Concrete hardware & Ring-3 implementations
+│   ├── arch/x86_64/            # CPU protections, GDT, IDT, PIC, PIT, SMP, MMU, PCI, ATA PIO, AHCI, trap.S
+│   ├── boot/                   # Two-stage BIOS MBR bootloader (stage1.asm, stage2.asm)
+│   └── user/
+│       ├── sdk/                # Ring-3 SDK headers (exo_user.h, exo_util.h, exo_ipc.h, exo_ns.h, exo_fs*.h)
+│       ├── drivers/            # Built-in Ring-3 tasks: init, the device drivers, the shell loader
+│       ├── shell/              # Interactive Ring-3 shell & ExoFS client
+│       └── apps/               # Standalone ELF64 programs (hello, spinner, pong, ns, fs_server, fs_router)
+├── kernel/                     # Composition root (main.c, console.c, stack_chk.c)
+├── tests/                      # Host unit tests, QEMU guest tests & guest test apps (see TESTING.md)
+├── tools/                      # Image builders (mkfs_exo.py, mkboot_image.py)
+└── Makefile                    # Shared build; adapters/arch/<arch>/arch.mk and linker.ld are the machine's
+```
+
+---
+
+## Architecture Highlights
+
+* **Hardware Protections (`adapters/arch/x86_64/`)**: Enables `EFER.NXE` (No-Execute), `CR4.SMEP`, `CR4.SMAP` (with explicit `STAC`/`CLAC` user-buffer access brackets), `CR0.WP`, and randomized stack canaries (`-fstack-protector-strong`) seeded via hardware `RDRAND` (fail-closed by default; override with `-DALLOW_WEAK_ENTROPY` for lab testing).
+* **Preemptive Multitasking & Fault Containment (`core/sched/`)**: Driven by 100 Hz PIT interrupts on the BSP, which sends reschedule IPIs to online APs. Per-task isolated `CR3` page tables, separate Ring-0 trap stacks, Ring-3 exception containment, and deferred task reclamation keep tasks safe as they move between CPUs.
+* **SMP Task Scheduling (`ports/outbound/smp.h`, `adapters/arch/x86_64/smp.c`)**: Discovers local APIC CPUs through ACPI, starts APs with INIT/SIPI, and schedules independent Ring-3 tasks across CPUs. A big-kernel lock serializes kernel trap/syscall handling; tasks communicate through capability IPC rather than shared-address-space threads. Systems without a local APIC continue on the BSP.
+* **Experimental Per-Core Mailboxes (`core/smp/mailbox.h`, built only with `-DEXO_MAILBOX_TEST`)**: Bounded inboxes and a dedicated IPI provide an initial inter-core messaging mechanism. Each source has one slot per target; a full or offline target is reported to the sender. A registered handler runs on the target without the big-kernel lock, so it must not touch state protected by that lock. Self-messages require polling with interrupts disabled. This is not yet a multikernel or a replacement for existing capability IPC.
+* **Zero-Copy Capability IPC & Name Service (`ports/inbound/syscall_ipc.c`, `adapters/user/apps/ns.c`)**: Tasks exchange shared `CAP_FRAME` buffers and one-shot `CAP_REPLY` capabilities via FIFO mailboxes. The kernel records sender task, UID and GID when each message is enqueued; the name service only accepts registrations and removals from the named service itself.
+* **Synchronous IPC (`ports/inbound/syscall_sync.c`)**: A task can create a `CAP_ENDPOINT` bound to itself, then explicitly delegate a copy to a client. `sys_ipc_sendrec` sends a kernel-staged 64-byte payload and blocks until a server receives it and responds with its one-shot synchronous reply capability. The kernel stamps task, UID and GID on requests and replies. `sys_ipc_receive` can select a sender or `EXO_IPC_ANY`; queued senders are FIFO. Wait chains are checked for cycles, and peer exit or reply-capability revocation wakes affected waiters with `EXO_IPC_EPIPE`. The API has no timeout, so a live server can still leave a caller waiting. Existing mailbox IPC and services are unchanged.
+* **Experimental Notifications and Mailbox Doorbells (`ports/inbound/syscall_notify.c`)**: A task can mint an event or mailbox doorbell bound to itself and delegate a write-only copy. Doorbell tokens coalesce in a kernel bitmap independent of the four capability-mailbox slots. Mailbox waits atomically check tokens and optionally queued capabilities; peer exit also produces a doorbell token. Selective capability waits wake if the expected peer exits. A task can have up to 32 live doorbell identities and 32 notification identities.
+* **Ring-3 Drivers & `ExoFS` (`adapters/user/drivers/`, `adapters/user/shell/`)**: `kbd_driver` handles `IRQ 1` in Ring 3 and writes keystrokes to a shared ring buffer; `shell_loader` loads `shell.elf`, completes a one-shot `CAP_REPLY` handshake, and delegates `CAP_DISK` (`LBA 137..392`) for persistent user-space filesystem operations.
+* **ExoFS Disk Formats**: Fresh images use `EXOFS002`, with a checksummed 512-byte superblock and 128-byte inode entries. Inodes are validated but do not have individual checksums. The formatter gives `.elf` files owner 0/mode `0644` and other initial files owner 1000/mode `0600`. New files receive their authenticated creator's UID/GID and mode `0600`. Legacy `EXOFS1` images mount read-only, with in-memory owner 0/mode `0444`; there is no upgrade utility yet. Metadata updates are not crash-atomic.
+* **Experimental Filesystem Router (`adapters/user/apps/fs_router.c`)**: The shell starts one Ring-3 router after the filesystem services. Each authorized worker shares a descriptor channel and 28 pre-mapped data pages with the router; coalesced mailbox doorbells wake idle peers. The router multiplexes requests, fans listings out across shards, and fails affected requests if a worker exits. The router stamps each request with the kernel-supplied UID/GID; direct filesystem IPC uses its own kernel-supplied credentials instead. Both paths enforce owner/group/other mode bits and filter directory listings. Unsharded images use one worker; opt-in sharded images route filenames to separate workers. MSI-enabled AHCI workers pipeline reads, but writes and metadata operations are ordering barriers; hardware I/O remains single-slot. Metadata updates are not crash-atomic.
+
+The temporary bootstrap shell starts as UID 0 and drops to UID 1000 after services are ready. Children inherit credentials; only UID 0 may change them or spawn under another UID. There is no login or user-management service, so applications launched by the shell normally share UID 1000 and are **not isolated from each other**. Root services are trusted. These checks do not encrypt the disk or protect against physical access. After dropping privileges, the shell can inspect only its own task and capabilities, and can terminate only tasks with its UID.
+
+`sys_cap_recv_identity` reports the sender task and the UID/GID captured at enqueue
+time; it does not trust fields in the request frame. An empty receive returns an
+invalid capability. Task IDs are not reused until reboot.
+
+Test commands are in [TESTING.md](TESTING.md).
+
+---
+
+## Disk & Virtual Memory Layout
+
+Defined centrally in `ports/outbound/exo_config.h`.
+
+### Raw Disk Image (`build/os.img`)
+
+| LBA Range | Sectors | Size | Component |
+| :--- | :--- | :--- | :--- |
+| `0` | 1 | 512 B | Stage 1 MBR Boot Sector (`stage1.bin`) |
+| `1 .. 8` | 8 | 4 KiB | Stage 2 Long-Mode Loader (`stage2.bin`) |
+| `9 .. 72` | 64 | 32 KiB | First 32 KiB of the exokernel binary |
+| `73 .. 136` | 64 | 32 KiB | Standalone Ring-3 Shell (`shell.elf`) |
+| `137 .. 392` | 256 | 128 KiB | `ExoFS` Partition (`readme.txt`, `hello.elf`, `spinner.elf`, `pong.elf`, `ns.elf`, user files) |
+| `393 ..` | Variable | Up to 480 KiB | Remaining exokernel binary sectors, when needed |
+
+`tools/mkboot_image.py` patches each image's Stage 2 header with the actual kernel sector count
+and a fresh random boot-volume ID. Stage 2 passes that ID and the first 16 bytes of the ExoFS
+superblock to the kernel; it halts if the BIOS cannot read the superblock. The existing ExoFS
+layout is unchanged. For a replacement image, `--boot-volume-id-from OLD_IMAGE` explicitly
+preserves an ID from an image with the new header; it does not copy guest data. Do not use
+the old and replacement images simultaneously: clones share an ID. Older boot images have
+no ID and are not modified automatically. The ID is not an authenticity guarantee.
+The kernel fingerprints the primary-master IDE disk and supported AHCI SATA disks before
+creating `CAP_DISK`. Exactly one must match; a missing ID, unreadable candidate, duplicate
+match or detected uninspectable device fails closed. Extra IDE devices, unsupported AHCI
+devices, NVMe and USB controllers are among the devices reported as uninspectable.
+Discovery is limited to legacy IDE and PCI at boot; it does not establish uniqueness against
+storage hidden from those probes or subsequently hot-plugged.
+Stage 2 loads the two kernel extents in up to 64-sector reads into low memory before copying
+them to 1 MiB. The kernel is limited to 512 KiB and may be rejected at boot if BIOS conventional
+memory or the EBDA leaves insufficient space. ExoFS and shell LBAs remain unchanged. Existing
+`dev-os.img` files are not updated automatically; preserve their filesystem data before rebuilding
+or replacing them, and do not install a larger kernel without the matching Stage 2 and tail.
+Newly generated images are at least 1 MiB so SeaBIOS can boot them through QEMU AHCI; existing
+smaller development images are not resized. Back up existing images and test any expansion on a copy.
+
+### Virtual Address Space (Per-Task `CR3`)
+
+| Virtual Address Range | Constant (`exo_config.h`) | Mapping / Purpose |
+| :--- | :--- | :--- |
+| `0x00000000` – `0x3FFFFFFF` | — | Kernel identity map (`1 GiB`, Supervisor-only, `NX` on data) |
+| `0x40000000`+ | `USER_CODE_BASE` | User ELF `PT_LOAD` segments (`.text` `R-X`, `.data`/`.bss` `RW- NX`) |
+| `0x50000000` – `0x50001000` | `USER_STACK_VADDR` | User Ring-3 stack (`4 KiB`, `RW- NX`) |
+| `0x60000000` | `USER_CONSOLE_RING_VADDR` | Console input ring, filled by the input driver (PS/2 keyboard on a PC; `CAP_FRAME`) |
+| `0x61000000` | `USER_LOADER_BUF_VADDR` | Shell loader's ELF staging buffer |
+| `0x70000000` | `USER_FS_BUF_VADDR` | `ExoFS` sector read/write scratch buffer |
+| `0x71000000` | `USER_SCRATCH_VADDR` | General Ring-3 scratch & IPC client buffer |
+| `0x72000000` | `USER_WORKER_VADDR` | Background worker scratch page (`spinner.elf`) |
+| `0x73000000` | `USER_IPC_VADDR` | IPC server incoming request page (`ns.elf`, `pong.elf`) |
+| `0x74000000` | `USER_FS_RING_VADDR` | Experimental router-to-filesystem shared channel |
+| `0x75000000` | `USER_FS_POOL_VADDR` | Router-to-worker shared data pages (28 pool slots per worker) |
+| `0x76000000` | `USER_BLOCK_CQ_VADDR` | Filesystem worker's block completion queue page |
+| `0x77000000` | `USER_VGA_MMIO_VADDR` | VGA text framebuffer (`0xB8000`, `CAP_MMIO`, uncached `PCD`/`PWT`) |
+
+---
+
+## Hypercall (`INT 0x80`) Reference
+
+Arguments follow the System V AMD64 ABI (`RAX` = syscall number, `RDI`, `RSI`, `RDX`, `R10` = arguments, `RAX` = return value).
+Disk read/write calls return 0 on success, -1 for invalid requests, and `EXO_DISK_EIO` (-5) for backend I/O errors; reads are limited to the 28-bit LBA range.
+
+| ID | Name | Arguments | Description |
+| :--- | :--- | :--- | :--- |
+| `0` | `SYS_PRINT` | `rdi = user_str` | Print NUL-terminated user string (`<= 512` B) to `COM1` |
+| `1` | `SYS_EXIT` | `rdi = exit_code` | Terminate current task and reclaim all capabilities |
+| `2` | `SYS_CAP_MINT` | `rdi = type, rsi = res, rdx = rights` | Mint a zero-scrubbed `CAP_FRAME`, `CAP_REPLY`, or own `CAP_ENDPOINT` |
+| `3` | `SYS_CAP_BIND` | `rdi = cap, rsi = vaddr, rdx = rights` | Map a `CAP_FRAME` or `CAP_MMIO` page into caller's `CR3` |
+| `4` | `SYS_CAP_REVOKE` | `rdi = cap_id` | Unmap and destroy a capability; revoking a synchronous reply wakes its caller |
+| `5` | `SYS_CAP_GRANT` | `rdi = cap, rsi = dest, rdx = rights` | Transfer ownership and attenuate rights |
+| `6` | `SYS_YIELD` | — | Voluntarily yield remaining CPU time slice |
+| `7` | `SYS_CAP_UNBIND` | `rdi = cap_id` | Unmap page from `CR3` without freeing physical frame |
+| `8` | `SYS_CAP_SEND` | `rdi = dest, rsi = cap, rdx = rights` | Deposit capability into mailbox (atomic grant+send if `rdx != 0`) |
+| `9` | `SYS_CAP_RECV` | `rdi = expected_cap (0 = any)` | FIFO pop from caller's mailbox (supports selective ID match) |
+| `10` | `SYS_IRQ_WAIT` | `rdi = irq_cap` | Return pending IRQ count for `CAP_IRQ` |
+| `11` | `SYS_PORT_IN8` | `rdi = irq_cap, rsi = port` | Read 1 byte from authorized I/O port (`0x60`/`0x64`) |
+| `12` | `SYS_CAP_DUP` | `rdi = cap, rsi = dest, rdx = rights` | Duplicate an eligible shared resource or endpoint capability |
+| `13` | `SYS_MEM_INFO` | — | Return free 4 KiB PMM frame count |
+| `14` | `SYS_DISK_READ` | `rdi = disk, rsi = lba, rdx = cnt, r10 = buf` | Read sectors through the selected boot disk backend |
+| `15` | `SYS_SPAWN_ELF` | `rdi = elf_buf, rsi = elf_size, rdx = name, r10 = name_len` | Copy an ELF64 image of at most 32 KiB into the kernel, validate it and spawn it in an isolated `CR3`, named by its first 15 printable characters |
+| `17` | `SYS_PS` | `rdi = inspect, rsi = buf, rdx = max` | List active tasks (`CAP_INSPECT` required) |
+| `18` | `SYS_CAPS` | `rdi = inspect, rsi = buf, rdx = max` | Inspect global or caller-owned capability table |
+| `19` | `SYS_GETPID` | — | Return caller's task ID (`exo_task_t`) |
+| `20` | `SYS_CAP_REPLY` | `rdi = reply, rsi = payload, rdx = rights` | Return capability via one-shot `CAP_REPLY`; `-11` means recipient mailbox full |
+| `21` | `SYS_KILL` | `rdi = inspect, rsi = target_tid` | Terminate target task and reclaim resources (`CAP_INSPECT`) |
+| `22` | `SYS_WRITE` | `rdi = fd (1), rsi = buf, rdx = len` | Atomic length-bounded console write (`<= 512` B) |
+| `23` | `SYS_DISK_WRITE` | `rdi = disk, rsi = lba, rdx = cnt, r10 = buf` | Write sectors to `ExoFS` partition (`LBA 137..392`) |
+| `24` | `SYS_CAP_RECV_FROM` | `rdi = expected_cap (0 = any)` | Like `SYS_CAP_RECV`; also returns the sender task in `rdx` |
+| `25` | `SYS_CAP_RECV_IDENTITY` | `rdi = expected_cap (0 = any)` | Like `SYS_CAP_RECV`; returns sender task in `rdx` and its UID/GID in `r8`/`r9` |
+| `26` | `SYS_SET_IDENTITY` | `rdi = uid, rsi = gid` | Change the caller's credentials (UID 0 only) |
+| `27` | `SYS_SPAWN_AS` | `rdi = elf_buf, rsi = elf_size, rdx = uid, r10 = gid` | Spawn an ELF64 under another UID/GID (UID 0 only) |
+| `28` | `SYS_TASK_ALIVE` | `rdi = tid` | Return 1 if the task is active, otherwise 0 |
+| `29` | `SYS_IPC_SENDREC` | `rdi = endpoint, rsi = message` | Send a staged request and block for its reply |
+| `30` | `SYS_IPC_RECEIVE` | `rdi = sender (0 = any), rsi = message` | Receive a request or block until one arrives |
+| `31` | `SYS_IPC_REPLY` | `rdi = reply_cap, rsi = message` | Reply once to the waiting caller without blocking |
+| `32` | `SYS_CAP_NOTIFY` | `rdi = notification_cap` | Latch a notification and wake its waiting owner |
+| `33` | `SYS_CAP_WAIT_ANY` | `rdi = cap_array, rsi = count, rdx = include_mailbox` | Wait for a notification or mailbox arrival |
+| `34` | `SYS_CAP_WAIT_FOR` | `rdi = expected_cap, rsi = peer_tid` | Wait for a specific mailbox capability or peer exit |
+| `35` | `SYS_DOORBELL_SEND` | `rdi = doorbell_cap` | Send a coalesced mailbox doorbell token |
+| `36` | `SYS_MAILBOX_TAKE_DOORBELLS` | — | Consume doorbell tokens and peer-exit bits |
+| `37` | `SYS_MAILBOX_WAIT` | `rdi = include_caps` | Wait for a doorbell, mailbox space, or optionally a capability |
+| `38` | `SYS_CAP_REPLY_VALIDATE` | `rdi = reply_cap, rsi = target_tid` | Check reply authority and expected recipient |
+| `42` | `SYS_BLOCK_BIND_CQ` | `rdi = disk, rsi = cq_page, rdx = doorbell` | Register the caller's block completion queue and doorbell |
+| `43` | `SYS_BLOCK_SUBMIT` | `rdi = disk, rsi = user_block_req` | Queue an asynchronous block request |
+
+IDs `39` (`SYS_SET_AFFINITY`, `EXO_BENCH` builds) and `40`–`41` (`SYS_PCI_CONFIG_READ`,
+`SYS_AHCI_PROBE_MMIO`, `EXO_AHCI_PROBE_TEST` builds) exist only in those builds.
+
+---
+
+## Building & Running
+
+### Prerequisites
+* `gcc` (x86_64 freestanding target support), `ld`, `objcopy`
+* `nasm`
+* `python3` (for `tools/mkfs_exo.py`, `tools/mkboot_image.py` and the QEMU tests)
+* `qemu-system-x86_64`
+
+### Build & Boot in QEMU
+```bash
+make clean && make run
+```
+*(To boot on CPUs or QEMU configurations without hardware `RDRAND`, pass `-DALLOW_WEAK_ENTROPY` in `CFLAGS`.)*
+
+Building `build/fs.img` or `build/os.img` regenerates those files; back up any guest data first.
+For a separate persistent development disk, run `make dev-image` once and `make run-dev` to boot `dev-os.img`. It starts with a fresh filesystem and survives `make clean`. Re-running `make dev-image` never overwrites it, but also does **not** install later kernel or program builds; back up guest data before manually replacing the image.
+
+---
+
+## The Same System on 64-bit RISC-V
+
+Everything above describes the PC. The same kernel, shell, filesystem services and programs also run on 64-bit RISC-V, on QEMU's `virt` machine with one to eight CPUs. Nothing under `core/`, `ports/` or `kernel/` is specific to either machine: the RISC-V machine is `adapters/arch/riscv64/` (C and GNU assembler), a device-tree reader (`adapters/devicetree/`) and virtio drivers (`adapters/virtio/`, `adapters/user/drivers/virtio_*`). It has run under QEMU only, and only under emulation (TCG).
+
+```bash
+make ARCH=riscv64          # builds into build/riscv64/: kernel.elf, which the firmware loads, and os.img
+make ARCH=riscv64 run      # boots it with the shell on this terminal
+```
+
+It needs `riscv64-linux-gnu-gcc` with its binutils and `qemu-system-riscv64`, which brings the firmware (OpenSBI); the tests also need `fdtput` from the `dtc` package.
+
+| | PC | RISC-V `virt` |
+| :--- | :--- | :--- |
+| Boot | two-stage BIOS loader on the disk | OpenSBI loads `kernel.elf`; the machine is described by a device tree |
+| Boot disk named by | a volume ID in the boot loader | `boot_vol=<32 hex digits>` in the kernel's arguments, matched against an identity sector on the disk |
+| Paging | four levels | Sv39 |
+| Syscall | `int 0x80` | `ecall` |
+| Disk | ATA PIO or AHCI, in the kernel | a virtio block device, in the kernel: interrupt-driven, up to 32 reads at the device |
+| Kernel console | COM1 | the machine's 16550, written by the kernel itself |
+| Keyboard | PS/2, a Ring-3 driver | a virtio keyboard, a Ring-3 driver; without one, the serial port's receiver |
+| Display | VGA text memory, written by the shell | a virtio GPU: a Ring-3 driver draws the shell's 80×25 text cells with an 8×16 font |
+| Interrupt controller | PIC and local APICs | PLIC, and the firmware for timer and cross-CPU interrupts |
+
+`make ARCH=riscv64 run` starts the machine with a disk and a serial console only. A keyboard and a display are devices to add (`-device virtio-keyboard-device -device virtio-gpu-device`), as the tests do: `tests/riscv_boot_qemu.py` boots the machine 56 times in about a minute, and the PC's test suites run on it unchanged with `ARCH=riscv64` in the environment, for example `ARCH=riscv64 python3 tests/fs_router_qemu.py --cpus 4 --normal-build`. `TESTING.md` lists them, and `CLAUDE.md` (known issues) says what the port is made of and what it lacks.
+
+The display driver's font is Spleen 8x16 by Frederic Cambus, under the BSD 2-Clause licence, whose text is kept with the glyphs in `adapters/user/drivers/font_8x16.h`.
+
+---
+
+## Interactive Shell (`shell.elf`) Commands
+
+| Command | Description |
+| :--- | :--- |
+| `help` | Display available shell commands |
+| `ls` | List files, byte sizes, and starting LBAs in `ExoFS` |
+| `cat <file>` | Read and print a file from `ExoFS` |
+| `touch <file>` | Create a new empty file on `ExoFS` |
+| `write <file> <text>` | Write text persistently to a file on `ExoFS` |
+| `rm <file>` | Remove a file entry from `ExoFS` |
+| `run <prog.elf>` | Load and run an ELF64 executable from `ExoFS` |
+| `bg <prog.elf>` | Spawn an ELF64 service in the background (e.g., `bg ns.elf`, `bg pong.elf`) |
+| `ipc <service\|tid> <msg>` | Send a zero-copy capability IPC message by service name or TID |
+| `kill <tid>` | Terminate a background task and reclaim its capabilities and `CR3` |
+| `ps` | List active tasks and states |
+| `caps` / `mycaps` | Inspect all system capabilities (`CAP_INSPECT`) or shell-owned capabilities |
+| `mem` | Display free physical 4 KiB frames and MiB available |
+| `alloc` | Mint, zero-verify, bind, write, and revoke a test `CAP_FRAME` |
+| `clear` | Clear the VGA text screen |
+| `exit` | Shut down the shell and signal `kbd_driver` to exit cleanly |
+
+## Experimental AHCI
+
+The kernel discovers AHCI over PCI, enables memory decoding and, for usable controllers,
+bus mastering. It maps validated 32-bit BAR5 registers into supervisor-only uncacheable
+memory and registers supported SATA disks as boot candidates. Boot discovery uses polled
+slot-0 DMA. After interrupt-controller initialization, a selected AHCI disk with MSI uses
+an interrupt-driven, single-slot FIFO; otherwise it remains polled. Writes complete only
+after `FLUSH CACHE EXT`. Build with `EXO_BLOCK_POLL_ONLY` to force polling. The boot log
+names the mode in use: `[BLOCK] Backend: ata-pio`, `ahci-polled`, `ahci-irq` or `ahci-ncq`
+(on RISC-V, `virtio-blk` or `virtio-blk-irq`).
+
+Interrupt-driven syscalls pin user frames where possible and use a per-port bounce frame
+for unaligned sector boundaries. Buffers without pinnable frame capabilities use temporary
+kernel staging pages, with read copy-out when the task resumes. The watchdog quarantines
+ports on errors or a 30-second command timeout. If the command engine cannot be stopped,
+the active request and its frames remain retained until the engine stops.
+
+`sys_block_bind_cq` registers one writable, page-aligned frame and a caller-owned mailbox
+doorbell per task. `sys_block_submit` accepts a `user_block_req` from
+`ports/outbound/block_cq.h`, checks disk rights and bounds, and pins up to eight sectors in
+one frame. Each accepted request reserves space in the 64-entry completion ring; consumers
+drain it after a doorbell, which can coalesce. A task may have at most 32 requests in flight
+(`BLOCK_PER_CQ_LIMIT`), and the kernel pool holds that quota for each of the 8 possible
+filesystem workers, so one worker cannot starve another. A full ring, a task at its quota
+or an exhausted pool returns `-EAGAIN`, and
+PIO or non-MSI AHCI returns `-ENOTSUP`. The CQ and DMA pins survive task exit until their
+requests finish or the port is safely quiesced. Writes complete after the flush; reads and
+writes are processed by a single-slot FIFO, not concurrently by the device.
+
+This is tested with QEMU, not physical hardware. Hot-plug and NCQ are not implemented.
+Port discovery records the supported NCQ depth, capped by both the HBA and drive, but uses
+only slot 0.
+
+AHCI test commands are in [TESTING.md](TESTING.md#ahci).
+
+---
+
+## Licence
+
+Copyright (c) 2026 David J. Siembab.
+
+This system is **source-available**, under the [PolyForm Noncommercial License 1.0.0](LICENSE). You may read, run, change and share it for any noncommercial purpose: study, research, hobby projects, and use by schools, charities, public research and government institutions are all permitted by its terms. It is not open source in the formal sense, because a commercial purpose is not permitted.
+
+**For a commercial licence**, write to the copyright holder through <https://github.com/Lexonight1>.
+
+Whoever passes the software on must pass on the terms and the `Required Notice:` line in [NOTICE](NOTICE) with it.
+
+One part is not under those terms: the glyphs of the display driver's font (`adapters/user/drivers/font_8x16.h`) are Spleen 8x16 by Frederic Cambus, under the BSD 2-Clause licence, whose text is kept in that file.

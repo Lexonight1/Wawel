@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import re
+import selectors
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from qemu_board import IMAGE, PC, QEMU, boot_options, cpu_options
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cpus", type=int, required=True)
+    parser.add_argument("--kvm", action="store_true")
+    parser.add_argument("--no-apic", action="store_true")
+    parser.add_argument("--boot-only", action="store_true")
+    parser.add_argument("--block-test", action="store_true")
+    parser.add_argument("--large-block-test", action="store_true")
+    parser.add_argument("--normal-build", action="store_true")
+    parser.add_argument("--mailbox-test", action="store_true")
+    parser.add_argument("--debug-log")
+    parser.add_argument("--icount", type=int, metavar="SHIFT",
+                        help="count the guest's time in instructions, 2^SHIFT ns each (TCG, one thread)")
+    parser.add_argument("--show-serial", action="store_true",
+                        help="copy the guest serial console to stderr as it arrives")
+    parser.add_argument("--image", default=IMAGE)
+    parser.add_argument("--ipc-sender-test", action="store_true")
+    parser.add_argument("--legacy-readonly", action="store_true")
+    parser.add_argument("--persist-test", choices=("write", "verify"))
+    parser.add_argument("--writable-image", action="store_true")
+    parser.add_argument("--invalid-disk", action="store_true")
+    parser.add_argument("--privacy-test", action="store_true")
+    parser.add_argument("--sync-ipc-test", action="store_true")
+    parser.add_argument("--sharded", action="store_true")
+    parser.add_argument("--shard-probe", action="store_true")
+    parser.add_argument("--notification-test", action="store_true")
+    parser.add_argument("--user-fault-test", action="store_true")
+    parser.add_argument("--time-test", action="store_true")
+    parser.add_argument("--pool-test", action="store_true")
+    parser.add_argument("--bench", action="store_true")
+    parser.add_argument("--ipc-bench", action="store_true")
+    parser.add_argument("--worker-crash-test", action="store_true")
+    parser.add_argument("--ahci", action="store_true")
+    parser.add_argument("--ahci-irq", action="store_true")
+    parser.add_argument("--ahci-no-ncq", action="store_true")
+    parser.add_argument("--ahci-staging-test", action="store_true")
+    parser.add_argument("--block-async-test", action="store_true")
+    parser.add_argument("--fs-async-test", action="store_true")
+    parser.add_argument("--ahci-write-error", action="store_true")
+    parser.add_argument("--ahci-syscall-error-test", action="store_true")
+    parser.add_argument("--ide-scratch", action="store_true")
+    parser.add_argument("--no-display", action="store_true",
+                        help="the shell is handed no display: on a PC the build is one with "
+                             "-DEXO_NO_DISPLAY_TEST, on RISC-V the machine is started without one")
+    args = parser.parse_args()
+    pc_only = [option for option in (
+        "kvm", "no_apic", "ahci", "ahci_irq", "ahci_no_ncq", "ahci_staging_test", "ahci_write_error",
+        "ahci_syscall_error_test", "ide_scratch", "block_test", "large_block_test", "block_async_test",
+        "legacy_readonly", "invalid_disk") if getattr(args, option)]
+    if pc_only and not PC:
+        parser.error("for the PC only: " + ", ".join("--" + option.replace("_", "-") for option in pc_only))
+    if args.ahci_irq and (not args.ahci or args.no_apic):
+        parser.error("--ahci-irq requires --ahci and an APIC")
+    if args.ahci_no_ncq and not args.ahci_irq:
+        parser.error("--ahci-no-ncq requires --ahci-irq")
+    if args.ide_scratch and not args.ahci:
+        parser.error("--ide-scratch requires --ahci")
+    if args.large_block_test and not args.block_test:
+        parser.error("--large-block-test requires --block-test")
+    if args.ahci_write_error and (not args.ahci or args.persist_test or args.writable_image or
+                                  args.large_block_test or args.boot_only or args.invalid_disk):
+        parser.error("--ahci-write-error requires --ahci and a small temporary writable image")
+    if args.ahci_write_error and os.path.getsize(args.image) > 16 * 1024 * 1024:
+        parser.error("--ahci-write-error requires an image no larger than 16 MiB")
+    if args.ahci_syscall_error_test and (not args.ahci_write_error or not args.block_test):
+        parser.error("--ahci-syscall-error-test requires --ahci-write-error and --block-test")
+
+    with tempfile.TemporaryDirectory(prefix="exo-router-test-") as directory:
+        if args.large_block_test:
+            image = os.path.join(directory, "large.img")
+            shutil.copyfile(args.image, image)
+            with open(image, "r+b") as target:
+                target.truncate((0x10000000 + 8) * 512)
+            args.image = image
+        if args.ahci_write_error:
+            image = os.path.join(directory, "fault.img")
+            shutil.copyfile(args.image, image)
+            with open(image, "rb") as source:
+                before_fault = source.read()
+            config = os.path.join(directory, "blkdebug.conf")
+            with open(config, "w", encoding="ascii") as target:
+                target.write('[inject-error]\nevent = "write_aio"\nerrno = "5"\nonce = "on"\n')
+            args.image = image
+        qmp_path = os.path.join(directory, "qmp.sock")
+        command = [
+            QEMU, "-smp", str(args.cpus),
+            "-display", "none", "-serial", "stdio", "-monitor", "none",
+            "-qmp", f"unix:{qmp_path},server=on,wait=off", "-no-reboot",
+        ]
+        snapshot = "off" if args.persist_test or args.writable_image or args.ahci_write_error else "on"
+        if not PC:
+            command += boot_options(args.image, snapshot, display=not args.no_display)
+        elif args.ahci:
+            disk_file = f"blkdebug:{config}:{args.image}" if args.ahci_write_error else args.image
+            error_mode = ",werror=report" if args.ahci_write_error else ""
+            command += ["-drive", f"id=boot,if=none,format=raw,file={disk_file},snapshot={snapshot}{error_mode}",
+                        "-device", "ich9-ahci,id=ahci",
+                        "-device", "ide-hd,drive=boot,bus=ahci.0,bootindex=1"]
+            if args.ide_scratch:
+                scratch = os.path.join(directory, "scratch.img")
+                with open(scratch, "wb") as target:
+                    target.truncate(1024 * 1024)
+                command += ["-drive", f"id=scratch,if=none,format=raw,file={scratch},snapshot=on",
+                            "-device", "ide-hd,drive=scratch,bus=ide.0,unit=0,bootindex=2"]
+        else:
+            command += ["-drive", f"format=raw,file={args.image},snapshot={snapshot}"]
+        command += cpu_options(args.kvm, apic=not args.no_apic)
+        if args.debug_log:
+            command += ["-d", "int,cpu_reset", "-D", args.debug_log]
+        if args.icount is not None:
+            command += ["-accel", "tcg,thread=single", "-icount", f"shift={args.icount}"]
+
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        output = bytearray()
+        try:
+            monitor = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            monitor.settimeout(10)
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    monitor.connect(qmp_path)
+                    break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError("QEMU monitor did not start")
+                    time.sleep(0.05)
+            stream = monitor.makefile("rwb", buffering=0)
+            json.loads(stream.readline())
+
+            def qmp(command_name, arguments=None):
+                request = {"execute": command_name}
+                if arguments is not None:
+                    request["arguments"] = arguments
+                stream.write(json.dumps(request).encode() + b"\n")
+                while True:
+                    reply = json.loads(stream.readline())
+                    if "error" in reply:
+                        raise RuntimeError(f"QMP error: {reply['error']}")
+                    if "return" in reply:
+                        return reply["return"]
+
+            qmp("qmp_capabilities")
+            selector = selectors.DefaultSelector()
+            selector.register(process.stdout, selectors.EVENT_READ)
+
+            def wait_for(needle, start=0, timeout=30):
+                deadline = time.monotonic() + timeout
+                while needle not in output[start:]:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or process.poll() is not None:
+                        raise RuntimeError(f"Timed out waiting for {needle!r}")
+                    if selector.select(min(remaining, 0.2)):
+                        data = os.read(process.stdout.fileno(), 4096)
+                        if not data:
+                            raise RuntimeError("QEMU serial output closed")
+                        output.extend(data)
+                        if args.show_serial:
+                            sys.stderr.buffer.write(data)
+                            sys.stderr.buffer.flush()
+
+            def finish_fault_test():
+                process.terminate()
+                process.wait(timeout=5)
+                with open(args.image, "rb") as source:
+                    if source.read() != before_fault:
+                        raise RuntimeError("Failed AHCI writes modified the disk")
+
+            if args.ahci_irq:
+                wait_for(b"[AHCI] Interrupt-driven DMA enabled.")
+                marker = b"[BLOCK] Backend: "
+                wait_for(marker)
+                name_start = output.index(marker) + len(marker)
+                wait_for(b"\n", name_start)
+                backend = output[name_start:output.index(b"\n", name_start)].strip().decode()
+                expected = "ahci-irq" if args.ahci_no_ncq else "ahci-ncq"
+                if backend != expected:
+                    raise RuntimeError(f"Block backend is {backend!r}, expected {expected!r}")
+                wait_for(b"[AHCI] IRQ completion observed.")
+
+            if args.ahci_syscall_error_test:
+                wait_for(b"[AHCI SYSCALL ERROR TEST] PASS")
+                if b"[AHCI] Command failed or timed out; port quarantined." not in output:
+                    raise RuntimeError("AHCI write error did not quarantine the port")
+                if b"[AHCI] Command engine stopped; DMA frames retained." not in output:
+                    raise RuntimeError("AHCI command engine did not stop after the error")
+                finish_fault_test()
+                print(f"AHCI syscall EIO quarantine passed ({args.cpus} CPU(s))")
+                return
+
+            if args.invalid_disk:
+                wait_for(b"ERROR: Filesystem services unavailable; refusing unprivileged shell.")
+                if b"Program not found: ns.elf" not in output or b"Router ready" in output:
+                    raise RuntimeError("Invalid disk was not rejected during bootstrap")
+                print(f"Invalid filesystem rejected ({args.cpus} CPU(s))")
+                return
+            wait_for(b"exo> ")
+            if args.block_async_test and b"[BLOCK ASYNC TEST] PASS" not in output:
+                raise RuntimeError("Async block completion test did not pass")
+            if args.ahci_staging_test and b"[AHCI STAGING TEST] PASS" not in output:
+                raise RuntimeError("AHCI staging test did not pass")
+            if args.worker_crash_test:
+                wait_for(b"[FS CRASH TEST] PASS")
+                if b"[fs_router.elf] ERROR: Filesystem worker unavailable." not in output:
+                    raise RuntimeError("Router did not report the failed worker")
+                print(f"Filesystem worker crash test passed ({args.cpus} CPU(s))")
+                return
+            if args.sync_ipc_test and not args.no_apic:
+                # A PC names each CPU as it comes up; the RISC-V machine counts them.
+                online = ([f"[SMP] CPU 0x{cpu:016X} online" for cpu in range(1, args.cpus)] if PC
+                          else [f"[SMP] CPUs online: 0x{args.cpus:016X}"])
+                for line in online:
+                    if line.encode() not in output:
+                        raise RuntimeError(f"the guest did not print {line!r}")
+            if args.privacy_test:
+                wait_for(b"[PRIVACY TEST] PASS", timeout=90)
+            if b"[fs_router.elf] Router ready; filesystem ring attached." not in output:
+                raise RuntimeError("Router did not start")
+            no_display = b"[shell.elf] No display on this machine; console output only." in output
+            if no_display != args.no_display:
+                raise RuntimeError("Shell came up without a display" if no_display else
+                                   "Shell did not report a machine without a display")
+            if args.mailbox_test and b"[MAILBOX TEST] PASS" not in output:
+                raise RuntimeError("Inter-core mailbox test did not pass")
+            if args.block_test and (b"[BLOCK TEST] PASS" not in output or
+                                    b"[BLOCK USER TEST] PASS" not in output):
+                raise RuntimeError("Block adapter test did not pass")
+            match = re.search(rb"Background Task (\d+) \(fs_router\.elf\)", output)
+            if not match:
+                raise RuntimeError("Router task ID missing")
+            router_tid = match.group(1).decode()
+            fs_match = re.search(rb"Background Task (\d+) \(fs_server\.elf\)", output)
+            if not fs_match:
+                raise RuntimeError("Filesystem task ID missing")
+            if args.sharded and len(re.findall(rb"Background Task \d+ \(fs_server\.elf\)", output)) != 2:
+                raise RuntimeError("Expected two filesystem workers")
+            if args.boot_only:
+                print(f"Filesystem router boot passed ({args.cpus} CPU(s))")
+                return
+
+            def run_shell(text, expected, routed=True, may_fault=False):
+                start = len(output)
+                keys = {" ": "spc", ".": "dot", "\n": "ret", "-": "minus",
+                        "_": "shift-minus"}
+                for char in text + "\n":
+                    key = keys.get(char, char)
+                    if args.icount is None:
+                        qmp("human-monitor-command", {"command-line": f"sendkey {key} 30"})
+                        time.sleep(0.04)
+                        continue
+                    # "sendkey" holds a key by a timer on the guest's clock, and under
+                    # instruction counting that clock stands still while the guest idles:
+                    # the next key then waits behind the first for seconds. Press and
+                    # release events have no timer.
+                    held = key.split("-")
+                    for down, names in ((True, held), (False, held[::-1])):
+                        qmp("input-send-event", {"events": [
+                            {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": name}}}
+                            for name in names]})
+                    time.sleep(0.01)
+                wait_for(b"exo> ", start)
+                result = bytes(output[start:])
+                if expected not in result:
+                    raise RuntimeError(f"{text!r} did not produce {expected!r}")
+                if routed and not args.normal_build and b"[fs_router.elf] Routed request." not in result:
+                    raise RuntimeError(f"{text!r} did not traverse the ring")
+                if b"KERNEL RING-0 EXCEPTION" in result or \
+                        (b"FAULT CONTAINMENT" in result and not may_fault):
+                    raise RuntimeError(f"{text!r} caused a fault")
+                return result
+
+            def run_program(name, marker, timeout=30, routed=True):
+                """Start a guest program and wait for its result line.
+
+                The shell prints its prompt again after a few yields, often before the
+                program has finished, so the result is awaited separately from the prompt.
+                Returns where the program's output starts."""
+                start = len(output)
+                run_shell(f"run {name}", b"Spawned Task", routed)
+                wait_for(marker, start, timeout)
+                return start
+
+            def start_service(name, ready, routed=True):
+                start = len(output)
+                run_shell(f"bg {name}", b"Background Task", routed)
+                wait_for(ready, start)
+
+            def print_tagged(start, tag):
+                """Print the guest's lines from `start` on that carry `tag`, from the tag on."""
+                for line in bytes(output[start:]).splitlines():
+                    if tag in line:
+                        print(line[line.index(tag):].decode())
+
+            if args.ahci_write_error:
+                result = run_shell("write readme.txt damaged",
+                                   b"ERROR: Failed to write file via fs_server.")
+                if b"[AHCI] Command failed or timed out; port quarantined." not in result:
+                    raise RuntimeError("AHCI write error did not quarantine the port")
+                if b"[AHCI] Command engine stopped; DMA frames retained." not in result:
+                    raise RuntimeError("AHCI command engine did not stop after the error")
+                run_shell("write readme.txt retry",
+                          b"ERROR: Failed to write file via fs_server.")
+                finish_fault_test()
+                print(f"AHCI write error quarantine passed ({args.cpus} CPU(s))")
+                return
+
+            caps = run_shell("caps", b"CAP_ID", routed=False)
+            disk_owners = re.findall(rb"0x[0-9A-F]{16}\s+(\d+)\s+DISK", caps)
+            if disk_owners:
+                raise RuntimeError(f"Unprivileged shell can inspect a disk capability: {disk_owners!r}")
+            run_shell("ls", b"ExoFS Files [via fs_server IPC]")
+            if args.legacy_readonly:
+                run_shell("cat readme.txt", b"Welcome to ExoFS!")
+                run_shell("touch legacy.txt", b"ERROR: Filesystem is read-only.")
+                run_shell("write readme.txt overwritten", b"ERROR: Filesystem is read-only.")
+                run_shell("rm readme.txt", b"ERROR: Filesystem is read-only.")
+                run_shell("cat readme.txt", b"Welcome to ExoFS!")
+                run_shell("run hello.elf", b"Spawned Task")
+                run_program("legacy_direct.elf", b"[LEGACY DIRECT TEST] PASS")
+                run_shell(f"kill {router_tid}", b"ERROR: Failed to kill Task", routed=False)
+                run_shell("ls", b"ExoFS Files [via fs_server IPC]")
+                print(f"Legacy read-only filesystem test passed ({args.cpus} CPU(s))")
+                return
+            if args.persist_test == "write":
+                run_shell("write persist.txt persisted", b"bytes to persist.txt")
+                if args.sharded:
+                    run_shell("write persist1.txt persisted too", b"bytes to persist1.txt")
+            elif args.persist_test == "verify":
+                run_shell("cat persist.txt", b"persisted")
+                if args.sharded:
+                    run_shell("cat persist1.txt", b"persisted too")
+            if args.ipc_sender_test:
+                run_program("ipc_sender.elf", b"[IPC SENDER TEST] PASS")
+            if args.sync_ipc_test:
+                start_service("sync_srv.elf", b"[SYNC SERVER] READY", routed=False)
+                run_program("sync_cli.elf", b"[SYNC IPC TEST] PASS", routed=False)
+            if args.user_fault_test:
+                # fault.elf writes to an address only the kernel has mapped.
+                start = len(output)
+                run_shell("run fault.elf", b"Spawned Task", routed=False, may_fault=True)
+                wait_for(b"Ring-3 hardware exception", start)
+                report = bytes(output[start:])
+                for expected in (b"[USER FAULT TEST] my name is fault.elf",
+                                 b"[USER FAULT TEST] about to fault",
+                                 b"[FAULT CONTAINMENT] Ring-3 Task", b"took exception",
+                                 b" at pc=0x", b" address=0x0000000000001000"):
+                    if expected not in report:
+                        raise RuntimeError(f"the fault report lacks {expected!r}")
+                if b"survived the fault" in output:
+                    raise RuntimeError("the faulting program kept running")
+                # The task is gone and everything else still works.
+                run_shell("ls", b"ExoFS Files [via fs_server IPC]")
+                run_shell("run hello.elf", b"Spawned Task")
+                print(f"User fault contained and reported ({args.cpus} CPU(s))")
+                return
+            if args.time_test:
+                # time.elf runs three copies of itself on turns it lends them, 3:2:1, and
+                # leaves a fourth that nobody lends anything.
+                start = run_program("time.elf", b"[TIME TEST] PASS", timeout=120)
+                counts = re.search(rb"\[TIME TEST\] counts (\d+):(\d+):(\d+)", bytes(output[start:]))
+                # The kernel names the task that can run and holds no time slice, once the
+                # machine has gone quiet.
+                wait_for(b"can run but holds no time slice", start)
+                stranded = re.search(rb"\[SCHED\] Task 0x([0-9A-Fa-f]+) \(time-stranded\) can run but "
+                                     rb"holds no time slice", bytes(output[start:]))
+                if not counts or not stranded:
+                    raise RuntimeError("the time test's counts or the stranded task's report are missing")
+                task = int(stranded.group(1), 16)
+                # The shell lists itself with the one slice it was given (at its prompt it is
+                # an ordinary user and is shown no other task; time.elf's workers read their
+                # own entries, with no slice), and the stranded task can be ended like any.
+                listing = run_shell("ps", b"shell.elf", routed=False)
+                if not re.search(rb"RUNNABLE\s+1\s+shell\.elf", listing):
+                    raise RuntimeError("ps does not show the time slice the shell holds")
+                run_shell(f"kill {task}", b"Terminated Task", routed=False)
+                run_shell("run hello.elf", b"Spawned Task")
+                shares = ":".join(group.decode() for group in counts.groups())
+                print(f"Time slices: lent turns counted {shares} for 3:2:1 ({args.cpus} CPU(s))")
+                return
+            if args.notification_test:
+                start_service("notify_srv.elf", b"[NOTIFY SERVER] READY")
+                run_program("notify_cli.elf", b"[NOTIFICATION TEST] PASS")
+            if args.shard_probe:
+                run_program("probe.elf", b"[SHARD DIRECT TEST] PASS")
+            if args.pool_test:
+                start = run_program("pool.elf", b"[FS POOL TEST] PASS")
+                if args.fs_async_test and b"[FS ASYNC TEST] 28 pending" not in output[start:]:
+                    raise RuntimeError("Filesystem worker did not pipeline 28 requests")
+            if args.bench:
+                run_shell("bg bench_probe.elf", b"Background Task", routed=False)
+                start = run_program("bench.elf", b"[BENCH] DONE", timeout=300)
+                print_tagged(start, b"[BENCH]")
+                return
+            if args.ipc_bench:
+                # The same program twice: the first copy serves, the second measures.
+                start_service("ipc_bench.elf", b"[IPC BENCH] server ready", routed=False)
+                start = run_program("ipc_bench.elf", b"[IPC BENCH] DONE", timeout=120,
+                                    routed=False)
+                print_tagged(start, b"[IPC BENCH]")
+                return
+            run_shell("touch route.txt", b"Created route.txt")
+            if args.sharded:
+                run_shell("write other.txt second shard", b"bytes to other.txt")
+                listing = run_shell("ls", b"route.txt")
+                if b"other.txt" not in listing:
+                    raise RuntimeError("Merged listing is missing the second shard")
+                run_shell("cat other.txt", b"second shard")
+            run_shell("write route.txt routed test", b"bytes to route.txt")
+            run_shell("cat route.txt", b"routed test")
+            run_shell("run hello.elf", b"Spawned Task")
+            run_shell("rm route.txt", b"Removed route.txt")
+            if args.sharded:
+                run_shell("rm other.txt", b"Removed other.txt")
+            run_shell("cat route.txt", b"File not found or unreadable: route.txt")
+            run_shell(f"kill {router_tid}", b"ERROR: Failed to kill Task", routed=False)
+            run_shell("ls", b"ExoFS Files [via fs_server IPC]")
+            for error in (b"FAULT CONTAINMENT", b"KERNEL RING-0 EXCEPTION",
+                          b"[fs_router.elf] ERROR:", b"[fs_server.elf] ERROR:"):
+                if error in output:
+                    raise RuntimeError(f"Unexpected failure in serial output: {error!r}")
+            run_shell("bg fs_router.elf",
+                      b"ERROR: Filesystem router is already running.",
+                      routed=False)
+            run_shell("ls", b"ExoFS Files [via fs_server IPC]")
+            for error in (b"FAULT CONTAINMENT", b"KERNEL RING-0 EXCEPTION",
+                          b"[fs_server.elf] ERROR:"):
+                if error in output:
+                    raise RuntimeError(f"Unexpected failure in serial output: {error!r}")
+            print(f"Filesystem router QEMU test passed ({args.cpus} CPU(s))")
+        except Exception:
+            print(output.decode(errors="replace"))
+            if args.debug_log and "qmp" in locals():
+                try:
+                    qmp("stop")
+                    for cpu in range(args.cpus):
+                        print(f"CPU {cpu}:\n" + qmp("human-monitor-command",
+                                                    {"command-line": "info registers",
+                                                     "cpu-index": cpu}))
+                except (OSError, RuntimeError):
+                    pass
+            raise
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,165 @@
+# LEXICON
+
+Shared names for this project. Use these terms in code, commits and discussion.
+
+## Kernel structure
+
+| Term | Meaning |
+| :--- | :--- |
+| **Core** | `core/`: hardware-independent policy and mechanisms. |
+| **Port** | An interface in `ports/`. *Inbound* = the syscall ABI user code calls; *outbound* = contracts core needs from hardware (`block.h`, `smp.h`, `mmu.h`, …). |
+| **Adapter** | A concrete implementation of a port: x86_64 arch code, the bootloader, or Ring-3 code. |
+| **Composition root** | `kernel/main.c`: wires adapters to core. The first delegations are the architecture's (see **Boot tasks**). |
+| **Kernel lock / BKL** | The one spinlock serializing all trap and syscall handling (`core/smp/kernel_lock.h`). A trap handler brackets its work with `exo_kernel_enter()` and `exo_kernel_leave()`. |
+| **Trap policy** | What happens after a trap, the same on every machine (`ports/inbound/trap_policy.c`, and `exo_syscall_enter()` for syscalls): the tick, a fault in a task, a fault in the kernel. The architecture only says which trap it was. |
+| **Hypercall / syscall** | An `INT 0x80` call; number in `RAX`, args in `RDI, RSI, RDX, R10`. |
+| **Syscall frame** | A task's saved registers as the syscall layer sees them: a number, arguments 0–3, a result and up to three extra results, read and written only through `ports/outbound/syscall_frame.h`. Which register each one is belongs to the architecture (`adapters/arch/x86_64/syscall_frame_arch.h` in the kernel, `user_syscall.h` beside it for Ring 3). |
+| **User-access window** | The stretch of kernel code between `arch_user_access_begin()` and `arch_user_access_end()` (`ports/outbound/user_access.h`), the only place the kernel may read or write a user page. x86: `STAC`/`CLAC` under SMAP. |
+| **Copy helpers** | `exo_copy_from_user()` / `exo_copy_to_user()` (`ports/inbound/syscall_internal.h`): the user-access window opened for one copy and nothing else. The way kernel code reads or writes a validated user buffer. |
+| **Address space / space** | A task's page tables, named by the physical address of their root table. Outside the x86 adapter the handle is called `space`; `pml4` and `CR3` are the x86 words for it. |
+| **Saved frame** | The address of a task's saved registers on its kernel stack (`task->saved_frame`), from which it resumes. |
+| **User ABI** | What a user program is on one architecture (`ports/outbound/user_abi.h`): `ARCH_USER_VADDR_MAX`, one past the highest user address, and `ARCH_ELF_MACHINE`, the ELF machine type the loader accepts. |
+| **RAM window** | `ARCH_RAM_BASE`..`ARCH_RAM_LIMIT` (`ports/outbound/memory_map.h`): the physical addresses the frame allocator manages, mapped for the kernel in every address space. x86: 1 MiB to 1 GiB, mapped at its own addresses. |
+| **Physical pointer** | `arch_phys_ptr(phys)` (`ports/outbound/memory_map.h`): the kernel's pointer to a physical address in the RAM window; `arch_ptr_phys()` is the way back. The only way shared code turns one into the other. |
+| **Memory map** | What the architecture tells the frame allocator through `arch_memory_next()`: regions that are usable RAM or must be left alone, later ones deciding where they overlap. On a PC it is built from the BIOS E820 table. |
+| **Boot tasks** | The tasks a machine starts with, created with their device capabilities by `arch_boot_tasks_start()`. On a PC: `kbd_driver` and `shell_loader`. |
+| **Console input ring** | The shared page (`struct console_ring`, `adapters/user/sdk/console_ring.h`, mapped at `USER_CONSOLE_RING_VADDR`) through which the machine's input driver passes typed bytes to the shell. It has one producer: on a PC the PS/2 keyboard driver; on the RISC-V machine the virtio keyboard driver if a keyboard is attached, otherwise the serial port's driver. |
+| **Key map** | `adapters/user/drivers/keymap.h`: from a key's number to the character it types on a US keyboard, with and without Shift. A PS/2 scan code (set 1) and a virtio keyboard's key code, which is Linux's, are the same number for these keys. |
+| **Display** | A screen the shell draws on besides the console. Optional: a machine without one hands none and the shell prints to the console only. On every machine it is text cells; on a PC they are the VGA text buffer, handed over as a `CAP_MMIO`, on the RISC-V machine a frame that the display driver draws from, handed over as a `CAP_FRAME` with a doorbell. |
+| **Text cells** | 80 columns by 25 rows of 16-bit cells, the character in the low byte and its colours in the high one, as a PC's VGA adapter has them (`adapters/user/sdk/text_cells.h`). What the shell writes to show text, whatever the display is. |
+| **Display driver** | The task that draws text cells on a display made of pixels: on the RISC-V machine the virtio GPU's driver. It shares the cells' frame with the shell and draws the rows that changed each time its doorbell rings. |
+| **Band** | The display driver's memory for pixels: one row of text, 640 by 16 pixels, ten frames. It is the whole backing of the device's picture; a changed row is drawn there and transferred to its place. |
+| **Machine syscall** | A syscall that exists for one machine's devices (`SYS_PORT_IN8`), handled in the adapter by `arch_dispatch_machine_syscall()`. |
+| **Dispatcher** | A per-family `exo_dispatch_*` function. It claims a syscall number or returns `false` so the next one is tried. |
+
+## Machines other than the PC
+
+| Term | Meaning |
+| :--- | :--- |
+| **Hart** | A RISC-V hardware thread: what the kernel calls a CPU. The firmware names each by a hart ID. |
+| **SBI** | The Supervisor Binary Interface: the calls a RISC-V kernel makes into the firmware below it (OpenSBI under QEMU), with `ecall`: for the timer, for starting and interrupting other CPUs, and for the console only on a machine whose device tree names no serial port the kernel can write itself. |
+| **Device tree** | The description of the machine that the firmware hands the kernel on RISC-V and ARM, as one block of bytes (a flattened device tree, FDT). `adapters/devicetree/fdt.c` reads it. |
+| **Boot arguments** | The text in the device tree's `/chosen/bootargs`, which QEMU fills from `-append`. `boot_vol=<32 hex digits>` in it names the disk to boot from. |
+| **Identity sector** | Sector 1 of a disk for a machine whose firmware loads the kernel: the magic `EXOVOLID` and a 16-byte ID, outside the filesystem. It is to such a disk what the Stage 2 header's volume ID is to a PC's: how the kernel knows the disk it was told to boot from, without reading a filesystem. |
+| **Virtio transport** | The registers through which a virtio device is driven. The RISC-V machine's are memory-mapped ("virtio,mmio" in the device tree, eight slots on QEMU's `virt`); the kernel drives the one of VIRTIO 1.0 and later, not the legacy one QEMU defaults to. |
+| **Virtqueue** | The memory a virtio device and its driver share: a table of descriptors, each naming a buffer, a ring in which the driver offers chains of them and a ring in which the device hands them back. The disk has one, of up to 256 descriptors. |
+| **Slot** (virtio disk) | One request that is with the device: a chain of a header, the data in up to nine pieces and a status byte. The head of a slot's chain is the slot's number, which is what the device hands back. Up to 32, an eighth of the queue's size. |
+| **Init** | The first task, and the only one the kernel starts (`adapters/user/drivers/init_task.c`). It is handed the machine (`CAP_DEVICES`, the boot disk, the right to inspect tasks), decides which device is the console's input and which the display, starts the drivers and the shell loader, and then sleeps for good. |
+| **Device list** | What the kernel says about the machine's devices for tasks: each one's kind, the page of its registers and its interrupt line (`ports/outbound/devices.h`). Init reads it with `SYS_DEVICES`; the holder of `CAP_DEVICES` can get a capability for what is on it and for nothing else. |
+| **Lent frame** | A frame init mints for a driver task's virtio device and keeps for good: the device writes into it until it is reset, so it must never be given to anyone else, even after the driver is gone. |
+| **Boot hart** | The hart the firmware enters the kernel on. It is CPU 0 whatever its hart ID, and the only one the timer and the devices interrupt. |
+| **Software interrupt** | On RISC-V, the interrupt one CPU raises on another through the firmware. One bit carries every reason, so the sender leaves the reason in the target's `ipi_reasons` first. |
+| **PLIC** | The RISC-V machine's interrupt controller for devices (Platform-Level Interrupt Controller). An interrupt is claimed when taken and completed when served; a line that is claimed and not completed cannot interrupt again. |
+| **Held-back line** | A device's interrupt line between firing and its driver's `SYS_IRQ_DONE`: the kernel has told the driver and left the interrupt claimed, because the line stays raised until the device is served and the driver is a task. |
+| **Compiler support** | `kernel/compiler_support.c`: the functions GCC calls without being asked (`memset()`, `memcpy()`, `__ctzdi2()`), linked into the kernel and into every Ring-3 program of an architecture that needs them. |
+| **Not yet** | `adapters/arch/<arch>/not_yet.c` in a port under way: the port functions still missing, each of which stops the boot and names itself. The RISC-V port's was deleted when the last one was written. |
+
+## Randomness
+
+| Term | Meaning |
+| :--- | :--- |
+| **Entropy pool** | 128 bits in the kernel (`kernel/stack_chk.c`) that everything random at boot is folded into. It never leaves the kernel. |
+| **Keyed function** | SipHash-2-4 under the entropy pool as its key: what turns a running count into the values the kernel hands out, so that a value gives away neither the pool nor another value. |
+| **`SYS_ENTROPY`** | The syscall that returns 64 such bits. A Ring-3 program's stack canary comes from it on every architecture. |
+
+## Tasks
+
+| Term | Meaning |
+| :--- | :--- |
+| **Task** | A schedulable Ring-3 context with its own address space; ID `exo_task_t`, never reused before reboot. At most 16 live. |
+| **Built-in driver** | Ring-3 code linked into the kernel image (`.user_text` at `0x40000000`): `kbd_driver`, `shell_loader`, `ahci_probe`. |
+| **Standalone program** | A separate ELF64 (`shell.elf`, `apps/*.elf`) loaded by `SYS_SPAWN_ELF` / `SYS_SPAWN_AS`. |
+| **Zombie** | A task that has exited or been killed but whose resources are not yet reclaimed. The reaper frees it once it is off every CPU. |
+| **Blocked I/O** | `TASK_BLOCK_IO`: a task waiting on an interrupt-driven block request, resumed through a continuation keyed by `io_generation`. |
+| **UID / GID** | Task credentials, stamped by the kernel on IPC. UID 0 is root; the shell drops to 1000. |
+
+## CPU time
+
+| Term | Meaning |
+| :--- | :--- |
+| **Time slice** | One of the 32 parts (`EXO_TIME_SLICES`) the machine's CPU time is divided into, held through a `CAP_TIME_SLICE`. Its holder has one turn in every round. Free when its capability is gone: revoked, or its holder has exited. |
+| **Holder** | The task that owns a slice's capability. A slice has one holder: the capability is granted on, never duplicated. |
+| **Round** | The held slices in the vector's order, which every CPU walks. A slice whose holder cannot run now is passed over at once. |
+| **Turn** | What a holder gets when a CPU's walk reaches its slice: the CPU, until that CPU next goes through the scheduler (the tick, 10 ms, at the latest). |
+| **Share** | The part of the turns a task has: slices held over slices held by all tasks that want to run. With several CPUs it only matters when more tasks want to run than there are CPUs. |
+| **Time pool** | `CAP_TIME_POOL`: the right to take a slice nobody holds (`SYS_TIME_SLICE`). One capability, never duplicated; the kernel hands it to init, which passes it on to the shell. Whoever holds it decides who gets CPU time. |
+| **Directed yield** | `SYS_YIELD_TO`: the caller gives the rest of its turn to a task it names. The round does not move, so nobody gains a turn. |
+| **Lent turn** | The time a task runs on after a directed yield to it. A task that holds no slice runs on lent turns only. |
+| **Stranded task** | A task that can run, holds no slice, and has nobody awake to lend it a turn. The kernel names it on the console when the machine goes quiet (`[SCHED] Task ... can run but holds no time slice`). It is what a spawner that forgot to give its child a slice looks like. |
+
+## Capabilities
+
+| Term | Meaning |
+| :--- | :--- |
+| **Capability (cap)** | A kernel table entry granting a task rights over one resource. User code holds only its `cap_id_t`. |
+| **Cap ID** | `(generation << 10) \| slot`; `0` is `EXO_INVALID_CAP`. |
+| **Generation (capability)** | Per-slot 47-bit counter bumped on revoke, so stale IDs fail lookup. Starts at 1 and skips 0 when it wraps. With the 16-bit slot index it forms the 64-bit `cap_id_t`. |
+| **Rights** | `READ`, `WRITE`, `EXEC`, `GRANT` bits. Can only be attenuated when passed on. |
+| **Mint** | Create a new capability. |
+| **Grant** | Transfer ownership of a capability (with attenuated rights). |
+| **Dup** | Create a second capability to the same shared resource for another task. |
+| **Revoke** | Destroy a capability; unmaps it and frees the frame when no reference remains. |
+| **Bind / Unbind** | Map / unmap a `CAP_FRAME` or `CAP_MMIO` page into a task's address space. |
+| **Delegate** | General word for handing authority to another task (grant, dup or send). |
+| **DMA pin** | `CAP_DMA_PIN`: a kernel-owned reference keeping a frame alive while a device may access it. |
+| Cap types | `CAP_FRAME`, `CAP_MMIO`, `CAP_IRQ`, `CAP_DISK`, `CAP_INSPECT`, `CAP_REPLY`, `CAP_ENDPOINT`, `CAP_SYNC_REPLY`, `CAP_NOTIFICATION`, `CAP_DOORBELL`, `CAP_DMA_PIN`, `CAP_DEVICES`, `CAP_TIME_SLICE`, `CAP_TIME_POOL`; test-only `CAP_PCI_CONFIG`. |
+
+## IPC
+
+| Term | Meaning |
+| :--- | :--- |
+| **Mailbox** | Per-task FIFO of capability IDs (`SYS_CAP_SEND` / `SYS_CAP_RECV`), stamped with the sender's task, UID and GID. |
+| **Reply capability** | `CAP_REPLY`: a one-shot return channel bound to its creator, used by mailbox IPC. |
+| **Endpoint** | `CAP_ENDPOINT`: send authority to a server for synchronous IPC. |
+| **Sync IPC** | `sendrec` / `receive` / `reply`: a 64-byte kernel-staged message. The caller blocks until a `CAP_SYNC_REPLY` answers it. |
+| **Notification** | `CAP_NOTIFICATION`: sticky event bit latched by `SYS_CAP_NOTIFY`, waited on with `SYS_CAP_WAIT_ANY`. |
+| **Doorbell** | `CAP_DOORBELL`: a coalescing wake-up token for a task's mailbox, separate from the mailbox slots. |
+| **Peer-exit bit** | Doorbell-word bit telling a waiter that a peer task exited. |
+| **Core mailbox** | Experimental per-CPU message slot delivered by IPI (`core/smp/mailbox`). Not task IPC. Compiled only with `-DEXO_MAILBOX_TEST`: nothing else uses it yet. |
+| **Name service (ns)** | `ns.elf`: maps service names to task IDs. |
+
+## Storage
+
+| Term | Meaning |
+| :--- | :--- |
+| **Block port** | `ports/outbound/block.h`: `struct block_ops` implemented by each disk backend. |
+| **Backend** | A block-port implementation: **ATA PIO** (legacy IDE) or **AHCI** (SATA over PCI, DMA). |
+| **Candidate** | A disk found at boot that might be the boot disk. |
+| **Boot volume ID** | The ID Stage 2 carries in its header and leaves in `boot_info`; `mkboot_image.py` writes it, taking the filesystem's volume ID if there is one and a random ID otherwise. On a PC the boot disk is the single candidate whose Stage 2 has it. |
+| **Volume ID** | Optional 16-byte identity in an `EXOFS003` superblock (`volume_id`), written by `mkfs_exo.py --volume-id`. Not read by anything yet. |
+| **Boot disk check** | The architecture's answer to "is this candidate the disk the kernel was booted from?" (`arch_boot_disk_check()`): match, other, or unreadable. The block layer decides what to do with the answers. |
+| **Uninspectable device** | Storage the kernel detects but cannot fingerprint (NVMe, USB, ATAPI, …). Its presence fails boot closed. |
+| **Sync I/O** | `block_sync_io`: blocking transfer, called without the kernel lock. |
+| **IRQ I/O** | Interrupt-driven AHCI transfer with MSI; the task blocks and is resumed on completion. |
+| **Async block I/O / CQ** | `SYS_BLOCK_SUBMIT` with a user-bound 64-entry completion queue page and a doorbell (`block_cq.h`). |
+| **Per-CQ quota** | `BLOCK_PER_CQ_LIMIT` (32): the most requests one completion queue may have in flight. |
+| **Kernel clock** | Monotonic microseconds from the calibrated TSC (`arch_clock_us()`). Runs with interrupts off; used to bound hardware waits by time. Not the tick. |
+| **Tick** | 1/`EXO_TICK_HZ` second (10 ms): the unit of `SYS_TICKS`, which is read from the kernel clock, and the period of the PIT interrupt that drives time slices. `exo_deadline_ms()` turns milliseconds into a tick deadline. |
+| **Backend name** | Mode of the selected disk backend, printed at boot. On the PC: `ata-pio`, `ahci-polled`, `ahci-irq` (interrupt-driven, one command at a time) or `ahci-ncq` (interrupt-driven, reads queued). On a machine with a virtio disk: `virtio-blk` (polled) or `virtio-blk-irq` (interrupt-driven, reads queued). |
+| **NCQ tag** | Command slot number of a queued AHCI read (`READ FPDMA QUEUED`); one request per tag, up to the depth the drive reports in `IDENTIFY`. |
+| **Bounce frame** | Per-port kernel frame for sector ranges that are not aligned to a user page. |
+| **Staging page** | Temporary kernel page used when a user buffer has no pinnable frame capability. |
+| **Quarantine** | AHCI port disabled after an error or a 30 s watchdog timeout. |
+| **ExoFS** | The project filesystem in LBA 137..392. `EXOFS003` (v3: checksummed superblock, 128-byte inodes, ownership/modes, crash-atomic table commits) is the writable format; `EXOFS002` (v2) and `EXOFS1` (v1) mount read-only. |
+| **Table copy** | One of a shard's two on-disk copies of its inode table in `EXOFS003`: a header sector, then the inode sectors. |
+| **Generation (table)** | Counter in a table copy's header. The valid copy with the highest generation is the **live** one; a commit writes generation + 1 over the other. |
+| **Commit** | Writing a shard's complete new table as the next generation (`commit_directory()`). The only way ExoFS metadata changes on disk. |
+| **Shard** | A partition of ExoFS served by its own worker. Filenames are routed to shards by hash. |
+| **Worker** | An `fs_server.elf` instance serving one shard. |
+| **Router** | `fs_router.elf`: multiplexes client requests to workers over a channel. |
+| **Channel / pool** | Shared page with request/reply rings (`exo_fs_ring.h`), plus 28 pre-mapped data pages (pool slots). |
+
+## Build & test
+
+| Term | Meaning |
+| :--- | :--- |
+| **Normal build** | `make build/os.img` with no `EXTRA_CFLAGS`. |
+| **Build directory** | `$(BUILD)` in the Makefile: `build/` for the PC, `build/<arch>/` for any other architecture. |
+| **Test build** | Built with an `EXO_*_TEST` flag. Must be followed by a normal build. |
+| **Host test** | A C unit test compiled for Linux (`make test-*`). |
+| **Sanitized host test** | The same host test built with AddressSanitizer and UndefinedBehaviorSanitizer (`make test-* SANITIZE=1`). The first report ends it. |
+| **Fuzz target** | A file `tests/fuzz/<name>_fuzz.c` that hands generated bytes to one piece of kernel or SDK code and checks what comes back (`make fuzz-*`, clang's libFuzzer with both sanitizers). |
+| **Seed** | A valid input a fuzz run starts from. Each fuzz target writes its own when built with `-DFUZZ_SEED`. |
+| **Broken version** | A copy of the code under test with one check removed, made in a scratch directory to see whether a test or fuzz target notices. Never committed. |
+| **QEMU test** | A `tests/*_qemu.py` script that boots the image and checks serial-log markers. |
+| **Dev image** | `dev-os.img`: persistent disk for manual use, never overwritten by `make`. |

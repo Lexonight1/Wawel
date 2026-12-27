@@ -1,0 +1,15 @@
+build/
+benchmark-results/
+*.o
+*.bin
+*.elf
+*.img
+serial.log
+__pycache__/
+*.pyc
+benchmark.log
+*_code.txt
+Archive.tar.gz
+reference/papers/
+.ruff_cache/
+.claude/

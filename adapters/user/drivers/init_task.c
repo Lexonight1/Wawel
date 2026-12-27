@@ -1,0 +1,235 @@
+#include <stdbool.h>
+#include "init_task.h"
+#include "shell_loader.h"
+#include "user/sdk/exo_user.h"
+#include "exo_config.h"
+
+/* The first task. The kernel starts it alone, with one time slice to run on, and hands it
+ * the machine: the right to the machine's devices (CAP_DEVICES), the time slices nobody
+ * holds (CAP_TIME_POOL), the boot disk, and the right to inspect tasks. It decides what
+ * the kernel used to decide while booting:
+ *
+ *   which device the console is typed on: a keyboard if the machine has one, as on a PC,
+ *   and otherwise its serial port. The console input ring has one producer;
+ *   what the display is: a PC's text cells as they are, or cells that a driver task
+ *   draws, with the doorbell that tells that driver;
+ *   which driver is started for which device, and what each is handed;
+ *   who gets CPU time: one slice for each task it starts, and the rest, with the right
+ *   to hand them out, for whoever starts the programs;
+ *   that the shell loader gets the disk, the ring's other end, the display, the time
+ *   slices and the right to inspect tasks, in that order, which it passes on to the shell.
+ *
+ * Then it sleeps, for good. It must not end: the frames it lends to drivers whose devices
+ * write into memory are its own, and a device goes on writing until it is reset, whatever
+ * becomes of its driver. */
+#define PROBE_VADDR  USER_SCRATCH_VADDR /* where a device's registers are looked at */
+#define MAX_DEVICES  16
+#define HANDOVER_TIMEOUT_MS 5000U       /* for a task to take what it is sent, or to answer */
+
+/* Sleep for good, giving back whatever is sent here: nothing to do, and nothing to poll. */
+static __attribute__((noreturn)) void park(void) {
+    for (;;) {
+        sys_mailbox_take_doorbells();
+        for (cap_id_t sent; (sent = sys_cap_recv()) != EXO_INVALID_CAP;) sys_cap_revoke(sent);
+        if (sys_mailbox_wait(true) != 0) sys_yield();
+    }
+}
+
+/* Something this task cannot do without failed: say what, and stay. It does not exit,
+ * because a frame it has lent would be freed under a device that still writes into it. */
+static __attribute__((noreturn)) void fatal(const char *why) {
+    sys_print(why);
+    park();
+}
+
+/* One line on the console: `text` and then `name`, a full stop and a new line. */
+static void say(const char *text, const char *name) {
+    char line[80];
+    unsigned length = 0;
+    for (; *text && length < sizeof(line) - 3; text++) line[length++] = *text;
+    for (; *name && length < sizeof(line) - 3; name++) line[length++] = *name;
+    line[length++] = '.';
+    line[length++] = '\n';
+    line[length] = '\0';
+    sys_print(line);
+}
+
+/* A task's mailbox holds four capabilities: one that is full is tried again until the
+ * task has taken something out. */
+static void give(exo_task_t task, cap_id_t cap, uint16_t rights) {
+    uint64_t deadline = exo_deadline_ms(HANDOVER_TIMEOUT_MS);
+    while (cap == EXO_INVALID_CAP || sys_cap_transfer(task, cap, rights) != 0) {
+        if (cap == EXO_INVALID_CAP || exo_deadline_passed(deadline))
+            fatal("[init] FATAL: Could not hand a capability over.\n");
+        sys_yield();
+    }
+}
+
+/* Give `task` a capability of its own for the frame behind `frame`, which stays init's. */
+static void share(exo_task_t task, cap_id_t frame, uint16_t rights) {
+    cap_id_t copy = sys_cap_dup(frame, task, rights);
+    uint64_t deadline = exo_deadline_ms(HANDOVER_TIMEOUT_MS);
+    while (copy == EXO_INVALID_CAP || sys_cap_send(task, copy) != 0) {
+        if (copy == EXO_INVALID_CAP || exo_deadline_passed(deadline))
+            fatal("[init] FATAL: Could not share a frame.\n");
+        sys_yield();
+    }
+}
+
+static cap_id_t new_frame(void) {
+    cap_id_t frame = sys_cap_mint_frame(CAP_RIGHT_ALL);
+    if (frame == EXO_INVALID_CAP) fatal("[init] FATAL: Out of memory.\n");
+    return frame;
+}
+
+/* A device init has chosen, with its driver and the capability for its registers. */
+struct chosen {
+    bool found;
+    struct exo_device device;
+    struct init_driver driver;
+    cap_id_t registers;
+};
+
+/* A structure is copied byte by byte here: a built-in driver has no memcpy(), and the
+ * compiler would call one for an assignment (the build refuses a driver that does). */
+static void copy(void *to, const void *from, unsigned size) {
+    for (unsigned i = 0; i < size; i++) ((volatile uint8_t *)to)[i] = ((const uint8_t *)from)[i];
+}
+
+/* Another task of the built-in image, with a time slice from the pool: without one it
+ * would never run. */
+static exo_task_t start(cap_id_t time, void (*entry)(void), const char *name) {
+    exo_task_t task = sys_spawn_builtin(entry, name);
+    if (!task || !exo_give_time(time, task)) fatal("[init] FATAL: Could not start a task.\n");
+    return task;
+}
+
+/* Start the chosen device's driver and hand it what it drives with, in the order every
+ * driver expects: the interrupt line, the registers, the frame it shares with the shell
+ * (`shared`, with `rights`), and the frame for its device's memory. */
+static exo_task_t start_driver(cap_id_t devices, cap_id_t time, const struct chosen *chosen,
+                               cap_id_t shared, uint16_t rights) {
+    exo_task_t task = start(time, chosen->driver.entry, chosen->driver.name);
+    give(task, sys_device_cap(devices, CAP_IRQ, chosen->device.irq_line, CAP_RIGHT_READ | CAP_RIGHT_GRANT),
+         CAP_RIGHT_READ);
+    if (chosen->driver.registers) give(task, chosen->registers, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
+    share(task, shared, rights);
+    /* Lent: this task keeps the frame, so it is never anyone else's while the device runs. */
+    if (chosen->driver.device_memory) share(task, new_frame(), CAP_RIGHT_READ | CAP_RIGHT_WRITE);
+    return task;
+}
+
+/* The doorbell a display driver makes for the task that prints, sent here by `driver`. */
+static cap_id_t doorbell_from(exo_task_t driver) {
+    uint64_t deadline = exo_deadline_ms(HANDOVER_TIMEOUT_MS);
+    for (;;) {
+        struct exo_cap_info own[MAX_DEVICES];
+        exo_task_t sender = 0;
+        cap_id_t cap = sys_cap_recv_from(EXO_INVALID_CAP, &sender);
+        if (cap != EXO_INVALID_CAP && sender == driver &&
+            exo_own_cap_type(cap, own, MAX_DEVICES) == CAP_DOORBELL) return cap;
+        if (cap != EXO_INVALID_CAP) sys_cap_revoke(cap);
+        if (exo_deadline_passed(deadline) || !sys_task_alive(driver))
+            fatal("[init] FATAL: The display's driver did not send its doorbell.\n");
+        sys_yield();
+    }
+}
+
+void init_task(void) {
+    /* 1. What the kernel hands over, told apart by type. */
+    cap_id_t devices = EXO_INVALID_CAP, disk = EXO_INVALID_CAP, inspect = EXO_INVALID_CAP;
+    cap_id_t time = EXO_INVALID_CAP;
+    while (devices == EXO_INVALID_CAP || disk == EXO_INVALID_CAP || inspect == EXO_INVALID_CAP ||
+           time == EXO_INVALID_CAP) {
+        struct exo_cap_info own[MAX_DEVICES];
+        cap_id_t cap;
+        while ((cap = sys_cap_recv()) == EXO_INVALID_CAP) sys_yield();
+        switch (exo_own_cap_type(cap, own, MAX_DEVICES)) {
+        case CAP_DEVICES: devices = cap; break;
+        case CAP_DISK:    disk = cap; break;
+        case CAP_INSPECT: inspect = cap; break;
+        case CAP_TIME_POOL: time = cap; break;
+        default: fatal("[init] FATAL: Handed a capability it cannot identify!\n");
+        }
+    }
+
+    /* 2. The machine's devices: the console's input, a keyboard before a serial port, and
+     *    the display. A device that says itself what it is, is asked. */
+    struct exo_device list[MAX_DEVICES];
+    int64_t count = sys_devices(devices, list, MAX_DEVICES);
+    if (count < 0) fatal("[init] FATAL: Could not list the machine's devices.\n");
+    struct chosen input, drawn;
+    input.found = drawn.found = false;
+    cap_id_t cells_of_adapter = EXO_INVALID_CAP; /* a display that is its adapter's own memory */
+    for (int64_t i = 0; i < count; i++) {
+        const struct exo_device *device = &list[i];
+        if (device->kind == EXO_DEVICE_VGA_TEXT) {
+            if (cells_of_adapter == EXO_INVALID_CAP)
+                cells_of_adapter = sys_device_cap(devices, CAP_MMIO, device->registers,
+                                                  CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
+            continue;
+        }
+        struct chosen candidate;
+        candidate.found = true;
+        candidate.registers = EXO_INVALID_CAP;
+        copy(&candidate.device, device, sizeof(*device));
+        bool asked = device->kind == EXO_DEVICE_VIRTIO_MMIO;
+        if (device->registers) {
+            candidate.registers = sys_device_cap(devices, CAP_MMIO, device->registers,
+                                                 CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
+            if (candidate.registers == EXO_INVALID_CAP ||
+                (asked && sys_cap_bind(candidate.registers, PROBE_VADDR, CAP_RIGHT_READ) != 0))
+                fatal("[init] FATAL: Could not look at a device.\n");
+        }
+        bool driven = init_machine_driver(device, asked ? (volatile uint32_t *)PROBE_VADDR : 0,
+                                          &candidate.driver);
+        if (asked && sys_cap_unbind(candidate.registers) != 0)
+            fatal("[init] FATAL: Could not let go of a device.\n");
+        struct chosen *place = candidate.driver.draws ? &drawn : &input;
+        bool better = driven && (!place->found ||
+                                 (place == &input && place->device.kind == EXO_DEVICE_SERIAL_16550 &&
+                                  device->kind != EXO_DEVICE_SERIAL_16550));
+        if (!better) {
+            if (candidate.registers != EXO_INVALID_CAP) sys_cap_revoke(candidate.registers);
+            continue;
+        }
+        if (place->found && place->registers != EXO_INVALID_CAP) sys_cap_revoke(place->registers);
+        copy(place, &candidate, sizeof(candidate));
+    }
+    if (!input.found) fatal("[init] FATAL: The machine has no device to type the console on.\n");
+    say("[init] Console input: ", input.driver.name);
+
+    /* 3. The console input ring, one frame, and the driver that fills it. */
+    cap_id_t ring = new_frame();
+    start_driver(devices, time, &input, ring, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
+
+    /* 4. A display that a driver task draws: the frame of its text cells, the driver,
+     *    and the doorbell the driver makes for whoever writes the cells. */
+    cap_id_t cells = EXO_INVALID_CAP, bell = EXO_INVALID_CAP;
+    if (cells_of_adapter != EXO_INVALID_CAP) {
+        say("[init] Display: ", "the adapter's text cells");
+    } else if (drawn.found) {
+        cells = new_frame();
+        bell = doorbell_from(start_driver(devices, time, &drawn, cells, CAP_RIGHT_READ));
+        say("[init] Display: ", drawn.driver.name);
+    }
+
+    /* 5. The shell loader: the disk, the ring, the display if there is one (its cells and
+     *    then its doorbell), the time slices nobody holds, which are whoever starts the
+     *    programs' to hand out from here on, and last the right to inspect tasks, which
+     *    ends its list. */
+    exo_task_t loader = start(time, shell_loader_task, "shell_loader");
+    give(loader, disk, CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
+    share(loader, ring, CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
+    if (cells_of_adapter != EXO_INVALID_CAP)
+        give(loader, cells_of_adapter, CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
+    if (cells != EXO_INVALID_CAP) {
+        share(loader, cells, CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
+        give(loader, bell, CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
+    }
+    give(loader, time, CAP_RIGHT_READ | CAP_RIGHT_GRANT);
+    give(loader, inspect, CAP_RIGHT_READ | CAP_RIGHT_GRANT);
+
+    /* 6. The machine is set up. */
+    park();
+}

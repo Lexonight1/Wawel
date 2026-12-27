@@ -1,0 +1,466 @@
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "../ports/inbound/syscall_io.c"
+#include "test_frame_arch.h"
+
+static struct task task;
+static struct trapframe frame;
+static struct block_irq_req *submitted;
+static _Alignas(4096) uint8_t staging[4096];
+static uint8_t user_buffer[1024];
+static bool pin_ok, staging_allocated, valid_buffer;
+static int submit_status;
+static unsigned unpinned, freed;
+
+int sched_get_task_slot(exo_task_t id) {
+    return id == task.id && task.state != TASK_ZOMBIE ? 0 : -1;
+}
+struct task *sched_get_task(exo_task_t id) {
+    return sched_get_task_slot(id) == 0 ? &task : 0;
+}
+uint64_t sched_begin_block_io(exo_task_t id) {
+    if (sched_get_task_slot(id) < 0 || task.state != TASK_RUNNABLE) return 0;
+    task.state = TASK_BLOCK_IO;
+    task.io_in_flight = true;
+    return ++task.io_generation;
+}
+bool sched_cancel_block_io(exo_task_t id, uint64_t generation) {
+    if (task.id != id || !task.io_in_flight || task.io_generation != generation) return false;
+    task.state = TASK_RUNNABLE;
+    task.io_in_flight = false;
+    return true;
+}
+bool sched_complete_block_io(exo_task_t id, uint64_t generation, int status) {
+    if (task.id != id || !task.io_in_flight || task.io_generation != generation) return false;
+    task.io_in_flight = false;
+    if (task.state != TASK_ZOMBIE) {
+        task.state = TASK_RUNNABLE;
+        arch_syscall_return(&frame, (uint64_t)(int64_t)status);
+    }
+    return true;
+}
+enum exo_dma_pin_result exo_cap_pin_dma_range(exo_task_t owner, uint64_t space,
+                                             uint64_t vaddr, size_t length, bool writes,
+                                             struct exo_dma_segment *segments,
+                                             size_t capacity, size_t *count) {
+    (void)owner; (void)space; (void)writes;
+    assert(capacity);
+    *count = 0;
+    if (!pin_ok) return EXO_DMA_PIN_INVALID;
+    segments[0] = (struct exo_dma_segment){1, vaddr, length};
+    *count = 1;
+    return EXO_DMA_PIN_OK;
+}
+bool exo_cap_unpin_dma_range(struct exo_dma_segment *segments, size_t *count) {
+    (void)segments;
+    unpinned += (unsigned)*count;
+    *count = 0;
+    return true;
+}
+uint64_t pmm_alloc_frame(void) {
+    assert(!staging_allocated);
+    staging_allocated = true;
+    return (uint64_t)(uintptr_t)staging;
+}
+/* Two frames for the kernel's copy of an ELF image being spawned. */
+static _Alignas(4096) uint8_t image[2 * 4096];
+static unsigned image_frames, image_freed, loads;
+static bool image_available;
+
+void pmm_free_frame(uint64_t phys) {
+    uintptr_t offset = (uintptr_t)phys - (uintptr_t)image;
+    if (offset < sizeof(image)) {
+        assert(offset % 4096 == 0 && offset / 4096 < image_frames);
+        image_freed++;
+        return;
+    }
+    assert(staging_allocated && phys == (uint64_t)(uintptr_t)staging);
+    staging_allocated = false;
+    freed++;
+}
+uint64_t pmm_alloc_contiguous(size_t count) {
+    assert(count == 2);
+    if (!image_available) return 0;
+    image_frames = (unsigned)count;
+    return (uint64_t)(uintptr_t)image;
+}
+
+/* The loader as the other half of the race: while it runs, another task rewrites the
+ * buffer the image came from. The loader must be reading a copy that does not change. */
+static uint8_t user_elf[5000];
+exo_task_t exo_spawn_elf(const uint8_t *elf_data, size_t elf_size, const char *name,
+                         uint64_t uid, uint64_t gid) {
+    assert(elf_data == image && elf_size == sizeof(user_elf) && uid == 1000 && gid == 2000);
+    assert(strcmp(name, "prog.elf") == 0);
+    for (size_t i = 0; i < elf_size; i++) assert(elf_data[i] == (uint8_t)(i * 7));
+    memset(user_elf, 0xFF, sizeof(user_elf));
+    for (size_t i = 0; i < elf_size; i++) assert(elf_data[i] == (uint8_t)(i * 7));
+    loads++;
+    return 9;
+}
+
+static void test_spawn_loads_a_kernel_copy(void) {
+    for (size_t i = 0; i < sizeof(user_elf); i++) user_elf[i] = (uint8_t)(i * 7);
+    image_available = false; /* no memory for the copy: nothing is loaded */
+    assert(spawn_from_user((uintptr_t)user_elf, sizeof(user_elf), "prog.elf", 1000, 2000) == 0 &&
+           loads == 0);
+    image_available = true;
+    assert(spawn_from_user((uintptr_t)user_elf, sizeof(user_elf), "prog.elf", 1000, 2000) == 9);
+    assert(loads == 1 && image_freed == 2);
+}
+
+/* What the console was given, for the SYS_PRINT and SYS_WRITE tests. */
+static char printed[600];
+static size_t printed_len;
+void kprint_n(const char *text, size_t len) {
+    assert(printed_len + len <= sizeof(printed));
+    memcpy(printed + printed_len, text, len);
+    printed_len += len;
+}
+
+static void test_print_user(void) {
+    static char text[SYS_IO_MAX_BYTES];
+    for (size_t i = 0; i < sizeof(text); i++) text[i] = (char)('a' + i % 26);
+
+    /* SYS_WRITE: every byte, a NUL included, across several pieces. */
+    text[70] = '\0';
+    print_user((uintptr_t)text, 150, false);
+    assert(printed_len == 150 && memcmp(printed, text, 150) == 0);
+
+    /* SYS_PRINT: the length the validator measured, and no further. */
+    printed_len = 0;
+    text[70] = 'x';
+    print_user((uintptr_t)text, 150, true);
+    assert(printed_len == 150 && memcmp(printed, text, 150) == 0);
+
+    /* A NUL the task wrote after validation ends the output early. It is not printed,
+     * and nothing after it is read as part of the string. */
+    printed_len = 0;
+    text[70] = '\0';
+    print_user((uintptr_t)text, 150, true);
+    assert(printed_len == 70 && memcmp(printed, text, 70) == 0);
+}
+int block_submit_irq(struct block_irq_req *req) {
+    submitted = req;
+    return submit_status;
+}
+bool exo_validate_user_buffer(uint64_t space, uint64_t addr, size_t len, bool write) {
+    (void)space; (void)addr; (void)len; (void)write;
+    return valid_buffer;
+}
+static unsigned kernel_lines;
+void kprint(const char *text) { (void)text; kernel_lines++; }
+
+/* A three-entry capability table for the IRQ doorbell tests. */
+enum { IRQ_CAP = 11, BELL_CAP = 12, FOREIGN_BELL_CAP = 13, DEVICES_CAP = 14, WEAK_DEVICES_CAP = 15,
+       POOL_CAP = 16, WEAK_POOL_CAP = 17, FIRST_KERNEL_BELL = 100, FIRST_DEVICE_CAP = 500,
+       A_SLICE = 900 };
+static struct exo_cap test_caps[] = {
+    {.id = IRQ_CAP, .owner = 7, .type = CAP_IRQ, .rights = CAP_RIGHT_READ, .resource = 1},
+    {.id = BELL_CAP, .owner = 7, .type = CAP_DOORBELL, .rights = CAP_RIGHT_ALL,
+     .resource = ((uint64_t)7 << 32) | 3},
+    {.id = FOREIGN_BELL_CAP, .owner = 7, .type = CAP_DOORBELL, .rights = CAP_RIGHT_ALL,
+     .resource = ((uint64_t)8 << 32) | 0},
+    {.id = DEVICES_CAP, .owner = 7, .type = CAP_DEVICES, .rights = CAP_RIGHT_READ},
+    {.id = WEAK_DEVICES_CAP, .owner = 7, .type = CAP_DEVICES, .rights = CAP_RIGHT_GRANT},
+    {.id = POOL_CAP, .owner = 7, .type = CAP_TIME_POOL, .rights = CAP_RIGHT_READ | CAP_RIGHT_GRANT},
+    {.id = WEAK_POOL_CAP, .owner = 7, .type = CAP_TIME_POOL, .rights = CAP_RIGHT_GRANT},
+};
+/* The scheduler's slices: who was last given one, and how many were. */
+static exo_task_t slice_taker;
+static unsigned slices_taken;
+cap_id_t sched_slice_take(exo_task_t holder) {
+    slice_taker = holder;
+    slices_taken++;
+    return A_SLICE;
+}
+static cap_id_t next_kernel_bell = FIRST_KERNEL_BELL, last_rung, last_revoked;
+static uint64_t kernel_bell_resource;
+static unsigned rings, revocations;
+static bool bell_target_alive;
+
+const struct exo_cap *exo_cap_lookup(exo_task_t caller, cap_id_t id, uint16_t rights) {
+    for (size_t i = 0; i < sizeof(test_caps) / sizeof(test_caps[0]); i++)
+        if (test_caps[i].id == id && test_caps[i].owner == caller &&
+            (test_caps[i].rights & rights) == rights) return &test_caps[i];
+    return 0;
+}
+/* What the last capability made for a task was: only SYS_DEVICE_CAP makes one here. */
+static struct exo_cap device_mint;
+static cap_id_t next_device_cap = FIRST_DEVICE_CAP;
+cap_id_t exo_cap_mint(exo_task_t owner, enum cap_type type, uint64_t resource, uint16_t rights) {
+    if (owner != 0) {
+        device_mint = (struct exo_cap){.owner = owner, .type = type, .resource = resource, .rights = rights};
+        return next_device_cap++;
+    }
+    assert(type == CAP_DOORBELL && rights == CAP_RIGHT_WRITE);
+    kernel_bell_resource = resource;
+    return next_kernel_bell++;
+}
+
+/* The machine: which lines it routes to tasks, and its devices. */
+static bool line_opens = true;
+static uint32_t last_opened;
+static unsigned lines_opened;
+bool arch_irq_line_open(uint32_t line) {
+    last_opened = line;
+    lines_opened++;
+    return line_opens;
+}
+static const struct exo_device machine[] = {
+    {EXO_DEVICE_SERIAL_16550, 10, 0x10000000},
+    {EXO_DEVICE_VIRTIO_MMIO, 7, 0x10007000},
+    {EXO_DEVICE_PS2_KEYBOARD, 1, 0},
+    {EXO_DEVICE_VGA_TEXT, 0, 0xB8000},
+};
+bool arch_device_next(unsigned *cursor, struct exo_device *out) {
+    if (*cursor >= sizeof(machine) / sizeof(machine[0])) return false;
+    *out = machine[(*cursor)++];
+    return true;
+}
+
+/* The built-in user image is 0x3000 bytes here. */
+bool sched_builtin_entry(uint64_t entry) {
+    return entry >= USER_CODE_BASE && entry < USER_CODE_BASE + 0x3000;
+}
+static uint64_t started_entry;
+static char started_name[TASK_NAME_SIZE];
+static unsigned started;
+exo_task_t sched_create_user_task(const char *name, void (*entry)(void)) {
+    started_entry = (uint64_t)(uintptr_t)entry;
+    memcpy(started_name, name, TASK_NAME_SIZE);
+    started++;
+    return 42;
+}
+bool exo_cap_revoke(exo_task_t caller, cap_id_t id) {
+    assert(caller == 0);
+    last_revoked = id;
+    revocations++;
+    return true;
+}
+bool exo_notification_ring_kernel(cap_id_t doorbell) {
+    last_rung = doorbell;
+    rings++;
+    return bell_target_alive;
+}
+
+/* A bound IRQ line rings its driver's doorbell; the count is still read separately. */
+static void test_irq_doorbell(void) {
+    bell_target_alive = true;
+    exo_irq_notify(1); /* nothing bound yet: counted, nobody rung */
+    assert(irq_pending[1] == 1 && rings == 0);
+
+    assert(irq_bind(7, BELL_CAP, BELL_CAP) == -1);         /* not an IRQ capability */
+    assert(irq_bind(7, IRQ_CAP, IRQ_CAP) == -1);           /* not a doorbell */
+    assert(irq_bind(7, IRQ_CAP, FOREIGN_BELL_CAP) == -1);  /* a doorbell that wakes another task */
+    assert(irq_bind(8, IRQ_CAP, BELL_CAP) == -1);          /* not the caller's capabilities */
+    assert(next_kernel_bell == FIRST_KERNEL_BELL && irq_bells[1] == EXO_INVALID_CAP);
+    /* A refused binding has not touched the interrupt controller. */
+    assert(lines_opened == 0);
+
+    /* A line the machine does not route to tasks cannot be bound, and costs nothing. */
+    line_opens = false;
+    assert(irq_bind(7, IRQ_CAP, BELL_CAP) == -1 && last_opened == 1);
+    assert(next_kernel_bell == FIRST_KERNEL_BELL && irq_bells[1] == EXO_INVALID_CAP);
+    line_opens = true;
+
+    assert(irq_bind(7, IRQ_CAP, BELL_CAP) == 0);
+    assert(irq_bells[1] == FIRST_KERNEL_BELL && kernel_bell_resource == test_caps[1].resource);
+    exo_irq_notify(1);
+    exo_irq_notify(1);
+    assert(irq_pending[1] == 3 && rings == 2 && last_rung == FIRST_KERNEL_BELL);
+    exo_irq_notify(2); /* another line is not affected */
+    assert(rings == 2 && irq_pending[2] == 1);
+    /* A line beyond the PC's sixteen is like any other, up to the last there are books
+     * for; one beyond those is dropped, and said to be. */
+    unsigned said = kernel_lines;
+    exo_irq_notify(16);
+    exo_irq_notify(300);
+    exo_irq_notify(EXO_IRQ_LINES - 1);
+    assert(irq_pending[16] == 1 && irq_pending[300] == 1 && irq_pending[EXO_IRQ_LINES - 1] == 1 &&
+           kernel_lines == said);
+    exo_irq_notify(EXO_IRQ_LINES);
+    exo_irq_notify(EXO_IRQ_LINES + 1 + 256); /* not line 1 by its low byte */
+    exo_irq_notify(UINT32_MAX);
+    assert(kernel_lines == said + 3 && irq_pending[1] == 3 && rings == 2);
+
+    /* Binding again replaces, and releases, the previous kernel doorbell. */
+    assert(irq_bind(7, IRQ_CAP, BELL_CAP) == 0);
+    assert(irq_bells[1] == FIRST_KERNEL_BELL + 1 && revocations == 1 &&
+           last_revoked == FIRST_KERNEL_BELL);
+
+    /* Once the task the doorbell wakes is gone, the binding is dropped. */
+    bell_target_alive = false;
+    exo_irq_notify(1);
+    assert(rings == 3 && revocations == 2 && last_revoked == FIRST_KERNEL_BELL + 1 &&
+           irq_bells[1] == EXO_INVALID_CAP);
+    exo_irq_notify(1);
+    assert(rings == 3 && irq_pending[1] == 5);
+}
+
+static void reset(void) {
+    task = (struct task){.id = 7, .state = TASK_RUNNABLE, .space = 1};
+    frame = (struct trapframe){0};
+    submitted = 0;
+    pin_ok = false;
+    valid_buffer = true;
+    submit_status = BLOCK_OK;
+    unpinned = freed = 0;
+    memset(user_buffer, 0, sizeof(user_buffer));
+}
+
+/* The name of a spawned task: the caller's, bounded, read once, made printable. */
+static void test_spawn_name(void) {
+    char name[TASK_NAME_SIZE];
+    valid_buffer = true;
+
+    assert(spawn_name(1, (uintptr_t)"hello.elf", 9, name) && strcmp(name, "hello.elf") == 0);
+    /* No name, an empty one, or a length of zero: the default. */
+    assert(spawn_name(1, 0, 9, name) && strcmp(name, TASK_NAME_DEFAULT) == 0);
+    assert(spawn_name(1, (uintptr_t)"x", 0, name) && strcmp(name, TASK_NAME_DEFAULT) == 0);
+    assert(spawn_name(1, (uintptr_t)"", 1, name) && strcmp(name, TASK_NAME_DEFAULT) == 0);
+    /* Longer than a task's name: the first 15 characters, and only those are read. */
+    assert(spawn_name(1, (uintptr_t)"a_very_long_program_name.elf", 28, name) &&
+           strcmp(name, "a_very_long_pro") == 0);
+    /* A length beyond any name: the kernel reads 15 bytes, so the caller owns that many. */
+    static const char padded[TASK_NAME_SIZE] = "abc";
+    assert(spawn_name(1, (uintptr_t)padded, UINT64_MAX, name) && strcmp(name, "abc") == 0);
+    /* A NUL ends it early; nothing after it is kept. */
+    assert(spawn_name(1, (uintptr_t)"ab\0cd", 5, name) && strcmp(name, "ab") == 0 && name[3] == 0);
+    /* Control characters and bytes above ASCII cannot reach a task listing. */
+    assert(spawn_name(1, (uintptr_t)"a\033[2J\tb\x7f\xc3", 9, name) &&
+           strcmp(name, "a?[2J?b??") == 0);
+    /* A name that cannot be read fails the spawn instead of being guessed. */
+    valid_buffer = false;
+    assert(!spawn_name(1, (uintptr_t)"hello.elf", 9, name));
+    valid_buffer = true;
+}
+
+/* The first task's three calls: the machine's devices, a capability for one, and another
+ * task of the built-in image. */
+static void test_machine_handed_to_init(void) {
+    struct exo_device list[8];
+    valid_buffer = true;
+
+    /* The list, to the holder of the right to the machine's devices and to nobody else. */
+    memset(list, 0xEE, sizeof(list));
+    assert(list_devices(7, 1, DEVICES_CAP, (uintptr_t)list, 8) == 4);
+    assert(memcmp(list, machine, sizeof(machine)) == 0 && list[4].kind == 0xEEEEEEEE);
+    assert(list_devices(7, 1, DEVICES_CAP, (uintptr_t)list, 0) == 0);
+    memset(list, 0xEE, sizeof(list));
+    assert(list_devices(7, 1, DEVICES_CAP, (uintptr_t)list, 2) == 2 && list[2].kind == 0xEEEEEEEE);
+    assert(list_devices(7, 1, IRQ_CAP, (uintptr_t)list, 8) == -1);          /* another kind of capability */
+    assert(list_devices(7, 1, WEAK_DEVICES_CAP, (uintptr_t)list, 8) == -1); /* without the right to read */
+    assert(list_devices(8, 1, DEVICES_CAP, (uintptr_t)list, 8) == -1);      /* someone else's */
+    assert(list_devices(7, 1, DEVICES_CAP, (uintptr_t)list, UINT64_MAX) == -1);
+    valid_buffer = false;
+    assert(list_devices(7, 1, DEVICES_CAP, (uintptr_t)list, 8) == -1);
+    valid_buffer = true;
+
+    /* A capability for a listed device's registers or line, the caller's, as asked. */
+    const uint16_t all = CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT;
+    assert(device_cap(7, DEVICES_CAP, CAP_MMIO, 0x10007000, all) == FIRST_DEVICE_CAP);
+    assert(device_mint.owner == 7 && device_mint.type == CAP_MMIO && device_mint.resource == 0x10007000 &&
+           device_mint.rights == all);
+    assert(device_cap(7, DEVICES_CAP, CAP_IRQ, 10, CAP_RIGHT_READ) == FIRST_DEVICE_CAP + 1);
+    assert(device_mint.type == CAP_IRQ && device_mint.resource == 10 && device_mint.rights == CAP_RIGHT_READ);
+    assert(device_cap(7, DEVICES_CAP, CAP_IRQ, 1, CAP_RIGHT_READ) == FIRST_DEVICE_CAP + 2);
+    assert(device_cap(7, DEVICES_CAP, CAP_MMIO, 0xB8000, all) == FIRST_DEVICE_CAP + 3);
+
+    /* And for nothing else: memory that is no listed device's, a line that is none's, a
+     * line taken for an address or an address for a line, the "none" of a device without
+     * registers or without a line, any other kind of capability, no rights or unknown
+     * ones, and anyone without the authority. */
+#define REFUSED(...) assert(device_cap(__VA_ARGS__) == EXO_INVALID_CAP && next_device_cap == FIRST_DEVICE_CAP + 4)
+    REFUSED(7, DEVICES_CAP, CAP_MMIO, 0x80200000, all);
+    REFUSED(7, DEVICES_CAP, CAP_MMIO, 0x10007000 + 0x1000, all);
+    REFUSED(7, DEVICES_CAP, CAP_IRQ, 8, CAP_RIGHT_READ);
+    REFUSED(7, DEVICES_CAP, CAP_MMIO, 10, all);
+    REFUSED(7, DEVICES_CAP, CAP_IRQ, 0x10007000, CAP_RIGHT_READ);
+    REFUSED(7, DEVICES_CAP, CAP_MMIO, 0, all);
+    REFUSED(7, DEVICES_CAP, CAP_IRQ, 0, CAP_RIGHT_READ);
+    REFUSED(7, DEVICES_CAP, CAP_FRAME, 0x10007000, all);
+    REFUSED(7, DEVICES_CAP, CAP_DISK, 10, all);
+    REFUSED(7, DEVICES_CAP, CAP_DEVICES, 10, all);
+    REFUSED(7, DEVICES_CAP, CAP_MMIO, 0x10007000, 0);
+    REFUSED(7, DEVICES_CAP, CAP_MMIO, 0x10007000, CAP_RIGHT_ALL + 1);
+    REFUSED(7, DEVICES_CAP, CAP_MMIO, 0x10007000, 1ULL << 16 | CAP_RIGHT_READ);
+    REFUSED(7, IRQ_CAP, CAP_MMIO, 0x10007000, all);
+    REFUSED(7, WEAK_DEVICES_CAP, CAP_MMIO, 0x10007000, all);
+    REFUSED(8, DEVICES_CAP, CAP_MMIO, 0x10007000, all);
+#undef REFUSED
+
+    /* A time slice, the caller's own, for the holder of the pool of them and nobody
+     * else: not for another kind of capability, the pool without the right to read it,
+     * somebody else's pool, or no capability at all. */
+    assert(time_slice(7, POOL_CAP) == A_SLICE && slice_taker == 7 && slices_taken == 1);
+    assert(time_slice(7, DEVICES_CAP) == EXO_INVALID_CAP);
+    assert(time_slice(7, WEAK_POOL_CAP) == EXO_INVALID_CAP);
+    assert(time_slice(8, POOL_CAP) == EXO_INVALID_CAP);
+    assert(time_slice(7, EXO_INVALID_CAP) == EXO_INVALID_CAP && slices_taken == 1);
+
+    /* Another task of the built-in image, at an entry inside it, named by the caller. */
+    reset();
+    task.builtin_image = true;
+    assert(spawn_builtin(7, 1, USER_CODE_BASE + 0x2FFE, (uintptr_t)"virtio_kbd", 10) == 42);
+    assert(started == 1 && started_entry == USER_CODE_BASE + 0x2FFE && strcmp(started_name, "virtio_kbd") == 0);
+    /* Not at an address outside the image, not with a name that cannot be read, and not
+     * for a task that runs a program of its own, or one that is gone. */
+    assert(spawn_builtin(7, 1, USER_CODE_BASE + 0x3000, (uintptr_t)"x", 1) == 0);
+    assert(spawn_builtin(7, 1, USER_CODE_BASE - 1, (uintptr_t)"x", 1) == 0);
+    assert(spawn_builtin(7, 1, 0, (uintptr_t)"x", 1) == 0);
+    valid_buffer = false;
+    assert(spawn_builtin(7, 1, USER_CODE_BASE, (uintptr_t)"x", 1) == 0);
+    valid_buffer = true;
+    task.builtin_image = false;
+    assert(spawn_builtin(7, 1, USER_CODE_BASE, (uintptr_t)"x", 1) == 0);
+    task.builtin_image = true;
+    assert(spawn_builtin(8, 1, USER_CODE_BASE, (uintptr_t)"x", 1) == 0);
+    task.state = TASK_ZOMBIE;
+    assert(spawn_builtin(7, 1, USER_CODE_BASE, (uintptr_t)"x", 1) == 0);
+    assert(started == 1);
+}
+
+int main(void) {
+    test_irq_doorbell();
+    test_machine_handed_to_init();
+    test_spawn_name();
+    test_spawn_loads_a_kernel_copy();
+    test_print_user();
+    reset();
+    pin_ok = true;
+    assert(disk_transfer_irq(7, 1, true, EXOFS_BASE_LBA, 2,
+                            (uintptr_t)user_buffer) == 0);
+    assert(task.state == TASK_BLOCK_IO && submitted && unpinned == 0);
+    assert(submitted->data_done(submitted->context) && unpinned == 1);
+    assert(task.io_in_flight);
+    task.state = TASK_ZOMBIE;
+    submitted->complete(submitted->context, BLOCK_OK);
+    assert(!task.io_in_flight && !io_waiters[0].owner);
+
+    reset();
+    assert(disk_transfer_irq(7, 1, false, 0, 2, (uintptr_t)user_buffer) == 0);
+    assert(staging_allocated && submitted->segment_count == 1);
+    memset(staging, 0xA5, sizeof(user_buffer));
+    submitted->complete(submitted->context, BLOCK_OK);
+    assert(task.state == TASK_RUNNABLE && user_buffer[0] == 0 && staging_allocated);
+    exo_syscall_io_resume(&task, &frame);
+    assert(user_buffer[0] == 0xA5 && user_buffer[1023] == 0xA5 &&
+           !staging_allocated && freed == 1);
+
+    reset();
+    assert(disk_transfer_irq(7, 1, false, 0, 2, (uintptr_t)user_buffer) == 0);
+    submitted->complete(submitted->context, BLOCK_OK);
+    task.state = TASK_ZOMBIE;
+    exo_syscall_io_cleanup(7);
+    assert(!staging_allocated && freed == 1 && user_buffer[0] == 0);
+
+    reset();
+    submit_status = BLOCK_ERR_AGAIN;
+    assert(disk_transfer_irq(7, 1, false, 0, 2, (uintptr_t)user_buffer) == -1);
+    assert(task.state == TASK_RUNNABLE && !task.io_in_flight &&
+           !staging_allocated && freed == 1 && !io_waiters[0].owner);
+    return 0;
+}

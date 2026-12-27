@@ -1,0 +1,40 @@
+# reference — what was looked up, kept for the next time
+
+Everything researched for this project is kept here (the user, 2026-12-27): the source
+itself where it could be fetched, and notes that say what it was read for, with the
+passages that mattered quoted and their page given.
+
+* `papers/` holds the fetched files. It is **not in git** (`.gitignore`): the papers are
+  their publishers' and authors', and this repository may be published. The table below
+  says where each came from, so a missing file can be fetched again.
+* One notes file per question, named after the question, in this directory. Notes are in
+  git. A note separates three things: what a source says (quoted, with the page), what
+  was only seen in a search result or recalled and not read, and what we concluded for
+  this kernel.
+
+## Sources
+
+| File in `papers/` | What it is | Fetched from | On |
+|---|---|---|---|
+| `engler-1995-exokernel-sosp.pdf` | Engler, Kaashoek, O'Toole: *Exokernel: An Operating System Architecture for Application-Level Resource Management*, SOSP 1995 | https://pdos.csail.mit.edu/6.1810/2019/readings/engler95exokernel.pdf | 2026-12-27 |
+| `lyons-2018-scheduling-context-capabilities-eurosys.pdf` | Lyons, McLeod, Almatary, Heiser: *Scheduling-Context Capabilities: A Principled, Light-Weight Operating-System Mechanism for Managing Time*, EuroSys 2018 | https://sel4.systems/Research/pdfs/scheduling-context-capabilities.pdf | 2026-12-27 |
+
+Read on the web and not kept as a file:
+
+| What | Where | On |
+|---|---|---|
+| seL4 MCS tutorial (scheduling contexts, `SchedControl`, passive servers, `YieldTo`) | https://docs.sel4.systems/Tutorials/mcs.html | 2026-12-27 |
+
+Fetched and kept in git, because their own terms allow copying:
+
+| File | What it is | Fetched from | On |
+|---|---|---|---|
+| `../LICENSE` | The PolyForm Noncommercial License 1.0.0, the terms this project is published under. Byte for byte the official text (sha256 `ffcca38841adb694b6f380647e15f17c446a4d1656fed51a1e2041d064c94cc8`); the same 700 words, wrapped differently, as `PolyForm-Noncommercial-1.0.0.md` at tag `1.0.0` of github.com/polyformproject/polyform-licenses. | https://polyformproject.org/licenses/noncommercial/1.0.0.txt | 2026-12-27 |
+| `licences/polyform-licence-texts-terms.md` | The terms the PolyForm licence texts themselves are under (`LICENSE.md` of that repository): they may be copied; a changed text must drop the PolyForm name. | https://raw.githubusercontent.com/polyformproject/polyform-licenses/1.0.0/LICENSE.md | 2026-12-27 |
+
+## Notes
+
+| File | Question |
+|---|---|
+| `cpu-time.md` | How have other kernels handed CPU time to programs as something they hold, and what does a directed yield donate? |
+| `licence.md` | Which licence lets anyone use the system for free and makes commercial use something to pay for? |

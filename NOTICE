@@ -1,0 +1,15 @@
+Wawel, a 64-bit capability exokernel
+
+Required Notice: Copyright (c) 2026 David J. Siembab (https://github.com/Lexonight1)
+
+This software is made available under the PolyForm Noncommercial License 1.0.0. Its
+terms are in the file LICENSE and at
+https://polyformproject.org/licenses/noncommercial/1.0.0
+
+Any noncommercial purpose is permitted by those terms. A commercial purpose is not. For
+a commercial licence, write to the copyright holder through
+https://github.com/Lexonight1
+
+Not under those terms: the glyphs of the display font in
+adapters/user/drivers/font_8x16.h. They are Spleen 8x16 2.3.0, copyright (c) 2018-2026
+Frederic Cambus, under the BSD 2-Clause licence, whose text is in that file.

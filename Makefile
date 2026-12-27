@@ -1,0 +1,371 @@
+ARCH   ?= x86_64
+# Where everything is built: build/ for the PC, which the test suites name, and a
+# directory of its own under it for any other architecture, so that two architectures'
+# objects never meet.
+BUILD   = build$(if $(filter-out x86_64,$(ARCH)),/$(ARCH))
+MAKEFLAGS += -j4
+.DEFAULT_GOAL := all
+
+# The architecture: its toolchain and code-generation flags, the kernel objects in its
+# directory, its linker script, and how its bootable image is made and run.
+include adapters/arch/$(ARCH)/arch.mk
+
+CFLAGS  = $(ARCH_CFLAGS) -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns \
+          -nostdlib -fno-pic -fno-pie -fstack-protector-strong \
+          -Wall -Wextra -Os -MMD -MP \
+          -Icore -Icore/cap -Icore/elf -Icore/mm -Icore/sched \
+          -Iports -Iports/inbound -Iports/outbound \
+          -Iadapters -Iadapters/arch/$(ARCH) \
+          -Iadapters/user/sdk -Iadapters/user/drivers $(EXTRA_CFLAGS)
+
+# The kernel's objects, in link order: $(BUILD)/<name>.o comes from <name>.c in one of
+# KERNEL_DIRS, from <name>.S in the architecture's directory, or from adapters/user/drivers
+# for the built-in Ring-3 drivers. A name may be used once across all of them: a second
+# file of the same name would replace the first one's object. check-unique-objects, which
+# the kernel link depends on, refuses such a tree.
+KERNEL_DIRS = kernel core/block core/cap core/elf core/mm core/sched core/smp \
+              ports/inbound adapters/arch/$(ARCH) $(ARCH_KERNEL_DIRS)
+KERNEL_OBJS = $(addprefix $(BUILD)/,$(addsuffix .o, \
+              main stack_chk console \
+              cap block elf_loader pmm $(ARCH_TASK_OBJS) \
+              sched mailbox kernel_lock syscall trap_policy syscall_mem syscall_ipc syscall_notify syscall_sync syscall_io syscall_block_async \
+              $(ARCH_MACHINE_OBJS) \
+              $(ARCH_DRIVER_OBJS)))
+
+ASM_OBJS     = $(addprefix $(BUILD)/,$(addsuffix .o,$(ARCH_ASM_OBJS)))
+SHELL_OBJS   = $(BUILD)/shell_main.o $(BUILD)/shell_vga.o $(BUILD)/shell_fs_read.o \
+               $(BUILD)/shell_fs_write.o $(BUILD)/shell_sys.o $(BUILD)/shell_ipc.o
+SHELL_CFLAGS = $(CFLAGS) -Os -ffunction-sections -fdata-sections
+# Built-in Ring-3 drivers: no canary state, no writable globals (see the linker script).
+DRIVER_CFLAGS = $(CFLAGS) -fno-stack-protector -DEXO_BUILTIN_DRIVER
+
+USER_APPS    = hello spinner pong ns fs_server fs_router
+USER_OBJS    = $(addprefix $(BUILD)/user_,$(addsuffix .o,$(USER_APPS)))
+USER_ELFS    = $(addprefix $(BUILD)/,$(addsuffix .elf,$(USER_APPS)))
+
+all: $(BUILD)/os.img
+
+# The compiler, the flags and the linker a Ring-3 program is built with, one per line:
+# for tests that build a program of their own (tests/qemu_board.py).
+.PHONY: print-user-toolchain
+print-user-toolchain:
+	@echo $(CC)
+	@echo $(filter-out -MMD -MP,$(SHELL_CFLAGS))
+	@echo $(LD)
+	@echo $(ARCH_USER_LIBS)
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-riscv-mmu test-riscv-memory-map test-fdt test-elf-loader test-tsc test-syscall-frame test-fs-ring test-console-ring test-ring-races test-fs-router-pool test-fs-server-async test-fs-power-loss test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-elf-loader fuzz-exofs-mount dev-image run-dev
+force_cflags:
+
+# Host tests: Linux programs built from the kernel's own sources.
+# $(call host_test,<program>,<flags and sources>[,<arguments>]) builds $(BUILD)/<program>
+# and runs it. A directory of stub headers that shadows a port goes in the flags, which
+# come before HOST_INC on the command line.
+# make test-<name> SANITIZE=1 builds the same test with AddressSanitizer and
+# UndefinedBehaviorSanitizer, and the first report ends the test.
+HOST_SANITIZE = -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g
+HOST_CC  = $(CC) -std=c11 -Wall -Wextra $(if $(SANITIZE),$(HOST_SANITIZE))
+HOST_INC = -Icore -Icore/cap -Icore/elf -Icore/mm -Icore/sched -Iports -Iports/inbound \
+           -Iports/outbound -Iadapters -Iadapters/arch/$(ARCH) -Iadapters/user/sdk
+HOST_GC  = -ffunction-sections -fdata-sections -Wl,--gc-sections
+SYNC_STUBS = -Itests/sync_stubs
+# Where tests/memory_map_test.c expects the kernel image to be.
+KERNEL_AT = -no-pie -Wl,--defsym=_kernel_start=0x200000 -Wl,--defsym=_kernel_end=0x215000
+define host_test
+$(HOST_CC) $(2) $(HOST_INC) -o $(BUILD)/$(1)
+$(BUILD)/$(1) $(3)
+endef
+
+test-ahci-probe: | $(BUILD)
+	$(call host_test,ahci_probe_test,-include tests/ahci_probe_stubs.h tests/ahci_probe_test.c adapters/arch/$(ARCH)/ahci.c)
+
+test-pci-cap: | $(BUILD)
+	$(call host_test,pci_cap_test,-DEXO_PCI_UNIT_TEST $(HOST_GC) tests/pci_cap_test.c adapters/arch/$(ARCH)/pci.c)
+
+test-block-cq: | $(BUILD)
+	$(call host_test,block_cq_test,tests/block_cq_test.c)
+
+test-block-async: | $(BUILD)
+	$(call host_test,block_async_test,$(HOST_GC) $(SYNC_STUBS) tests/block_async_test.c)
+
+test-ahci-dma: | $(BUILD)
+	$(call host_test,ahci_dma_test,-fno-pie -no-pie $(HOST_GC) tests/ahci_dma_test.c)
+	$(call host_test,ahci_irq_test,-fno-pie -no-pie $(HOST_GC) tests/ahci_irq_test.c)
+
+test-block: | $(BUILD)
+	$(call host_test,block_test,tests/block_test.c core/block/block.c adapters/arch/$(ARCH)/boot_volume.c)
+	$(call host_test,block_override_test,-DEXO_ALLOW_UNINSPECTABLE_DISK tests/block_test.c core/block/block.c adapters/arch/$(ARCH)/boot_volume.c)
+
+test-boot-image:
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/boot_image_test.py
+
+test-fs-bench:
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/fs_bench_test.py
+
+test-boot-qemu: $(BUILD)/os.img
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/boot_load_qemu.py
+
+test-cap-id: | $(BUILD)
+	$(call host_test,cap_id_test,-O2 tests/cap_id_test.c)
+
+test-dma-pin: | $(BUILD)
+	$(call host_test,dma_pin_test,tests/dma_pin_test.c core/cap/cap.c)
+	$(call host_test,dma_pin_range_test,tests/dma_pin_range_test.c core/cap/cap.c)
+
+test-mmu: | $(BUILD)
+	$(call host_test,mmu_highhalf_test,-include tests/mmu_host_stubs.h tests/mmu_highhalf_test.c adapters/arch/$(ARCH)/mmu.c)
+
+# The frame allocator with the PC's RAM window, then with RAM that starts at 2 GiB.
+test-pmm: | $(BUILD)
+	$(call host_test,pmm_test,tests/pmm_test.c)
+	$(call host_test,pmm_high_test,-Itests/pmm_high tests/pmm_test.c)
+
+# The PC's memory map as the frame allocator is given it.
+test-memory-map: | $(BUILD)
+	$(call host_test,memory_map_test,$(KERNEL_AT) tests/memory_map_test.c adapters/arch/$(ARCH)/memory_map.c)
+
+# The kernel's entropy pool and the keyed function in front of it.
+test-entropy: | $(BUILD)
+	$(call host_test,entropy_test,tests/entropy_test.c)
+
+# The virtio block driver against a model of the device.
+test-virtio-blk: | $(BUILD)
+	$(call host_test,virtio_blk_test,-fno-pie -no-pie tests/virtio_blk_test.c)
+
+# The virtio keyboard driver's device logic, and the virtqueue helper under it, against
+# a model of the device.
+test-virtio-kbd: | $(BUILD)
+	$(call host_test,virtio_kbd_test,tests/virtio_kbd_test.c)
+
+# The virtio GPU driver's device logic against a model of the device: what the screen
+# shows, pixel by pixel, against the test's own drawing of the text cells.
+test-virtio-gpu: | $(BUILD)
+	$(call host_test,virtio_gpu_test,tests/virtio_gpu_test.c)
+
+# The RISC-V page tables (Sv39), with the register and the TLB flushes replaced.
+test-riscv-mmu: | $(BUILD)
+	$(call host_test,riscv_mmu_test,-Iadapters/arch/riscv64 -include tests/riscv_mmu_host_stubs.h tests/riscv_mmu_test.c)
+
+# The RISC-V machine's memory map as the frame allocator is given it, from a device tree.
+test-riscv-memory-map: | $(BUILD)
+	$(call host_test,riscv_memory_map_test,-Iadapters/arch/riscv64 $(KERNEL_AT) tests/riscv_memory_map_test.c adapters/arch/riscv64/memory_map.c)
+
+# The device-tree reader, on a tree built by the test and then damaged.
+test-fdt: | $(BUILD)
+	$(call host_test,fdt_test,tests/fdt_test.c)
+
+test-elf-loader: | $(BUILD)
+	$(call host_test,elf_loader_test,tests/elf_loader_test.c)
+
+test-fs-ring: | $(BUILD)
+	$(call host_test,fs_ring_test,tests/fs_ring_test.c)
+
+test-console-ring: | $(BUILD)
+	$(call host_test,console_ring_test,tests/console_ring_test.c)
+
+# Each shared-memory ring's two ends on two threads, under ThreadSanitizer: it reports an
+# index or a handshake field shared without an atomic operation, and an index published
+# or read with too weak an ordering. Built with clang, whose sanitizer runtime is the
+# one installed here.
+test-ring-races: | $(BUILD)
+	clang -std=c11 -Wall -Wextra -g -O1 -fsanitize=thread -pthread tests/ring_race_test.c $(HOST_INC) -o $(BUILD)/ring_race_test
+	$(BUILD)/ring_race_test
+
+test-fs-server-async: | $(BUILD)
+	mkdir -p $(BUILD)/fs_server_async && printf alpha > $(BUILD)/fs_server_async/a.txt && printf bravo > $(BUILD)/fs_server_async/b.txt
+	python3 tools/mkfs_exo.py $(BUILD)/fs_server_async/fs.img ports/outbound/exo_config.h adapters/user/readme.txt $(BUILD)/fs_server_async/a.txt $(BUILD)/fs_server_async/b.txt > /dev/null
+	$(call host_test,fs_server_async_test,tests/fs_server_async_test.c,$(BUILD)/fs_server_async/fs.img)
+
+test-fs-power-loss: | $(BUILD)
+	mkdir -p $(BUILD)/fs_power_loss && for f in a b d e f g; do printf "file $$f" > $(BUILD)/fs_power_loss/$$f.txt; done
+	python3 tools/mkfs_exo.py $(BUILD)/fs_power_loss/fs.img ports/outbound/exo_config.h adapters/user/readme.txt $(foreach f,a b d e f g,$(BUILD)/fs_power_loss/$(f).txt) > /dev/null
+	$(call host_test,fs_power_loss_test,tests/fs_power_loss_test.c,$(BUILD)/fs_power_loss/fs.img)
+
+test-tsc: | $(BUILD)
+	$(call host_test,tsc_test,tests/tsc_test.c)
+
+test-syscall-frame: | $(BUILD)
+	$(call host_test,syscall_frame_test,tests/syscall_frame_test.c)
+
+test-fs-router-pool: | $(BUILD)
+	$(call host_test,fs_router_pool_test,tests/fs_router_pool_test.c)
+
+test-ipc-sender: | $(BUILD)
+	$(call host_test,ipc_sender_test,tests/ipc_sender_test.c ports/inbound/syscall_ipc.c)
+
+test-notification: | $(BUILD)
+	$(call host_test,notification_test,$(SYNC_STUBS) tests/notification_test.c ports/inbound/syscall_notify.c)
+
+test-sync-ipc: | $(BUILD)
+	$(call host_test,sync_ipc_test,$(SYNC_STUBS) tests/sync_ipc_test.c ports/inbound/syscall_sync.c)
+
+test-sched-io: | $(BUILD)
+	$(call host_test,sched_io_test,$(HOST_GC) tests/sched_io_test.c)
+
+test-sched-slices: | $(BUILD)
+	$(call host_test,sched_slices_test,$(HOST_GC) tests/sched_slices_test.c core/cap/cap.c)
+
+test-syscall-io: | $(BUILD)
+	$(call host_test,syscall_io_test,$(HOST_GC) $(SYNC_STUBS) tests/syscall_io_test.c)
+
+test-syscall-enter: | $(BUILD)
+	$(call host_test,syscall_enter_test,tests/syscall_enter_test.c)
+
+test-trap-policy: | $(BUILD)
+	$(call host_test,trap_policy_test,tests/trap_policy_test.c)
+
+test-exofs-shards: | $(BUILD)
+	$(call host_test,exofs_shards_test,tests/exofs_shards_test.c)
+	python3 tests/mkfs_shards_test.py
+
+# Fuzz targets: make fuzz-<name> [FUZZ_SECONDS=<n>] runs tests/fuzz/<name>_fuzz.c under
+# clang's libFuzzer with both sanitizers for that long and fails on the first report,
+# leaving the input that caused it in $(BUILD)/fuzz/<name>/. The same file built with
+# -DFUZZ_SEED is the program that writes the seeds a run starts from. What a run finds
+# worth keeping stays in $(BUILD)/fuzz/<name>/corpus, and the next run starts from that too.
+# $(call fuzz,<name>,<the seed program's arguments after the seed directory>,
+#        <libFuzzer options>,<files to add to the seeds>)
+FUZZ_CC      = clang -std=c11 -Wall -Wextra -g -O2 -fsanitize=address,undefined -fno-sanitize-recover=all
+FUZZ_SECONDS = 60
+define fuzz
+rm -rf $(BUILD)/fuzz/$(1)/seeds && mkdir -p $(BUILD)/fuzz/$(1)/seeds $(BUILD)/fuzz/$(1)/corpus
+$(FUZZ_CC) -DFUZZ_SEED tests/fuzz/$(1)_fuzz.c $(HOST_INC) -o $(BUILD)/fuzz/$(1)/write_seeds
+$(BUILD)/fuzz/$(1)/write_seeds $(BUILD)/fuzz/$(1)/seeds $(2)
+$(if $(4),cp $(4) $(BUILD)/fuzz/$(1)/seeds)
+$(FUZZ_CC) -fsanitize=fuzzer tests/fuzz/$(1)_fuzz.c $(HOST_INC) -o $(BUILD)/fuzz/$(1)/fuzz
+$(BUILD)/fuzz/$(1)/fuzz -max_total_time=$(FUZZ_SECONDS) -artifact_prefix=$(BUILD)/fuzz/$(1)/ $(3) $(BUILD)/fuzz/$(1)/corpus $(BUILD)/fuzz/$(1)/seeds
+endef
+
+# Any bytes as a program to spawn: a minimal image and the built programs as seeds, and
+# a dictionary of the address map's boundaries.
+fuzz-elf-loader: $(USER_ELFS) $(BUILD)/shell.elf
+	$(call fuzz,elf_loader,$(BUILD)/fuzz/elf_loader/dictionary,-dict=$(BUILD)/fuzz/elf_loader/dictionary,$(USER_ELFS) $(BUILD)/shell.elf)
+
+# Any bytes as the metadata sectors of a filesystem to mount: one seed per format and
+# shard count.
+fuzz-exofs-mount:
+	$(call fuzz,exofs_mount)
+
+$(BUILD)/.cflags: force_cflags | $(BUILD)
+	@printf '%s\n%s\n' "$(CFLAGS)" "$(SHELL_CFLAGS)" | cmp -s - $@ || printf '%s\n%s\n' "$(CFLAGS)" "$(SHELL_CFLAGS)" > $@
+
+$(KERNEL_OBJS) $(SHELL_OBJS) $(USER_OBJS): $(BUILD)/.cflags
+$(SHELL_OBJS) $(USER_OBJS): adapters/user/sdk/exo_util.h ports/outbound/exo_config.h
+
+# --- Kernel objects ---
+vpath %.c $(KERNEL_DIRS)
+# The canary code cannot itself be guarded by the canary.
+CFLAGS_stack_chk = -fno-stack-protector
+
+$(BUILD)/%.o: %.c | $(BUILD)
+	$(CC) $(CFLAGS) $(CFLAGS_$*) -c $< -o $@
+
+$(BUILD)/%.o: adapters/user/drivers/%.c | $(BUILD)
+	$(CC) $(DRIVER_CFLAGS) -c $< -o $@
+
+# --- Kernel Binary ---
+KERNEL_SOURCES = $(wildcard $(addsuffix /*.c,$(KERNEL_DIRS)) adapters/arch/$(ARCH)/*.S \
+                 adapters/user/drivers/*.c)
+DUPLICATE_OBJECTS = $(strip $(foreach name,$(sort $(basename $(notdir $(KERNEL_SOURCES)))), \
+                    $(if $(word 2,$(filter %/$(name).c %/$(name).S,$(KERNEL_SOURCES))),$(name))))
+
+.PHONY: check-unique-objects
+check-unique-objects:
+	@if [ -n "$(DUPLICATE_OBJECTS)" ]; then \
+		echo "ERROR: more than one kernel source file is named: $(DUPLICATE_OBJECTS)"; exit 1; fi
+
+# The built-in drivers are linked into the kernel and run from the part of it that tasks
+# may execute. A call from one of them to anything else in the kernel links without a
+# word and faults when it is made, and the compiler makes such calls of its own accord
+# (memset() and memcpy() for a structure it clears or copies). So what the driver objects
+# leave undefined must be defined among themselves: tools/check_driver_symbols.py refuses
+# the link otherwise.
+DRIVER_OBJS = $(addprefix $(BUILD)/,$(addsuffix .o,$(ARCH_DRIVER_OBJS)))
+NM          = $(patsubst %objcopy,%nm,$(OBJCOPY))
+
+.PHONY: check-driver-symbols
+check-driver-symbols: $(DRIVER_OBJS)
+	@python3 tools/check_driver_symbols.py $(NM) $(DRIVER_OBJS)
+
+# Order-only: the checks run on every build without forcing a relink.
+$(BUILD)/kernel.elf: $(KERNEL_OBJS) $(ASM_OBJS) $(ARCH_LINKER_SCRIPT) | check-unique-objects check-driver-symbols
+	$(LD) -z noexecstack -T $(ARCH_LINKER_SCRIPT) $(KERNEL_OBJS) $(ASM_OBJS) -o $@
+
+$(BUILD)/kernel.bin: $(BUILD)/kernel.elf Makefile
+	$(OBJCOPY) -O binary $< $@
+	@sz=$$(wc -c < $@); \
+	if [ "$$sz" -eq 0 ] || [ "$$sz" -gt 524288 ]; then \
+		echo "ERROR: $@ ($$sz bytes) must be between 1 and 524288 bytes!"; \
+		rm -f $@; \
+		exit 1; \
+	fi
+
+# --- Ring-3 Shell & Apps ---
+$(BUILD)/shell_%.o: adapters/user/shell/%.c | $(BUILD)
+	$(CC) $(SHELL_CFLAGS) -c $< -o $@
+
+# What an architecture links into every Ring-3 program besides the program's own objects
+# (ARCH_USER_LIBS in its arch.mk): the functions its compiler calls of its own accord.
+$(BUILD)/user_compiler_support.o: kernel/compiler_support.c $(BUILD)/.cflags | $(BUILD)
+	$(CC) $(SHELL_CFLAGS) -c $< -o $@
+
+$(BUILD)/shell.elf: $(SHELL_OBJS) $(ARCH_USER_LIBS) adapters/user/user.ld
+	$(LD) -s --gc-sections -z noexecstack -T adapters/user/user.ld $(SHELL_OBJS) $(ARCH_USER_LIBS) -o $@
+	@sz=$$(wc -c < $@); \
+	if [ "$$sz" -gt 32768 ]; then \
+		echo "ERROR: $@ ($$sz bytes) exceeds 32768-byte limit!"; \
+		rm -f $@ $(BUILD)/shell_disk.bin; \
+		exit 1; \
+	fi
+
+$(BUILD)/shell_disk.bin: $(BUILD)/shell.elf
+	cp $< $@
+	truncate -s 32768 $@
+
+$(BUILD)/user_%.o: adapters/user/apps/%.c | $(BUILD)
+	$(CC) $(SHELL_CFLAGS) -c $< -o $@
+
+$(BUILD)/%.elf: $(BUILD)/user_%.o $(ARCH_USER_LIBS) adapters/user/user.ld
+	$(LD) -s --gc-sections -z noexecstack -T adapters/user/user.ld $< $(ARCH_USER_LIBS) -o $@
+
+$(BUILD)/fs.img: tools/mkfs_exo.py ports/outbound/exo_config.h adapters/user/readme.txt $(USER_ELFS)
+	python3 tools/mkfs_exo.py --volume-id random $@ ports/outbound/exo_config.h adapters/user/readme.txt $(USER_ELFS)
+
+$(BUILD)/fs-sharded.img: tools/mkfs_exo.py ports/outbound/exo_config.h adapters/user/readme.txt $(USER_ELFS)
+	python3 tools/mkfs_exo.py --volume-id random --shards 2 $@ ports/outbound/exo_config.h adapters/user/readme.txt $(USER_ELFS)
+
+$(BUILD)/sharded-os.img: $(ARCH_BOOT_PARTS) $(BUILD)/kernel.bin $(BUILD)/shell_disk.bin $(BUILD)/fs-sharded.img $(ARCH_IMAGE_TOOL)
+	$(call arch_boot_image,$@,$(BUILD)/fs-sharded.img)
+
+test-sharded-img: $(BUILD)/sharded-os.img
+	@echo "Created $(BUILD)/sharded-os.img; boot tests use QEMU snapshot mode."
+
+$(BUILD)/os.img: $(ARCH_BOOT_PARTS) $(BUILD)/kernel.bin $(BUILD)/shell_disk.bin $(BUILD)/fs.img $(ARCH_IMAGE_TOOL)
+	$(call arch_boot_image,$@,$(BUILD)/fs.img)
+
+dev-os.img: | $(ARCH_BOOT_PARTS) $(BUILD)/kernel.bin $(BUILD)/shell_disk.bin $(USER_ELFS)
+	@set -eu; \
+	tmp=$$(mktemp -d ./.dev-image.XXXXXX); \
+	trap 'rm -f "$$tmp/fs.img" "$$tmp/os.img"; rmdir "$$tmp"' EXIT; \
+	python3 tools/mkfs_exo.py --volume-id random "$$tmp/fs.img" ports/outbound/exo_config.h adapters/user/readme.txt $(USER_ELFS); \
+	$(call arch_boot_image,"$$tmp/os.img","$$tmp/fs.img"); \
+	ln "$$tmp/os.img" $@; \
+	echo "Created $@ with a fresh filesystem."
+
+dev-image: dev-os.img
+	@echo "dev-os.img is preserved; existing images are not automatically updated."
+
+run-dev: dev-image
+	$(call arch_run,dev-os.img)
+
+run: $(BUILD)/os.img
+	$(call arch_run,$(BUILD)/os.img)
+
+
+-include $(wildcard $(BUILD)/*.d)
+
+clean:
+	rm -rf build
