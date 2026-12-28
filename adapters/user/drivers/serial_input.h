@@ -1,0 +1,99 @@
+#ifndef _ADAPTERS_USER_DRIVERS_SERIAL_INPUT_H_
+#define _ADAPTERS_USER_DRIVERS_SERIAL_INPUT_H_
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "console_ring.h"
+#include "user/sdk/exo_user.h"
+#include "exo_config.h"
+
+/* The console's input on a machine whose console is a serial port. A driver task fills
+ * the console input ring from the port's receiver, as the PS/2 keyboard driver does on a
+ * PC: it sleeps until the port's interrupt line fires, takes every byte the port holds,
+ * and rings the shell's doorbell. The kernel writes its own output to the same port and
+ * never reads it.
+ *
+ * The task is handed three capabilities, told apart by type: the port's interrupt line,
+ * the producer's end of the ring, and the page of the port's registers. What differs
+ * from one kind of port to another is how its receiver is asked two things, which its
+ * driver says here (uart_driver.c for a 16550, pl011_driver.c for a PL011). */
+struct serial_receiver {
+    /* Have the receiver raise the line while a byte waits, or never. */
+    void (*listen)(volatile void *registers, bool on);
+    /* The oldest byte received, if one waits. Once none does, the line has dropped. */
+    bool (*take)(volatile void *registers, uint8_t *byte);
+    /* What the task says, in one line, if it is handed something else. */
+    const char *unidentified;
+};
+
+#define SERIAL_VADDR USER_SCRATCH_VADDR /* where the task maps the registers */
+
+/* What a terminal sends, as the shell expects it: Enter arrives as a carriage return
+ * and Backspace as DEL. */
+static inline char serial_from_terminal(uint8_t byte) {
+    if (byte == '\r') return '\n';
+    if (byte == 0x7F) return '\b';
+    return (char)byte;
+}
+
+static inline __attribute__((noreturn)) void serial_input_run(const struct serial_receiver *port) {
+    cap_id_t irq_cap = EXO_INVALID_CAP, ring_cap = EXO_INVALID_CAP, port_cap = EXO_INVALID_CAP;
+    while (irq_cap == EXO_INVALID_CAP || ring_cap == EXO_INVALID_CAP || port_cap == EXO_INVALID_CAP) {
+        struct exo_cap_info own[8];
+        cap_id_t cap;
+        while ((cap = sys_cap_recv()) == EXO_INVALID_CAP) sys_yield();
+        switch (exo_own_cap_type(cap, own, sizeof(own) / sizeof(own[0]))) {
+        case CAP_IRQ:   irq_cap = cap; break;
+        case CAP_FRAME: ring_cap = cap; break;
+        case CAP_MMIO:  port_cap = cap; break;
+        default:
+            sys_print(port->unidentified);
+            sys_exit(1);
+        }
+    }
+    if (sys_cap_bind(ring_cap, USER_CONSOLE_RING_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0 ||
+        sys_cap_bind(port_cap, SERIAL_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0) sys_exit(1);
+    struct console_ring *ring = (struct console_ring *)USER_CONSOLE_RING_VADDR;
+    volatile void *registers = (volatile void *)SERIAL_VADDR;
+
+    /* Sleep until the line fires or the consumer sends something: no polling. */
+    cap_id_t irq_bell = sys_mailbox_create_doorbell();
+    if (irq_bell == EXO_INVALID_CAP || sys_irq_bind(irq_cap, irq_bell) != 0) sys_exit(1);
+    cap_id_t consumer_bell = EXO_INVALID_CAP;
+    console_ring_announce_producer(ring, (exo_task_t)sys_getpid());
+    port->listen(registers, true);
+
+    for (;;) {
+        /* Clear the wake-up reasons first, then look at every source, then sleep: a
+         * reason that arrives in between makes the wait return at once. */
+        sys_mailbox_take_doorbells();
+        for (cap_id_t sent; (sent = sys_cap_recv()) != EXO_INVALID_CAP;) {
+            if (sent == console_ring_bell(ring)) consumer_bell = sent;
+            else sys_cap_revoke(sent);
+        }
+        if (console_ring_is_shut_down(ring)) {
+            port->listen(registers, false);
+            sys_cap_revoke(ring_cap);
+            sys_cap_revoke(port_cap);
+            sys_cap_revoke(irq_cap);
+            sys_exit(0);
+        }
+
+        int64_t pending = sys_irq_wait(irq_cap);
+        if (pending < 0) sys_exit(1); /* the capability was revoked */
+        if (pending == 0) {
+            if (sys_mailbox_wait(true) != 0) sys_exit(1);
+            continue;
+        }
+
+        bool added = false;
+        for (uint8_t byte; port->take(registers, &byte);)
+            if (console_ring_put(ring, serial_from_terminal(byte))) added = true;
+        /* The port holds nothing more, so its line has dropped: let it interrupt again.
+         * A byte that arrived since the last look raises it at once. */
+        if (sys_irq_done(irq_cap) != 0) sys_exit(1);
+        if (added && consumer_bell != EXO_INVALID_CAP) sys_mailbox_ring(consumer_bell);
+    }
+}
+
+#endif /* !_ADAPTERS_USER_DRIVERS_SERIAL_INPUT_H_ */

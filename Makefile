@@ -18,6 +18,10 @@ CFLAGS  = $(ARCH_CFLAGS) -ffreestanding -fno-builtin -fno-tree-loop-distribute-p
           -Iadapters -Iadapters/arch/$(ARCH) \
           -Iadapters/user/sdk -Iadapters/user/drivers $(EXTRA_CFLAGS)
 
+# The kernel's objects, in link order. Code that runs once, at boot, goes after the code
+# every syscall runs: first_task.o in the middle of the syscall sources moved all that
+# followed it by 333 bytes, 13 off a 16-byte boundary, and a synchronous IPC round trip
+# at one CPU cost 2% more (measured against main on 2026-12-27, 24 boots a side).
 # The kernel's objects, in link order: $(BUILD)/<name>.o comes from <name>.c in one of
 # KERNEL_DIRS, from <name>.S in the architecture's directory, or from adapters/user/drivers
 # for the built-in Ring-3 drivers. A name may be used once across all of them: a second
@@ -30,6 +34,7 @@ KERNEL_OBJS = $(addprefix $(BUILD)/,$(addsuffix .o, \
               cap block elf_loader pmm $(ARCH_TASK_OBJS) \
               sched mailbox kernel_lock syscall trap_policy syscall_mem syscall_ipc syscall_notify syscall_sync syscall_io syscall_block_async \
               $(ARCH_MACHINE_OBJS) \
+              first_task \
               $(ARCH_DRIVER_OBJS)))
 
 ASM_OBJS     = $(addprefix $(BUILD)/,$(addsuffix .o,$(ARCH_ASM_OBJS)))
@@ -149,9 +154,19 @@ test-virtio-gpu: | $(BUILD)
 test-riscv-mmu: | $(BUILD)
 	$(call host_test,riscv_mmu_test,-Iadapters/arch/riscv64 -include tests/riscv_mmu_host_stubs.h tests/riscv_mmu_test.c)
 
+# The 64-bit ARM page tables, with the register, the TLB flushes and where a frame is
+# reached replaced.
+test-aarch64-mmu: | $(BUILD)
+	$(call host_test,aarch64_mmu_test,-Iadapters/arch/aarch64 -include tests/aarch64_mmu_host_stubs.h tests/aarch64_mmu_test.c)
+
 # The RISC-V machine's memory map as the frame allocator is given it, from a device tree.
 test-riscv-memory-map: | $(BUILD)
-	$(call host_test,riscv_memory_map_test,-Iadapters/arch/riscv64 $(KERNEL_AT) tests/riscv_memory_map_test.c adapters/arch/riscv64/memory_map.c)
+	$(call host_test,riscv_memory_map_test,-Iadapters/arch/riscv64 $(KERNEL_AT) tests/riscv_memory_map_test.c adapters/devicetree/tree_memory_map.c)
+
+# What a device-tree machine makes of its virtio transports: the kernel's disks and the
+# devices for tasks, against a model of the transports.
+test-tree-devices: | $(BUILD)
+	$(call host_test,tree_devices_test,tests/tree_devices_test.c)
 
 # The device-tree reader, on a tree built by the test and then damaged.
 test-fdt: | $(BUILD)
@@ -252,8 +267,12 @@ fuzz-elf-loader: $(USER_ELFS) $(BUILD)/shell.elf
 fuzz-exofs-mount:
 	$(call fuzz,exofs_mount)
 
+# What the objects were built with, the linker and its options included: a program linked
+# another way is not relinked for that alone, but one whose objects are rebuilt is. (On
+# 2026-12-27 a page size given to the ARM linker left programs standing that had been
+# linked without it, too large for the filesystem.)
 $(BUILD)/.cflags: force_cflags | $(BUILD)
-	@printf '%s\n%s\n' "$(CFLAGS)" "$(SHELL_CFLAGS)" | cmp -s - $@ || printf '%s\n%s\n' "$(CFLAGS)" "$(SHELL_CFLAGS)" > $@
+	@printf '%s\n%s\n%s\n' "$(CFLAGS)" "$(SHELL_CFLAGS)" "$(LD)" | cmp -s - $@ || printf '%s\n%s\n%s\n' "$(CFLAGS)" "$(SHELL_CFLAGS)" "$(LD)" > $@
 
 $(KERNEL_OBJS) $(SHELL_OBJS) $(USER_OBJS): $(BUILD)/.cflags
 $(SHELL_OBJS) $(USER_OBJS): adapters/user/sdk/exo_util.h ports/outbound/exo_config.h
@@ -308,8 +327,10 @@ check-cast-align:
 check-driver-symbols: $(DRIVER_OBJS)
 	@python3 tools/check_driver_symbols.py $(NM) $(DRIVER_OBJS)
 
-# Order-only: the checks run on every build without forcing a relink.
-$(BUILD)/kernel.elf: $(KERNEL_OBJS) $(ASM_OBJS) $(ARCH_LINKER_SCRIPT) | check-unique-objects check-driver-symbols check-cast-align
+# Order-only: the checks run on every build without forcing a relink. The two makefiles
+# are prerequisites because the order of the objects is theirs: the same objects in
+# another order are another kernel, and nothing else would say so.
+$(BUILD)/kernel.elf: $(KERNEL_OBJS) $(ASM_OBJS) $(ARCH_LINKER_SCRIPT) Makefile adapters/arch/$(ARCH)/arch.mk | check-unique-objects check-driver-symbols check-cast-align
 	$(LD) -z noexecstack -T $(ARCH_LINKER_SCRIPT) $(KERNEL_OBJS) $(ASM_OBJS) -o $@
 
 $(BUILD)/kernel.bin: $(BUILD)/kernel.elf Makefile

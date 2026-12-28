@@ -40,7 +40,7 @@ static uint64_t own_frame(uint64_t vaddr) {
 void virtio_gpu_driver_task(void) {
     cap_id_t irq_cap = EXO_INVALID_CAP, device_cap = EXO_INVALID_CAP;
     cap_id_t cells_cap = EXO_INVALID_CAP, queue_cap = EXO_INVALID_CAP;
-    uint64_t queue_phys = 0;
+    uint64_t queue_phys = 0, device_phys = 0;
     exo_task_t init = 0;
     while (irq_cap == EXO_INVALID_CAP || device_cap == EXO_INVALID_CAP || queue_cap == EXO_INVALID_CAP) {
         struct exo_cap_info own[OWN_CAPS_MAX];
@@ -49,7 +49,10 @@ void virtio_gpu_driver_task(void) {
         const struct exo_cap_info *info = exo_own_cap(cap, own, OWN_CAPS_MAX);
         switch (info ? (enum cap_type)info->type : CAP_NONE) {
         case CAP_IRQ:  irq_cap = cap; break;
-        case CAP_MMIO: device_cap = cap; break;
+        case CAP_MMIO:
+            device_cap = cap;
+            device_phys = info->resource; /* where the registers are: not always a page's start */
+            break;
         case CAP_FRAME:
             if (cells_cap == EXO_INVALID_CAP) {
                 cells_cap = cap;
@@ -65,7 +68,7 @@ void virtio_gpu_driver_task(void) {
     if (sys_cap_bind(cells_cap, CELLS_VADDR, CAP_RIGHT_READ) != 0 ||
         sys_cap_bind(device_cap, REGISTERS_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0 ||
         sys_cap_bind(queue_cap, QUEUE_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0) sys_exit(1);
-    volatile uint32_t *registers = (volatile uint32_t *)REGISTERS_VADDR;
+    volatile uint32_t *registers = exo_registers_at(REGISTERS_VADDR, device_phys);
     const volatile uint16_t *cells = (const volatile uint16_t *)CELLS_VADDR;
 
     uint64_t band_phys[GPU_BAND_FRAMES];

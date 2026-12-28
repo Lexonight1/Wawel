@@ -90,7 +90,7 @@ uint64_t riscv_trap(struct trapframe *tf) {
          * so held back, until the task has served the device (SYS_IRQ_DONE). Completing
          * it here would only have the device interrupt again at once. */
         uint32_t line = riscv_plic_claim();
-        if (riscv_disk_interrupt(line)) riscv_plic_complete(line);
+        if (machine_disk_interrupt(line)) riscv_plic_complete(line);
         else if (line) exo_irq_notify(line);
         return sched_resume_after_irq(frame);
     }

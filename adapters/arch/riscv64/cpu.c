@@ -17,7 +17,7 @@ struct boot_info riscv_boot_info __attribute__((section(".data"))) = {0};
 static struct fdt fdt;
 static bool fdt_opened;
 
-const struct fdt *riscv_fdt(void) {
+const struct fdt *machine_fdt(void) {
     if (!fdt_opened) fdt_opened = fdt_open(&fdt, arch_phys_ptr((uint64_t)(uintptr_t)riscv_boot_info.fdt));
     return fdt_opened ? &fdt : 0;
 }
@@ -46,9 +46,9 @@ static int boot_cpu_node(const struct fdt *fdt) {
 }
 
 void arch_cpu_init(void) {
-    const struct fdt *fdt = riscv_fdt();
+    const struct fdt *fdt = machine_fdt();
     if (!fdt) cpu_fatal("[BOOT] FATAL: the firmware handed over no readable device tree.\n");
-    uint64_t ram_end = riscv_ram_end();
+    uint64_t ram_end = machine_ram_end();
     if (ram_end <= ARCH_RAM_BASE)
         cpu_fatal("[BOOT] FATAL: the device tree describes no memory this kernel can use.\n");
 
@@ -157,7 +157,7 @@ void arch_smp_init(uint64_t bsp_idle_stack_top) {
     boot->hart = riscv_boot_info.hart;
     __atomic_store_n(&boot->online, 1, __ATOMIC_RELEASE);
 
-    const struct fdt *fdt = riscv_fdt();
+    const struct fdt *fdt = machine_fdt();
     bool can_start = sbi_call(SBI_BASE, SBI_BASE_PROBE_EXTENSION, SBI_HART_STATE, 0).value &&
                      sbi_call(SBI_BASE, SBI_BASE_PROBE_EXTENSION, SBI_IPI, 0).value;
     if (!can_start) kprint("[SMP] The firmware cannot start or interrupt other harts; staying on one CPU.\n");

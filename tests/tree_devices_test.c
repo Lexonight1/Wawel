@@ -1,0 +1,214 @@
+/* Host test of what a machine with a device tree makes of its virtio transports: which
+ * are disks, which the kernel keeps (tree_storage.c), and which are devices a task may
+ * drive (tree_devices.c). The tree is QEMU's ARM machine in small: transports 0x200
+ * apart, eight to a page, so that none but the first starts one. The transports are a
+ * model: every register read comes here. */
+#define VIRTIO_UNIT_TEST
+#include <assert.h>
+#include <stdio.h>
+#include "../adapters/devicetree/fdt.c"
+#include "fdt_builder.h"
+#include "../adapters/devicetree/tree_storage.c"
+#include "../adapters/devicetree/tree_devices.c"
+
+/* A transport of the model: where its registers are, what answers there, and which line
+ * the tree names for it. */
+enum { NOT_VIRTIO = 0xFFFF, LEGACY_DISK = 0xFFFE };
+struct transport {
+    uint64_t registers;
+    uint32_t device; /* a virtio device ID, 0 for a transport with no device, or one of the two above */
+    uint32_t line;   /* 0: the tree names none */
+};
+#define PAGE 0x0A003000ULL
+static const struct transport machine[] = {
+    {PAGE + 0x000, 0, 0x30},
+    {PAGE + 0x200, VIRTIO_DEVICE_GPU, 0x31},
+    {PAGE + 0x400, VIRTIO_DEVICE_INPUT, 0x32},
+    {PAGE + 0x600, VIRTIO_DEVICE_INPUT, 0},      /* a device that cannot interrupt */
+    {PAGE + 0x800, NOT_VIRTIO, 0x34},
+    {PAGE + 0xA00, VIRTIO_DEVICE_BLOCK, 0x35},
+    {USER_CODE_BASE, VIRTIO_DEVICE_INPUT, 0x36}, /* registers the kernel has not mapped */
+    {PAGE + 0xC02, VIRTIO_DEVICE_INPUT, 0x37},   /* registers no 32-bit word starts at */
+};
+static const struct transport *transports;
+static unsigned transport_count;
+
+static const struct transport *transport_at(volatile uint32_t *registers) {
+    for (unsigned i = 0; i < transport_count; i++)
+        if (transports[i].registers == (uint64_t)(uintptr_t)registers) return &transports[i];
+    assert(!"a register was read where the tree lists no transport");
+    return 0;
+}
+
+uint32_t virtio_test_read(volatile uint32_t *registers, uint32_t offset) {
+    const struct transport *transport = transport_at(registers);
+    if (offset == REG_MAGIC) return transport->device == NOT_VIRTIO ? 0 : VIRTIO_MAGIC;
+    assert(offset == REG_DEVICE_ID);
+    return transport->device == LEGACY_DISK ? VIRTIO_DEVICE_BLOCK : transport->device;
+}
+
+void virtio_test_write(volatile uint32_t *registers, uint32_t offset, uint32_t value) {
+    (void)registers; (void)offset; (void)value;
+    assert(!"looking for devices writes no register");
+}
+
+/* The tree: the transports as children of the root, among nodes that are none. */
+static struct fdt tree;
+static bool tree_readable;
+const struct fdt *machine_fdt(void) { return tree_readable ? &tree : 0; }
+
+static void build(const struct transport *list, unsigned count) {
+    transports = list;
+    transport_count = count;
+    fdt_build_start();
+    begin("");
+        prop_cells("#address-cells", (uint32_t[]){2}, 1);
+        prop_cells("#size-cells", (uint32_t[]){2}, 1);
+        begin("pl011@9000000");
+            prop("compatible", "arm,pl011", 10);
+            prop_cells("reg", (uint32_t[]){0, 0x09000000, 0, 0x1000}, 4);
+        end();
+        for (unsigned i = 0; i < count; i++) {
+            begin("virtio_mmio");
+                prop("compatible", "virtio,mmio", 12);
+                prop_cells("reg", (uint32_t[]){(uint32_t)(list[i].registers >> 32),
+                                                 (uint32_t)list[i].registers, 0, 0x200}, 4);
+                if (list[i].line) prop_cells("interrupts", &list[i].line, 1);
+            end();
+        }
+    end();
+    finish();
+    tree_readable = fdt_open(&tree, blob);
+    assert(tree_readable);
+}
+
+/* The architecture's two parts, and the block layer and the disk driver as the search
+ * sees them. */
+uint32_t machine_interrupt_line(const struct fdt *fdt, int node) {
+    uint64_t line = 0;
+    return fdt_property_number(fdt, node, "interrupts", &line) ? (uint32_t)line : 0;
+}
+
+/* The controller lets any line through that it is asked for, line 0 included: that a
+ * disk without a line stays polled is the search's rule, not the controller's. It can
+ * be told to refuse once. */
+static uint32_t opened_line;
+static bool refuse_next;
+bool arch_irq_line_open(uint32_t line) {
+    opened_line = line;
+    bool refused = refuse_next;
+    refuse_next = false;
+    return !refused;
+}
+
+static unsigned candidates, incomplete, uninspectable, probes, served, unexamined_said;
+static void *candidate_ctx[BLOCK_MAX_CANDIDATES];
+bool block_candidate_add(const struct block_ops *ops, void *ctx) {
+    assert(ops == &((struct virtio_blk *)ctx)->ops && candidates < BLOCK_MAX_CANDIDATES);
+    candidate_ctx[candidates++] = ctx;
+    return true;
+}
+void block_candidates_mark_incomplete(void) { incomplete++; }
+void block_report_uninspectable(void) { uninspectable++; }
+void kprint(const char *text) { if (strstr(text, "could not be examined")) unexamined_said++; }
+void kprint_hex(uint64_t value) { (void)value; }
+
+enum virtio_blk_probe virtio_blk_probe(struct virtio_blk *dev, volatile uint32_t *registers) {
+    const struct transport *transport = transport_at(registers);
+    probes++;
+    dev->registers = registers;
+    if (transport->device == LEGACY_DISK) return VIRTIO_BLK_UNUSABLE;
+    return transport->device == VIRTIO_DEVICE_BLOCK ? VIRTIO_BLK_READY : VIRTIO_BLK_ABSENT;
+}
+void virtio_blk_interrupt(struct virtio_blk *dev) {
+    assert(dev == candidate_ctx[0]);
+    served++;
+}
+
+static void discover(const struct transport *list, unsigned count) {
+    candidates = incomplete = uninspectable = probes = served = unexamined_said = opened_line = 0;
+    build(list, count);
+    arch_storage_discover(0);
+}
+
+/* The kernel's disks: every transport it can read is asked, a disk is kept, and one it
+ * could not ask makes the search incomplete, which stops the boot. */
+static void test_disks(void) {
+    discover(machine, sizeof(machine) / sizeof(machine[0]));
+    assert(probes == 6);                 /* all but the two whose registers it cannot read */
+    assert(candidates == 1 && ((struct virtio_blk *)candidate_ctx[0])->registers ==
+           (volatile uint32_t *)(uintptr_t)(PAGE + 0xA00));  /* which does not start a page */
+    assert(incomplete == 2 && unexamined_said == 2 && uninspectable == 0);
+
+    /* The disk's interrupt: let through at the architecture's controller on the line the
+     * tree names, served for that line and no other, and for one disk only. */
+    struct virtio_blk *disk = candidate_ctx[0];
+    assert(!machine_disk_interrupt(0x35));
+    /* A controller that refuses the line leaves the disk polled, and free to be asked again. */
+    refuse_next = true;
+    assert(!virtio_blk_listen(disk) && opened_line == 0x35 && !machine_disk_interrupt(0x35));
+    assert(virtio_blk_listen(disk) && opened_line == 0x35);
+    assert(machine_disk_interrupt(0x35) && served == 1);
+    assert(!machine_disk_interrupt(0x31) && !machine_disk_interrupt(0) && served == 1);
+    assert(!virtio_blk_listen(disk));
+
+    /* A disk the driver cannot drive is reported, not passed over. */
+    static const struct transport legacy[] = {{PAGE, LEGACY_DISK, 0x30}, {PAGE + 0x200, VIRTIO_DEVICE_BLOCK, 0}};
+    discover(legacy, 2);
+    assert(candidates == 1 && uninspectable == 1 && incomplete == 0);
+    /* A disk without a line stays polled. */
+    assert(!virtio_blk_listen(candidate_ctx[0]) && opened_line == 0 && !machine_disk_interrupt(0));
+
+    /* One disk more than the block layer keeps apart: not examined, and said so. */
+    struct transport many[BLOCK_MAX_CANDIDATES + 1];
+    for (unsigned i = 0; i <= BLOCK_MAX_CANDIDATES; i++)
+        many[i] = (struct transport){PAGE + 0x200 * i, VIRTIO_DEVICE_BLOCK, 0x30 + i};
+    discover(many, BLOCK_MAX_CANDIDATES + 1);
+    assert(candidates == BLOCK_MAX_CANDIDATES && probes == BLOCK_MAX_CANDIDATES && incomplete == 1);
+
+    /* No tree, no disks, and nothing read. */
+    tree_readable = false;
+    candidates = probes = 0;
+    arch_storage_discover(0);
+    assert(candidates == 0 && probes == 0);
+}
+
+/* The devices for tasks: what answers as a virtio device, is not a disk, and can
+ * interrupt. In the tree's order, each with its registers' own address and its line. */
+static void test_devices_for_tasks(void) {
+    build(machine, sizeof(machine) / sizeof(machine[0]));
+    struct exo_device device;
+    unsigned looked_at = 0;
+    assert(machine_virtio_device_next(&looked_at, &device));
+    assert(device.kind == EXO_DEVICE_VIRTIO_MMIO && device.registers == PAGE + 0x200 && device.irq_line == 0x31);
+    assert(looked_at == 2);
+    assert(machine_virtio_device_next(&looked_at, &device));
+    assert(device.kind == EXO_DEVICE_VIRTIO_MMIO && device.registers == PAGE + 0x400 && device.irq_line == 0x32);
+    /* Not the device without a line, not what is no virtio transport, not the disk, not
+     * the two whose registers the kernel cannot read: every transport has been looked at. */
+    assert(!machine_virtio_device_next(&looked_at, &device) && looked_at == 8);
+    assert(!machine_virtio_device_next(&looked_at, &device));
+
+    /* Asked again from the start, the same two; from the middle, the second alone. */
+    looked_at = 0;
+    assert(machine_virtio_device_next(&looked_at, &device) && device.registers == PAGE + 0x200);
+    looked_at = 2;
+    assert(machine_virtio_device_next(&looked_at, &device) && device.registers == PAGE + 0x400);
+
+    static const struct transport disks_only[] = {{PAGE, VIRTIO_DEVICE_BLOCK, 0x30}, {PAGE + 0x200, 0, 0x31}};
+    build(disks_only, 2);
+    looked_at = 0;
+    assert(!machine_virtio_device_next(&looked_at, &device) && looked_at == 2);
+
+    tree_readable = false;
+    looked_at = 0;
+    assert(!machine_virtio_device_next(&looked_at, &device) && looked_at == 0);
+}
+
+int main(void) {
+    (void)reserve; /* the builder's, for a tree with reservations: this one has none */
+    test_disks();
+    test_devices_for_tasks();
+    puts("Device-tree virtio device tests passed");
+    return 0;
+}

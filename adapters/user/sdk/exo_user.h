@@ -11,6 +11,7 @@
 /* The architecture's syscall instruction and cycle counter: exo_syscall0() to
  * exo_syscall4(), exo_syscall1_extra(), exo_arch_cycles(). */
 #include "user_syscall.h"
+#include "exo_config.h"
 
 static inline __attribute__((noreturn)) void sys_exit(uint64_t code) {
     exo_syscall1(SYS_EXIT, code);
@@ -277,6 +278,15 @@ static inline const struct exo_cap_info *exo_own_cap(cap_id_t cap, struct exo_ca
         if (scratch[i].id == cap) return &scratch[i];
     }
     return 0;
+}
+
+/* Where a device's registers are once the page they are in is bound at `page_vaddr`.
+ * `registers` is their physical address, as the device list and the capability for them
+ * give it. On most machines a device's registers start a page; on QEMU's ARM machine
+ * eight virtio transports share one, and a task that is handed that page for its own
+ * device has the others' registers mapped too: it touches only what this returns. */
+static inline volatile uint32_t *exo_registers_at(uint64_t page_vaddr, uint64_t registers) {
+    return (volatile uint32_t *)(uintptr_t)(page_vaddr + registers % ARCH_PAGE_SIZE);
 }
 
 /* The type of one of the caller's own capabilities; CAP_NONE as exo_own_cap() gives

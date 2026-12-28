@@ -135,6 +135,12 @@ static cap_id_t doorbell_from(exo_task_t driver) {
     }
 }
 
+/* Is this kind of device a serial port? The console is typed on one only where the
+ * machine has no keyboard. */
+static bool serial_port(uint32_t kind) {
+    return kind == EXO_DEVICE_SERIAL_16550 || kind == EXO_DEVICE_SERIAL_PL011;
+}
+
 void init_task(void) {
     /* 1. What the kernel hands over, told apart by type. */
     cap_id_t devices = EXO_INVALID_CAP, disk = EXO_INVALID_CAP, inspect = EXO_INVALID_CAP;
@@ -181,14 +187,15 @@ void init_task(void) {
                 (asked && sys_cap_bind(candidate.registers, PROBE_VADDR, CAP_RIGHT_READ) != 0))
                 fatal("[init] FATAL: Could not look at a device.\n");
         }
-        bool driven = init_machine_driver(device, asked ? (volatile uint32_t *)PROBE_VADDR : 0,
+        bool driven = init_machine_driver(device,
+                                          asked ? exo_registers_at(PROBE_VADDR, device->registers) : 0,
                                           &candidate.driver);
         if (asked && sys_cap_unbind(candidate.registers) != 0)
             fatal("[init] FATAL: Could not let go of a device.\n");
         struct chosen *place = candidate.driver.draws ? &drawn : &input;
         bool better = driven && (!place->found ||
-                                 (place == &input && place->device.kind == EXO_DEVICE_SERIAL_16550 &&
-                                  device->kind != EXO_DEVICE_SERIAL_16550));
+                                 (place == &input && serial_port(place->device.kind) &&
+                                  !serial_port(device->kind)));
         if (!better) {
             if (candidate.registers != EXO_INVALID_CAP) sys_cap_revoke(candidate.registers);
             continue;

@@ -20,7 +20,7 @@ enum { UART_TRANSMIT = 0, UART_LINE_STATUS = 5 };
 static volatile uint8_t *uart; /* the port's registers; null while the firmware prints for us */
 
 bool riscv_serial_port(uint64_t *registers, uint64_t *line) {
-    const struct fdt *fdt = riscv_fdt();
+    const struct fdt *fdt = machine_fdt();
     int parent = FDT_NONE;
     int node = fdt ? fdt_next_compatible(fdt, FDT_NONE, "ns16550a", &parent) : FDT_NONE;
     uint32_t address_cells = fdt_cells(fdt, parent, "#address-cells", 2), len = 0;

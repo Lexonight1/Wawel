@@ -131,7 +131,9 @@ bool exo_cap_bind_page(exo_task_t caller, cap_id_t id, uint64_t target_space,
     if (map_rights & CAP_RIGHT_EXEC) pte_flags |= MMU_MAP_EXEC;
     if (cap->type == CAP_MMIO) pte_flags |= MMU_MAP_NOCACHE;
 
-    if (!mmu_map_page(target_space, vaddr, cap->resource, pte_flags)) {
+    /* A device's registers need not start a page: the capability names where they are,
+     * and what is bound is the page they are in. A frame's capability names its page. */
+    if (!mmu_map_page(target_space, vaddr, cap->resource & ~(uint64_t)(PAGE_SIZE - 1), pte_flags)) {
         return false;
     }
 

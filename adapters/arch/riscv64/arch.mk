@@ -18,7 +18,7 @@ ARCH_CFLAGS = -march=rv64imac_zicsr_zifencei -mabi=lp64 -mcmodel=medany -mno-rel
 ARCH_KERNEL_DIRS  = adapters/devicetree adapters/virtio
 
 ARCH_TASK_OBJS    = mmu context
-ARCH_MACHINE_OBJS = cpu serial_console clock tick plic entropy memory_map boot_volume storage devices \
+ARCH_MACHINE_OBJS = cpu serial_console clock tick plic tree_entropy tree_memory_map tree_boot_volume tree_storage tree_devices devices \
                     trap boot_tasks machine_syscall fdt virtio_blk compiler_support
 ARCH_ASM_OBJS     = entry trap_entry
 # The built-in user-mode drivers this machine boots with, from adapters/user/drivers.

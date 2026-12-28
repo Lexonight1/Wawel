@@ -102,6 +102,15 @@ int main(void) {
     assert(!exo_cap_pin_dma_frame(7, space, address, 512, true, &phys));
     assert(!exo_cap_unpin_dma_frame(mmio));
     assert(exo_cap_revoke(7, mmio));
+
+    /* A device whose registers do not start a page, as eight virtio transports to a page
+     * are on one machine: the capability names their address, binding maps their page,
+     * and whoever maps it adds the offset. */
+    cap_id_t packed = exo_cap_mint(7, CAP_MMIO, 0x0A003C00, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
+    assert(packed && exo_cap_bind_page(7, packed, space, address, CAP_RIGHT_READ | CAP_RIGHT_WRITE));
+    assert(mapped_phys == 0x0A003000 && (mapped_flags & MMU_MAP_NOCACHE));
+    assert(mmu_virt_to_phys(space, address + 0xC00) == 0x0A003C00);
+    assert(exo_cap_revoke(7, packed) && !mapped_space);
     puts("DMA frame pin tests passed");
     return 0;
 }

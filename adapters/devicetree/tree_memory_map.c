@@ -1,5 +1,5 @@
 #include "memory_map.h"
-#include "machine.h"
+#include "devicetree/machine_tree.h"
 
 extern uint8_t _kernel_start[];
 extern uint8_t _kernel_end[];
@@ -59,13 +59,13 @@ static bool region_at(const struct fdt *fdt, size_t index, struct memory_region 
 }
 
 bool arch_memory_next(const struct boot_info *info, size_t *cursor, struct memory_region *out) {
-    (void)info; /* the tree is reached through riscv_fdt() */
-    const struct fdt *fdt = riscv_fdt();
+    (void)info; /* the tree is reached through machine_fdt() */
+    const struct fdt *fdt = machine_fdt();
     return fdt && region_at(fdt, (*cursor)++, out);
 }
 
-uint64_t riscv_ram_end(void) {
-    const struct fdt *fdt = riscv_fdt();
+uint64_t machine_ram_end(void) {
+    const struct fdt *fdt = machine_fdt();
     struct memory_region region;
     uint64_t end = 0;
     /* The usable regions come first. */

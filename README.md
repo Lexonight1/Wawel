@@ -2,7 +2,7 @@
 
 Named for Wawel, the castle hill in Kraków.
 
-A minimal, freestanding 64-bit x86_64 exokernel built from scratch in C and NASM assembly (it also runs on 64-bit RISC-V; see "The Same System on 64-bit RISC-V" below), structured around **Hexagonal Architecture (Ports & Adapters)** enforced by hardware privilege rings. Physical memory frames, IRQs, I/O ports, MMIO regions, disk sectors, and task inspection are multiplexed through unforgeable, generation-tagged **capabilities**, while device drivers, name resolution (`ns.elf`), filesystems (`ExoFS`), and interactive user applications run isolated in Ring 3.
+A minimal, freestanding 64-bit x86_64 exokernel built from scratch in C and NASM assembly (it also runs on 64-bit RISC-V and on 64-bit ARM; see "The Same System on 64-bit RISC-V" and "And on 64-bit ARM" below), structured around **Hexagonal Architecture (Ports & Adapters)** enforced by hardware privilege rings. Physical memory frames, IRQs, I/O ports, MMIO regions, disk sectors, and task inspection are multiplexed through unforgeable, generation-tagged **capabilities**, while device drivers, name resolution (`ns.elf`), filesystems (`ExoFS`), and interactive user applications run isolated in Ring 3.
 
 ---
 
@@ -213,6 +213,29 @@ It needs `riscv64-linux-gnu-gcc` with its binutils and `qemu-system-riscv64`, wh
 `make ARCH=riscv64 run` starts the machine with a disk and a serial console only. A keyboard and a display are devices to add (`-device virtio-keyboard-device -device virtio-gpu-device`), as the tests do: `tests/riscv_boot_qemu.py` boots the machine 56 times in about a minute, and the PC's test suites run on it unchanged with `ARCH=riscv64` in the environment, for example `ARCH=riscv64 python3 tests/fs_router_qemu.py --cpus 4 --normal-build`. `TESTING.md` lists them, and `CLAUDE.md` (known issues) says what the port is made of and what it lacks.
 
 The display driver's font is Spleen 8x16 by Frederic Cambus, under the BSD 2-Clause licence, whose text is kept with the glyphs in `adapters/user/drivers/font_8x16.h`.
+
+## And on 64-bit ARM
+
+The system also runs on 64-bit ARM, on QEMU's `virt` machine with one to eight CPUs: the port is `adapters/arch/aarch64/`, and it shares the device-tree code, the virtio disk, keyboard and display drivers and the test suites with the RISC-V machine. Under QEMU only, and only under emulation.
+
+```bash
+make ARCH=aarch64          # builds into build/aarch64/: kernel.elf, which QEMU loads, and os.img
+make ARCH=aarch64 run      # boots it with the shell on this terminal
+```
+
+It needs `aarch64-linux-gnu-gcc` with its binutils and `qemu-system-aarch64`. What differs from the RISC-V machine:
+
+| | RISC-V `virt` | ARM `virt` |
+| :--- | :--- | :--- |
+| Entered | by OpenSBI, in supervisor mode | by QEMU's loader, at EL1; the kernel refuses to start above EL1 |
+| Where the kernel runs | at RAM's own addresses | in the upper half of the address space, because RAM begins where programs live |
+| Kernel's access to a task's memory | closed outside one window (`sstatus.SUM`) | the same with PAN, on a CPU that has it (`-cpu max`); a CPU of ARMv8.0 has none, and the kernel says so |
+| Syscall | `ecall` | `svc` |
+| Kernel console | a 16550 | a PL011 |
+| Interrupt controller | PLIC, and the firmware | GICv2, and the CPU's own timer |
+| Other CPUs | started and interrupted through the firmware (SBI) | started through the firmware (PSCI), interrupted through the GIC |
+
+**One thing is weaker here than on RISC-V, and deliberately accepted.** A driver task is handed its device's registers as the 4 KiB page they are in. On this machine eight virtio devices share such a page, so the keyboard's and the display's drivers also have the disk's registers mapped. Those drivers are built into the kernel's image and run in user mode to contain their mistakes, not their intentions; here a stray write inside a driver's own page can reach another device, which it cannot on RISC-V. A driver that is not trusted would need the registers kept in the kernel, or a capability that names less than a page.
 
 ---
 

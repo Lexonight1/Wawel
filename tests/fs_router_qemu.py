@@ -210,6 +210,11 @@ def main():
                 print(f"Invalid filesystem rejected ({args.cpus} CPU(s))")
                 return
             wait_for(b"exo> ")
+            # A driver that cannot start its device says so and ends with an error, and the
+            # boot goes on without it: a display nobody draws, say. No task ends that way
+            # on the way to the prompt.
+            if b"exited with non-zero status" in output:
+                raise RuntimeError("a task ended with an error before the prompt")
             if args.block_async_test and b"[BLOCK ASYNC TEST] PASS" not in output:
                 raise RuntimeError("Async block completion test did not pass")
             if args.ahci_staging_test and b"[AHCI STAGING TEST] PASS" not in output:

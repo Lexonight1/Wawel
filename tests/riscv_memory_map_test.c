@@ -12,7 +12,7 @@ extern uint8_t _kernel_start[], _kernel_end[];
 
 static struct fdt tree;
 static bool tree_readable;
-const struct fdt *riscv_fdt(void) { return tree_readable ? &tree : 0; }
+const struct fdt *machine_fdt(void) { return tree_readable ? &tree : 0; }
 
 /* What QEMU's virt machine and OpenSBI hand over, with a second bank of RAM and a
  * reservation in the header block added. `address_cells` is the root's. */
@@ -61,7 +61,7 @@ int main(void) {
     /* RAM first, then what is not the kernel's to hand out, so that the later regions
      * decide where they overlap the earlier. */
     build(2, true);
-    assert(riscv_ram_end() == 0x104000000ULL); /* the end of the higher bank */
+    assert(machine_ram_end() == 0x104000000ULL); /* the end of the higher bank */
     expect(&cursor, 0x80000000ULL, 0x8000000, true);
     expect(&cursor, 0x100000000ULL, 0x4000000, true);
     expect(&cursor, 0x87000000ULL, 0x2000, false);            /* the header's reservation */
@@ -74,12 +74,12 @@ int main(void) {
 
     /* No RAM in the tree, RAM described in cells this kernel does not read, or no tree. */
     build(2, false);
-    assert(riscv_ram_end() == 0);
+    assert(machine_ram_end() == 0);
     build(3, true);
-    assert(riscv_ram_end() == 0);
+    assert(machine_ram_end() == 0);
     tree_readable = false;
     cursor = 0;
-    assert(riscv_ram_end() == 0 && !arch_memory_next(0, &cursor, &region));
+    assert(machine_ram_end() == 0 && !arch_memory_next(0, &cursor, &region));
 
     puts("RISC-V memory map tests passed");
     return 0;

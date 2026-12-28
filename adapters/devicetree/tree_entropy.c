@@ -1,10 +1,5 @@
 #include "entropy.h"
-#include "csr.h"
-#include "machine.h"
-
-uint64_t arch_entropy_counter(void) {
-    return riscv_time();
-}
+#include "devicetree/machine_tree.h"
 
 /* The machine's random bits are the seed the firmware leaves in the device tree
  * (/chosen/rng-seed, 32 bytes from QEMU). They are handed out eight bytes at a time and
@@ -12,7 +7,7 @@ uint64_t arch_entropy_counter(void) {
  * used up there is no hardware randomness left to give. */
 bool arch_entropy_hardware(uint64_t *out) {
     static uint32_t taken;
-    const struct fdt *fdt = riscv_fdt();
+    const struct fdt *fdt = machine_fdt();
     uint32_t len = 0;
     const uint8_t *seed = fdt ? fdt_property(fdt, fdt_node(fdt, "/chosen"), "rng-seed", &len) : 0;
     if (!seed || len < sizeof(*out) || taken > len - sizeof(*out)) return false;

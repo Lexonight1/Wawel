@@ -109,6 +109,14 @@ static void test_task_space(void) {
     assert(mmu_virt_to_phys(first, 1ULL << 38) == 0 && !mmu_check_user_page(first, ~0ULL << 12, false));
     mmu_unmap_page(first, 1ULL << 38);
     assert(allocated == tables);
+    /* Nor is such an address the one inside the half that shares its low 39 bits: it is
+     * not found where that one is mapped, and unmapping it takes nothing away. */
+    uint64_t above = (1ULL << 39) + CODE, upper_half = (~0ULL << 39) + STACK;
+    assert(mmu_virt_to_phys(first, above) == 0 && !mmu_check_user_page(first, above, false));
+    assert(mmu_virt_to_phys(first, upper_half) == 0 && !mmu_check_user_page(first, upper_half, false));
+    mmu_unmap_page(first, above);
+    mmu_unmap_page(first, upper_half);
+    assert(mmu_virt_to_phys(first, CODE) == PHYS && mmu_virt_to_phys(first, STACK) == PHYS + PAGE_SIZE);
 
     /* Unmapping takes the page away and nothing else; unmapping nothing is harmless. */
     mmu_unmap_page(first, CODE);

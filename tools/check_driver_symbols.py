@@ -25,9 +25,13 @@ def symbols(nm, option, objects):
 
 
 def main():
-    if len(sys.argv) < 3:
+    if len(sys.argv) < 2:
         sys.exit(__doc__)
     nm, objects = sys.argv[1], sys.argv[2:]
+    if not objects:
+        # A machine whose port has no driver yet. Said, so that a list emptied by mistake shows.
+        print("check-driver-symbols: this kernel links no built-in driver; nothing to check")
+        return
     defined = symbols(nm, "--defined-only", objects)
     outside = {name: path for name, path in symbols(nm, "--undefined-only", objects).items()
                if name not in defined}

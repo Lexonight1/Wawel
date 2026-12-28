@@ -33,7 +33,7 @@ def compile_user_app(name, directory):
     compiler, flags, linker, libraries = user_toolchain()
     subprocess.run([compiler, *flags, "-c", f"tests/{name}_app.c", "-o", obj], check=True)
     subprocess.run([
-        linker, "-s", "--gc-sections", "-z", "noexecstack", "-T",
+        *linker, "-s", "--gc-sections", "-z", "noexecstack", "-T",
         "adapters/user/user.ld", obj, *libraries, "-o", elf,
     ], check=True)
     return elf

@@ -1,6 +1,6 @@
 #include "block.h"
 #include "exo_config.h"
-#include "machine.h"
+#include "devicetree/machine_tree.h"
 
 /* How this machine recognises the disk to boot from (ports/outbound/block.h). There is
  * no boot loader of ours to carry an identity: whoever starts the kernel names the
@@ -23,10 +23,10 @@ static int hex_digit(char c) {
     return -1;
 }
 
-bool riscv_boot_volume_id(uint8_t id[16]) {
+bool machine_boot_volume_id(uint8_t id[16]) {
     static const char key[] = "boot_vol=";
     enum { KEY = sizeof(key) - 1, DIGITS = 32 };
-    const struct fdt *fdt = riscv_fdt();
+    const struct fdt *fdt = machine_fdt();
     uint32_t len = 0;
     const char *args = fdt ? (const char *)fdt_property(fdt, fdt_node(fdt, "/chosen"), "bootargs", &len) : 0;
     if (!args) return false;
@@ -54,19 +54,19 @@ bool riscv_boot_volume_id(uint8_t id[16]) {
 }
 
 bool arch_boot_identity_present(const struct boot_info *info) {
-    (void)info; /* the arguments are reached through riscv_fdt() */
+    (void)info; /* the arguments are reached through machine_fdt() */
     uint8_t id[16];
-    return riscv_boot_volume_id(id);
+    return machine_boot_volume_id(id);
 }
 
 /* A disk is the boot disk if it has an identity sector with the ID the kernel was told.
- * An ID of all zeroes is never asked for (riscv_boot_volume_id()), so a sector that
+ * An ID of all zeroes is never asked for (machine_boot_volume_id()), so a sector that
  * names none matches nothing. */
 enum boot_disk_verdict arch_boot_disk_check(const struct boot_info *info,
                                             const struct boot_disk *disk) {
     (void)info;
     uint8_t wanted[16];
-    bool match = riscv_boot_volume_id(wanted);
+    bool match = machine_boot_volume_id(wanted);
     if (!disk->read(disk, IDENTITY_LBA)) return BOOT_DISK_UNREADABLE;
     for (unsigned i = 0; i < sizeof(identity_magic); i++)
         if (disk->sector[i] != identity_magic[i]) match = false;

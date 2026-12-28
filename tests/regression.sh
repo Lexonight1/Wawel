@@ -2,7 +2,7 @@
 # The full regression: every host test target, the C host tests again under the
 # sanitizers, each fuzz target for a minute, the QEMU suites on the normal build and on
 # each test-flag build, the RISC-V machine's suite and the PC's suites again on that
-# machine, and three boot loops (460 boots). About 20 minutes.
+# machine, the same for the ARM machine, and three boot loops (460 boots). About 25 minutes.
 #
 #   tests/regression.sh [log-directory]        (default: build/regression)
 #
@@ -74,22 +74,28 @@ done
 echo "## RISC-V"
 run riscv_boot       python3 tests/riscv_boot_qemu.py
 
-# The suites below, on the RISC-V machine: ARCH names the machine to them as it does to
-# make (tests/qemu_board.py). All under TCG: this host cannot run such a guest under KVM.
-rv() {
-    local step=$1
-    shift
-    ARCH=riscv64 run "$step" "$@"
+# The suites below, on another machine: ARCH names the machine to them as it does to make
+# (tests/qemu_board.py). All under TCG: this host cannot run such a guest under KVM.
+# on <arch> <step> <command...>
+on() {
+    local arch=$1 step=$2
+    shift 2
+    ARCH=$arch run "$step" "$@"
 }
-# rv_build [flags]: the RISC-V system with EXTRA_CFLAGS=<flags>; no flags is the normal build.
-rv_build() {
-    local start=$SECONDS
-    if make ARCH=riscv64 "EXTRA_CFLAGS=${1:-}" > "$LOGS/build.log" 2>&1; then
-        echo "## RISC-V build: ${1:-normal}"
+# build_for <arch> [flags]: that machine's system with EXTRA_CFLAGS=<flags>; no flags is
+# the normal build.
+build_for() {
+    local arch=$1 start=$SECONDS
+    if make "ARCH=$arch" "EXTRA_CFLAGS=${2:-}" > "$LOGS/build.log" 2>&1; then
+        echo "## $arch build: ${2:-normal}"
     else
-        report FAIL $((SECONDS - start)) "rv_build" "${1:-normal}: see $LOGS/build.log"
+        report FAIL $((SECONDS - start)) "build_$arch" "${2:-normal}: see $LOGS/build.log"
     fi
 }
+rv() { on riscv64 "$@"; }
+rv_build() { build_for riscv64 "${1:-}"; }
+arm() { on aarch64 "$@"; }
+arm_build() { build_for aarch64 "${1:-}"; }
 echo "## the suites on RISC-V"
 rv rv_router_1       $ROUTER --cpus 1 --normal-build
 rv rv_router_4       $ROUTER --cpus 4 --normal-build
@@ -187,16 +193,46 @@ build -DEXO_NO_DISPLAY_TEST
 run no_display_kvm   $ROUTER --cpus 4 --normal-build --no-display --ahci --ahci-irq --kvm
 run no_display_tcg   $ROUTER --cpus 1 --no-apic --normal-build --no-display
 
+# The ARM system, in a build directory of its own too: its own suite, then the PC's suites
+# on it as on the RISC-V machine, typed on a virtio keyboard with the display attached.
+echo "## ARM"
+run aarch64_boot     python3 tests/aarch64_boot_qemu.py
+echo "## the suites on ARM"
+arm arm_router_1     $ROUTER --cpus 1 --normal-build
+arm arm_router_4     $ROUTER --cpus 4 --normal-build
+arm arm_no_display   $ROUTER --cpus 4 --normal-build --no-display
+arm arm_user_fault_1 python3 tests/user_fault_qemu.py --cpus 1
+arm arm_user_fault_4 python3 tests/user_fault_qemu.py --cpus 4
+arm arm_time_slice_1 python3 tests/time_slice_qemu.py --cpus 1
+arm arm_time_slice_4 python3 tests/time_slice_qemu.py --cpus 4
+arm arm_pool_1       python3 tests/fs_pool_qemu.py --cpus 1
+arm arm_pool_4       python3 tests/fs_pool_qemu.py --cpus 4
+arm arm_sharded_1    python3 tests/exofs_sharded_qemu.py --cpus 1
+arm arm_sharded_4    python3 tests/exofs_sharded_qemu.py --cpus 4
+arm arm_sync_ipc_1   python3 tests/sync_ipc_qemu.py --cpus 1
+arm arm_sync_ipc_4   python3 tests/sync_ipc_qemu.py --cpus 4
+arm arm_notify       python3 tests/notification_qemu.py --cpus 4
+arm arm_ipc_sender   python3 tests/ipc_sender_qemu.py --cpus 4
+arm arm_idle_1       python3 tests/idle_qemu.py --cpus 1
+arm arm_idle_4       python3 tests/idle_qemu.py --cpus 4
+arm_build -DEXO_FS_CRASH_TEST
+arm arm_crash_1      python3 tests/fs_crash_qemu.py --cpus 1
+arm arm_crash_4      python3 tests/fs_crash_qemu.py --cpus 4
+arm_build -DEXO_PRIVACY_TEST
+arm arm_privacy_1    python3 tests/ipc_sender_qemu.py --privacy --cpus 1
+arm arm_privacy_4    python3 tests/ipc_sender_qemu.py --privacy --cpus 4
+arm_build
+
 echo "## boot loops"
 run boots_ahci_kvm   python3 tests/boot_loop_qemu.py 300 --ahci --ahci-irq --kvm
 run boots_ide_kvm    python3 tests/boot_loop_qemu.py 100 --kvm
 run boots_ahci_tcg   python3 tests/boot_loop_qemu.py 60 --ahci --ahci-irq
 
 build
-if grep -q -- '-DEXO_' build/.cflags build/riscv64/.cflags; then
-    report FAIL 0 normal_build "build/.cflags or build/riscv64/.cflags still has a test flag"
+if grep -q -- '-DEXO_' build/.cflags build/riscv64/.cflags build/aarch64/.cflags; then
+    report FAIL 0 normal_build "a .cflags under build/ still has a test flag"
 else
-    report PASS 0 normal_build "restored, no test flag in either build directory"
+    report PASS 0 normal_build "restored, no test flag in any of the three build directories"
 fi
 
 echo "## $((steps - failed)) of $steps steps passed; logs in $LOGS"

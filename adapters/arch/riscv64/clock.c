@@ -1,4 +1,5 @@
 #include "clock.h"
+#include "entropy.h"
 #include "csr.h"
 #include "machine.h"
 
@@ -11,7 +12,7 @@ static uint64_t ticks_per_second;
 static uint64_t first_tick;
 
 bool arch_clock_init(void) {
-    const struct fdt *fdt = riscv_fdt();
+    const struct fdt *fdt = machine_fdt();
     uint64_t frequency;
     /* Slower than a tick a microsecond, the clock could not time what the kernel times. */
     if (!fdt || !fdt_property_number(fdt, fdt_node(fdt, "/cpus"), "timebase-frequency", &frequency) ||
@@ -30,6 +31,11 @@ uint64_t arch_clock_us(void) {
 
 uint64_t arch_clock_cycles_per_us(void) {
     return ticks_per_second / MICROSECONDS;
+}
+
+/* What the entropy pool is stirred with between its hardware samples: the same counter. */
+uint64_t arch_entropy_counter(void) {
+    return riscv_time();
 }
 
 uint64_t riscv_ticks_per_second(void) {

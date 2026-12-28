@@ -39,7 +39,7 @@ static bool boot_hart_phandle(const struct fdt *fdt, uint64_t *phandle) {
 }
 
 bool riscv_plic_init(void) {
-    const struct fdt *fdt = riscv_fdt();
+    const struct fdt *fdt = machine_fdt();
     int parent = FDT_NONE;
     int node = fdt ? fdt_next_compatible(fdt, FDT_NONE, "riscv,plic0", &parent) : FDT_NONE;
     uint32_t reg_len = 0, list_len = 0;
@@ -67,6 +67,12 @@ bool riscv_plic_init(void) {
     *reg(PLIC_THRESHOLD(context)) = 0; /* any priority above 0 interrupts */
     csr_set(sie, SIE_EXTERNAL);
     return true;
+}
+
+/* A device's node names its line as the one number this controller knows it by. */
+uint32_t machine_interrupt_line(const struct fdt *fdt, int node) {
+    uint64_t line = 0;
+    return fdt_property_number(fdt, node, "interrupts", &line) && line <= UINT32_MAX ? (uint32_t)line : 0;
 }
 
 bool riscv_plic_enable(uint32_t line) {

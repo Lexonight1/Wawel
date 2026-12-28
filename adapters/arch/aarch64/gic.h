@@ -1,0 +1,42 @@
+#ifndef _ARCH_AARCH64_GIC_H_
+#define _ARCH_AARCH64_GIC_H_
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/* The machine's interrupt controller (the Arm Generic Interrupt Controller, version 2).
+ * A line that is level-sensitive stays raised until its device is served. Most drivers
+ * are tasks: a line that has interrupted is then held back, which here means disabled
+ * at the controller, until the driver says it is done (SYS_IRQ_DONE). The boot disk's
+ * driver and the timer are in the kernel and are served before the trap returns. */
+
+/* Find the controller in the device tree and let it interrupt this CPU, the boot CPU.
+ * False if the tree has none this kernel can use; then nothing interrupts, the timer
+ * included, and no other CPU is started. */
+bool aarch64_gic_init(void);
+/* Let the controller interrupt the CPU this is called on, and let other CPUs call it.
+ * This CPU as the controller names it, one bit; 0 if there is no controller. */
+uint32_t aarch64_gic_cpu_init(void);
+/* Call the CPU the controller names `cpu_mask`, with one of the sixteen numbers a call
+ * can carry. */
+void aarch64_gic_call(uint32_t cpu_mask, uint32_t number);
+/* Was the interrupt taken another CPU's call? Then *number is the number it carried. */
+bool aarch64_gic_called(uint32_t taken, uint32_t *number);
+/* Let interrupt line `line` through. False if there is no controller or no such line. */
+bool aarch64_gic_enable(uint32_t line);
+/* Hold line `line` back until it is enabled again. */
+void aarch64_gic_disable(uint32_t line);
+/* The interrupt this CPU has just taken, as the controller names it: pass it to
+ * aarch64_gic_line() for the line, and back to aarch64_gic_served(). */
+uint32_t aarch64_gic_take(void);
+/* The line of a taken interrupt; 0 if the controller had none to give, or if it was
+ * another CPU's call, which is not a line. */
+uint32_t aarch64_gic_line(uint32_t taken);
+/* The kernel is done with the interrupt it took. */
+void aarch64_gic_served(uint32_t taken);
+
+/* The line the CPU's own timer raises (the virtual timer of the tree's
+ * "arm,armv8-timer" node); 0 if the tree does not say. */
+uint32_t aarch64_timer_line(void);
+
+#endif /* !_ARCH_AARCH64_GIC_H_ */

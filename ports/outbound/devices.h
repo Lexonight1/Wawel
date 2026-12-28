@@ -17,13 +17,16 @@ enum exo_device_kind {
     EXO_DEVICE_SERIAL_16550, /* a 16550 UART's registers and line: the receiver is a task's */
     EXO_DEVICE_VIRTIO_MMIO,  /* a virtio device behind the memory-mapped transport, which
                               * says itself what it is (its device ID register) */
+    EXO_DEVICE_SERIAL_PL011, /* a PL011 UART's registers and line: the receiver is a task's */
 };
 
 /* Copied to user programs as it is. */
 struct exo_device {
     uint32_t kind;      /* enum exo_device_kind */
     uint32_t irq_line;  /* the interrupt line it raises; 0 if it has none */
-    uint64_t registers; /* the physical address of its page of registers; 0 if it has none */
+    uint64_t registers; /* the physical address of its registers; 0 if it has none. They need
+                         * not start a page: a task binds the page they are in and adds
+                         * the offset (exo_registers_at() in the SDK) */
 };
 _Static_assert(sizeof(struct exo_device) == 16, "copied to user programs: no padding");
 

@@ -19,6 +19,10 @@ passages that mattered quoted and their page given.
 | `engler-1995-exokernel-sosp.pdf` | Engler, Kaashoek, O'Toole: *Exokernel: An Operating System Architecture for Application-Level Resource Management*, SOSP 1995 | https://pdos.csail.mit.edu/6.1810/2019/readings/engler95exokernel.pdf | 2026-12-27 |
 | `lyons-2018-scheduling-context-capabilities-eurosys.pdf` | Lyons, McLeod, Almatary, Heiser: *Scheduling-Context Capabilities: A Principled, Light-Weight Operating-System Mechanism for Managing Time*, EuroSys 2018 | https://sel4.systems/Research/pdfs/scheduling-context-capabilities.pdf | 2026-12-27 |
 
+| `qemu-9.2.0-docs-system-arm-virt.rst` | QEMU's page on the ARM `virt` machine (its options, and where a guest finds the device tree) | https://gitlab.com/qemu-project/qemu/-/raw/v9.2.0/docs/system/arm/virt.rst | 2026-12-27 |
+| `linux-6.6-arm64-booting.rst` | Linux's boot protocol for 64-bit ARM (the state a kernel is entered in, the `Image` header) | https://raw.githubusercontent.com/torvalds/linux/v6.6/Documentation/arch/arm64/booting.rst | 2026-12-27 |
+| `linux-6.6-uapi-psci.h` | The PSCI function numbers and results, as Linux has them | https://raw.githubusercontent.com/torvalds/linux/v6.6/include/uapi/linux/psci.h | 2026-12-27 |
+
 Read on the web and not kept as a file:
 
 | What | Where | On |
@@ -38,4 +42,5 @@ Fetched and kept in git, because their own terms allow copying:
 |---|---|
 | `cpu-time.md` | How have other kernels handed CPU time to programs as something they hold, and what does a directed yield donate? |
 | `licence.md` | Which licence lets anyone use the system for free and makes commercial use something to pay for? |
+| `aarch64-port.md` | What are the rules of QEMU's 64-bit ARM machine that a port must not guess: entry, other CPUs, interrupts, page tables, the user-access window, randomness? With the probe it was measured by, in `aarch64-probe/`. |
 | `table-commit.md` | Is writing a new table over the copy that is not live a known design, and what does making it asynchronous rest on? |

@@ -173,10 +173,19 @@ static inline void *gpu_request(struct virtio_gpu *gpu, uint32_t type, uint32_t 
 /* Do the next thing there is to do, if no command is with the device: a step of setting
  * the picture up, the transfer of a row whose cells changed, or the flush that puts the
  * transferred rows on the screen. `cells` is the display's TEXT_ROWS rows. */
+/* Rows of the picture, across its whole width, a field at a time: the driver is a
+ * built-in task with no memcpy(), and to copy a rectangle from a constant the compiler
+ * calls one (for ARM it did; the build's check of the drivers' symbols refused it). */
+static inline void gpu_rows(struct gpu_rect *rect, uint32_t top, uint32_t height) {
+    rect->x = 0;
+    rect->y = top;
+    rect->width = DISPLAY_WIDTH;
+    rect->height = height;
+}
+
 static inline enum virtio_gpu_step virtio_gpu_step(struct virtio_gpu *gpu,
                                                    const volatile uint16_t *cells) {
     if (gpu->busy) return GPU_WAITING;
-    const struct gpu_rect whole = {0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT};
     if (gpu->stage == GPU_CREATE) {
         struct gpu_resource_create_2d *create =
             gpu_request(gpu, GPU_CMD_RESOURCE_CREATE_2D, sizeof(*create));
@@ -195,7 +204,7 @@ static inline enum virtio_gpu_step virtio_gpu_step(struct virtio_gpu *gpu,
         }
     } else if (gpu->stage == GPU_SET_SCANOUT) {
         struct gpu_set_scanout *scanout = gpu_request(gpu, GPU_CMD_SET_SCANOUT, sizeof(*scanout));
-        scanout->rect = whole;
+        gpu_rows(&scanout->rect, 0, DISPLAY_HEIGHT);
         scanout->scanout_id = GPU_SCANOUT;
         scanout->resource_id = GPU_RESOURCE;
     } else {
@@ -207,7 +216,7 @@ static inline enum virtio_gpu_step virtio_gpu_step(struct virtio_gpu *gpu,
             struct gpu_transfer_to_host_2d *transfer =
                 gpu_request(gpu, GPU_CMD_TRANSFER_TO_HOST_2D, sizeof(*transfer));
             /* The row's place in the picture; its pixels start the backing. */
-            transfer->rect = (struct gpu_rect){0, row * FONT_HEIGHT, DISPLAY_WIDTH, FONT_HEIGHT};
+            gpu_rows(&transfer->rect, row * FONT_HEIGHT, FONT_HEIGHT);
             transfer->offset = 0;
             transfer->resource_id = GPU_RESOURCE;
             gpu->undrawn &= ~(1U << row);
@@ -218,8 +227,8 @@ static inline enum virtio_gpu_step virtio_gpu_step(struct virtio_gpu *gpu,
             if (none || row >= gpu->unflushed_end) gpu->unflushed_end = row + 1;
         } else if (gpu->unflushed_top != gpu->unflushed_end) {
             struct gpu_resource_flush *flush = gpu_request(gpu, GPU_CMD_RESOURCE_FLUSH, sizeof(*flush));
-            flush->rect = (struct gpu_rect){0, gpu->unflushed_top * FONT_HEIGHT, DISPLAY_WIDTH,
-                                            (gpu->unflushed_end - gpu->unflushed_top) * FONT_HEIGHT};
+            gpu_rows(&flush->rect, gpu->unflushed_top * FONT_HEIGHT,
+                     (gpu->unflushed_end - gpu->unflushed_top) * FONT_HEIGHT);
             flush->resource_id = GPU_RESOURCE;
             gpu->unflushed_top = gpu->unflushed_end = gpu->transfers = 0;
         } else {
