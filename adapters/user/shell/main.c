@@ -90,6 +90,10 @@ static void run_command(const char *line, struct console_ring *ring) {
         cmd_caps(inspect_cap_handle);
     } else if (streq(line, "mycaps")) {
         cmd_caps(EXO_INVALID_CAP);
+#ifdef EXO_TRACE
+    } else if (streq(line, "trace")) {
+        cmd_trace();
+#endif
     } else if (streq(line, "mem")) {
         uint64_t free_pages = sys_mem_info();
         shell_puts("Free 4 KiB frames: ");

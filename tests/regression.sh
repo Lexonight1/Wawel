@@ -128,6 +128,9 @@ rv rv_crash_4        python3 tests/fs_crash_qemu.py --cpus 4
 rv_build -DEXO_PRIVACY_TEST
 rv rv_privacy_1      python3 tests/ipc_sender_qemu.py --privacy --cpus 1
 rv rv_privacy_4      python3 tests/ipc_sender_qemu.py --privacy --cpus 4
+rv_build -DEXO_TRACE
+rv rv_trace_1        python3 tests/trace_qemu.py --cpus 1
+rv rv_trace_4        python3 tests/trace_qemu.py --cpus 4
 rv_build
 
 build
@@ -189,6 +192,10 @@ run high_ids_idle    python3 tests/idle_qemu.py --cpus 4 --kvm --max-wakeups 5
 build -DEXO_MAILBOX_TEST
 run core_mailbox     $ROUTER --cpus 4 --normal-build --boot-only --mailbox-test
 # The boot code hands over no display: the shell must come up on the console alone.
+# The flight recorder: what it records must be a possible history on every machine.
+build -DEXO_TRACE
+run trace_kvm        python3 tests/trace_qemu.py --cpus 4 --kvm
+run trace_tcg        python3 tests/trace_qemu.py --cpus 1 --no-apic
 build -DEXO_NO_DISPLAY_TEST
 run no_display_kvm   $ROUTER --cpus 4 --normal-build --no-display --ahci --ahci-irq --kvm
 run no_display_tcg   $ROUTER --cpus 1 --no-apic --normal-build --no-display
@@ -221,6 +228,9 @@ arm arm_crash_4      python3 tests/fs_crash_qemu.py --cpus 4
 arm_build -DEXO_PRIVACY_TEST
 arm arm_privacy_1    python3 tests/ipc_sender_qemu.py --privacy --cpus 1
 arm arm_privacy_4    python3 tests/ipc_sender_qemu.py --privacy --cpus 4
+arm_build -DEXO_TRACE
+arm arm_trace_1      python3 tests/trace_qemu.py --cpus 1
+arm arm_trace_4      python3 tests/trace_qemu.py --cpus 4
 arm_build
 
 echo "## boot loops"
@@ -229,6 +239,13 @@ run boots_ide_kvm    python3 tests/boot_loop_qemu.py 100 --kvm
 run boots_ahci_tcg   python3 tests/boot_loop_qemu.py 60 --ahci --ahci-irq
 
 build
+# A normal kernel has nothing of the flight recorder in it: not a function, not a byte of
+# its ring. A hook that was not compiled out would show here as a symbol.
+if readelf -sW build/kernel.elf build/riscv64/kernel.elf build/aarch64/kernel.elf | grep -q 'exo_trace\| ring$'; then
+    report FAIL 0 trace_off "a normal kernel holds a symbol of the flight recorder"
+else
+    report PASS 0 trace_off "no kernel of a normal build holds anything of the flight recorder"
+fi
 if grep -q -- '-DEXO_' build/.cflags build/riscv64/.cflags build/aarch64/.cflags; then
     report FAIL 0 normal_build "a .cflags under build/ still has a test flag"
 else

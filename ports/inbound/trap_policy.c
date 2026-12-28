@@ -1,3 +1,4 @@
+#include "trace/trace.h"
 #include "trap_policy.h"
 #include "syscall.h"
 #include "block.h"
@@ -8,6 +9,7 @@
 #include "smp/kernel_lock.h"
 
 uint64_t exo_timer_tick(uint64_t frame) {
+    exo_trace(EXO_TRACE_TICK, 0, 0, 0);
     sched_tick_begin();
     block_irq_tick();
 

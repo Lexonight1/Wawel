@@ -50,6 +50,10 @@ static inline void arch_syscall_return(struct trapframe *tf, uint64_t value) {
     x86_frame_write(tf, X86_FRAME_RAX, value);
 }
 
+static inline uint64_t arch_syscall_result(const struct trapframe *tf) {
+    return x86_frame_read(tf, X86_FRAME_RAX);
+}
+
 static inline void arch_syscall_return_extra(struct trapframe *tf, unsigned index, uint64_t value) {
     switch (index) {
     case 1: x86_frame_write(tf, X86_FRAME_RDX, value); break;

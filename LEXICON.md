@@ -57,6 +57,9 @@ Shared names for this project. Use these terms in code, commits and discussion.
 | **Registers' page** | The 4 KiB page a device's registers are in, which is what a driver task binds. The registers need not start it: the device list and the `CAP_MMIO` capability give their address, and `exo_registers_at()` adds the offset. On ARM's machine eight virtio transports share one page. |
 | **PL011** | The serial port of the ARM machine: the kernel's console there, as the 16550 is on RISC-V and COM1 on a PC. |
 | **Machine tree** | The device tree as the boot code shared by RISC-V and ARM reaches it: `machine_fdt()`, which each architecture supplies, with `machine_interrupt_line()`, which says which interrupt line a node names (`adapters/devicetree/machine_tree.h`). |
+| **Flight recorder** | The kernel's record of its last 4,096 events, in a build with `-DEXO_TRACE` only (`core/trace/`): one ring for all CPUs, written under the kernel lock, the oldest event overwritten by the newest. |
+| **Read-out** | The recorder's events taken out by a program, oldest first (`SYS_TRACE_READ`, the shell's `trace`). It begins with a header (the counter's rate, the events lost since the last) and stops the recording until a read comes back short. |
+| **Stamp** | An event a task puts into the flight recorder itself: a tag and a value (`SYS_TRACE`), in order among the kernel's own events. |
 | **Before and after** | How a change that should change nothing is checked: the same commands on an untouched copy of the commit before and on the working tree, their output compared (`TESTING.md`). |
 | **Boot hart** | The hart the firmware enters the kernel on. It is CPU 0 whatever its hart ID, and the only one the timer and the devices interrupt. |
 | **Software interrupt** | On RISC-V, the interrupt one CPU raises on another through the firmware. One bit carries every reason, so the sender leaves the reason in the target's `ipi_reasons` first. |

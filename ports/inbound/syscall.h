@@ -66,6 +66,13 @@ enum exo_syscall_num {
                             or pass on (CAP_TIME_SLICE), or EXO_INVALID_CAP */
     SYS_YIELD_TO = 51, /* arg0 = task -> 0 once the caller runs again, having given the rest of its
                           turn to that task; -1 at once if the task cannot run now */
+    /* The flight recorder (core/trace/trace.h), in a build with -DEXO_TRACE only: any other
+     * kernel answers -1 to both. */
+    SYS_TRACE = 53, /* arg0 = tag, arg1 = value: the caller's own stamp among the events -> 0 */
+    SYS_TRACE_READ = 54, /* arg0 = inspect cap, arg1 = struct exo_trace_event out[], arg2 = max
+                            (1 to EXO_TRACE_READ_MAX) -> events written / -1. The first read
+                            stops the recording and begins with a header; a read that returns
+                            fewer than max has emptied the ring, and recording goes on */
 #ifdef EXO_AHCI_PROBE_TEST
     SYS_PCI_CONFIG_READ = 40, /* arg0 = PCI cap, arg1 = BDF, arg2 = aligned offset */
     SYS_AHCI_PROBE_MMIO = 41, /* arg0 = PCI cap, arg1 = BDF -> read-only MMIO cap */

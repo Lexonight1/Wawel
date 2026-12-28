@@ -1,3 +1,4 @@
+#include "trace/trace.h"
 #include "sched.h"
 #include "console.h"
 #include "context.h"
@@ -490,6 +491,9 @@ static void leave_cpu(struct task *task, uint32_t cpu_idx) {
 /* The task in `slot` is this CPU's from here on; its saved frame is what to resume. */
 static uint64_t run_task(uint32_t cpu_idx, int slot) {
     struct task *t = &tasks[slot];
+    if (current_idx[cpu_idx] != slot)
+        exo_trace(EXO_TRACE_SWITCH, t->id, current_idx[cpu_idx] >= 0 ? tasks[current_idx[cpu_idx]].id : 0,
+                  last_slice[cpu_idx]);
     current_idx[cpu_idx] = slot;
     t->running_cpu = cpu_idx;
     turn_began[cpu_idx] = tick_number;
@@ -614,6 +618,7 @@ uint64_t sched_schedule(uint64_t current_frame) {
     if (previous_runnable && next != previous) leave_cpu(&tasks[previous], cpu_idx);
     if (next >= 0) return run_task(cpu_idx, next);
 
+    if (previous >= 0) exo_trace(EXO_TRACE_SWITCH, 0, tasks[previous].id, last_slice[cpu_idx]);
     current_idx[cpu_idx] = -1;
     exo_syscall_set_current_task(0);
     if (mmu_current_space() != base_kernel_space) {

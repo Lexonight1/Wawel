@@ -43,6 +43,10 @@ static inline void arch_syscall_return(struct trapframe *tf, uint64_t value) {
     aarch64_frame_write(tf, AARCH64_FRAME_X0, value);
 }
 
+static inline uint64_t arch_syscall_result(const struct trapframe *tf) {
+    return aarch64_frame_read(tf, AARCH64_FRAME_X0);
+}
+
 static inline void arch_syscall_return_extra(struct trapframe *tf, unsigned index, uint64_t value) {
     if (index >= 1 && index <= 3)
         aarch64_frame_write(tf, (enum aarch64_frame_slot)(AARCH64_FRAME_X0 + index), value);

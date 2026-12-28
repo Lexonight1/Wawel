@@ -42,5 +42,6 @@ Fetched and kept in git, because their own terms allow copying:
 |---|---|
 | `cpu-time.md` | How have other kernels handed CPU time to programs as something they hold, and what does a directed yield donate? |
 | `licence.md` | Which licence lets anyone use the system for free and makes commercial use something to pay for? |
+| `trace.md` | How do other kernels keep a record of what they did (FreeBSD's KTR, Linux's ring buffer, Zircon's ktrace), and why is this one's a single ring under the kernel lock? |
 | `aarch64-port.md` | What are the rules of QEMU's 64-bit ARM machine that a port must not guess: entry, other CPUs, interrupts, page tables, the user-access window, randomness? With the probe it was measured by, in `aarch64-probe/`. |
 | `table-commit.md` | Is writing a new table over the copy that is not live a known design, and what does making it asynchronous rest on? |

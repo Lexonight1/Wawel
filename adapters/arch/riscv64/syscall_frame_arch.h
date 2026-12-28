@@ -44,6 +44,10 @@ static inline void arch_syscall_return(struct trapframe *tf, uint64_t value) {
     riscv_frame_write(tf, RISCV_FRAME_A0, value);
 }
 
+static inline uint64_t arch_syscall_result(const struct trapframe *tf) {
+    return riscv_frame_read(tf, RISCV_FRAME_A0);
+}
+
 static inline void arch_syscall_return_extra(struct trapframe *tf, unsigned index, uint64_t value) {
     if (index >= 1 && index <= 3)
         riscv_frame_write(tf, (enum riscv_frame_slot)(RISCV_FRAME_A0 + index), value);

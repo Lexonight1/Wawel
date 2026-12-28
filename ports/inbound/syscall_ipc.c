@@ -1,3 +1,4 @@
+#include "trace/trace.h"
 #include "syscall_internal.h"
 #include "sync_ipc.h"
 #include "sched/sched.h"
@@ -56,6 +57,7 @@ bool exo_mailbox_send(exo_task_t caller, exo_task_t dest, cap_id_t id, uint16_t 
 
     task_mailbox[dest_slot][free_slot] = (struct mailbox_entry){id, caller, uid, gid};
     exo_notification_mailbox_ready(dest, id);
+    exo_trace(EXO_TRACE_MAILBOX_SEND, caller, dest, id);
     return true;
 }
 

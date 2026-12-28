@@ -129,3 +129,63 @@ void cmd_kill(const char *arg) {
         shell_puts("\n");
     }
 }
+
+#ifdef EXO_TRACE
+/* A number in hexadecimal, without leading zeroes, and a space after it. */
+static char *put_hex(char *at, uint64_t value) {
+    char digits[16];
+    int count = 0;
+    do {
+        digits[count++] = "0123456789abcdef"[value & 15];
+        value >>= 4;
+    } while (value);
+    while (count) *at++ = digits[--count];
+    *at++ = ' ';
+    return at;
+}
+
+/* A line of the read-out: `label` and then `count` numbers. It is written with one call,
+ * so that no other task's output lands in it, and to the console alone: the lines are
+ * for a program to read, there are thousands of them, and drawing and scrolling each on
+ * the display took a PC under KVM 7 ms a line, half a minute for a full ring. */
+static void trace_line(const char *label, const uint64_t *numbers, int count) {
+    static char line[16 + 6 * 17 + 2];
+    char *at = line;
+    while (*label) *at++ = *label++;
+    for (int i = 0; i < count; i++) at = put_hex(at, numbers[i]);
+    at[-1] = '\n';
+    sys_write(1, line, (size_t)(at - line));
+}
+
+/* `trace`: read the kernel's flight recorder out and print it, one event a line, six
+ * numbers each: time, CPU, type, task, and the event's two values (core/trace/trace.h).
+ * The numbers are for a program to read (tests/trace_report.py); the first event is the
+ * header, with the counter's rate and how many events were lost. The recording stops at
+ * the first read and goes on when a read comes back short, so the printing does not
+ * fill the ring it is emptying. The events are not put on the stack: there is a page of
+ * it, and they are two kilobytes. */
+void cmd_trace(void) {
+    enum { BATCH = 64 };
+    static struct exo_trace_event events[BATCH];
+    uint64_t total = 0;
+    int64_t count;
+    trace_line("[trace] begin ", 0, 0);
+    do {
+        count = sys_trace_read(inspect_cap_handle, events, BATCH);
+        if (count < 0) {
+            shell_puts("[trace] ERROR: the read was refused\n");
+            return;
+        }
+        for (int64_t i = 0; i < count; i++) {
+            const struct exo_trace_event *event = &events[i];
+            trace_line("[trace] ", (uint64_t[]){event->time, event->cpu, event->type, event->task,
+                                                event->arg0, event->arg1}, 6);
+        }
+        total += (uint64_t)count;
+    } while (count == BATCH);
+    trace_line("[trace] end ", &total, 1);
+    shell_puts("Trace: ");
+    shell_print_uint(total);
+    shell_puts(" events written to the console.\n");
+}
+#endif

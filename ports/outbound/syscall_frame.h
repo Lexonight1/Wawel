@@ -16,12 +16,15 @@ static inline uint64_t arch_syscall_number(const struct trapframe *tf);
 static inline uint64_t arch_syscall_arg(const struct trapframe *tf, unsigned index);
 /* The value the task sees the syscall return. */
 static inline void arch_syscall_return(struct trapframe *tf, uint64_t value);
+/* That value, read back: what the last arch_syscall_return() wrote. Before one, it is
+ * whatever the register held, which on some machines is an argument. */
+static inline uint64_t arch_syscall_result(const struct trapframe *tf);
 /* A second, third or fourth result, for the few calls that return more than one:
  * `index` 1 to 3, anything else is ignored. One may share a register with an argument,
  * so read the arguments first. */
 static inline void arch_syscall_return_extra(struct trapframe *tf, unsigned index, uint64_t value);
 
-/* The architecture defines the four functions above, inline: every syscall runs through
+/* The architecture defines the five functions above, inline: every syscall runs through
  * them. The header is adapters/arch/<arch>/syscall_frame_arch.h, found on the include
  * path; it must leave struct trapframe incomplete. */
 #include "syscall_frame_arch.h"

@@ -8,6 +8,7 @@
 #include "sched/sched.h"
 #include "block_cq.h"
 #include "devices.h"
+#include "trace/trace.h"
 /* The architecture's syscall instruction and cycle counter: exo_syscall0() to
  * exo_syscall4(), exo_syscall1_extra(), exo_arch_cycles(). */
 #include "user_syscall.h"
@@ -261,6 +262,20 @@ static inline exo_task_t sys_spawn_as(const void *elf_buf, size_t elf_size,
 
 static inline int64_t sys_ps(cap_id_t inspect_cap, struct exo_task_info *out, size_t max_entries) {
     return (int64_t)exo_syscall3(SYS_PS, inspect_cap, (uint64_t)(uintptr_t)out, max_entries);
+}
+
+/* The flight recorder, in a kernel built with -DEXO_TRACE; any other answers -1 to both.
+ * A stamp of the caller's own among the kernel's events: a tag and a value. */
+static inline int64_t sys_trace(uint64_t tag, uint64_t value) {
+    return (int64_t)exo_syscall2(SYS_TRACE, tag, value);
+}
+
+/* Take events out of the recorder, oldest first, for the holder of the right to inspect
+ * tasks: how many were written, or -1. The first read stops the recording and begins
+ * with a header; read again while a read returns `max_events`, and no more: a read that
+ * returns fewer has emptied the ring, and the recording has gone on. */
+static inline int64_t sys_trace_read(cap_id_t inspect_cap, struct exo_trace_event *out, size_t max_events) {
+    return (int64_t)exo_syscall3(SYS_TRACE_READ, inspect_cap, (uint64_t)(uintptr_t)out, max_events);
 }
 
 static inline int64_t sys_caps(cap_id_t inspect_cap, struct exo_cap_info *out, size_t max_entries) {

@@ -41,6 +41,7 @@ def main():
     parser.add_argument("--notification-test", action="store_true")
     parser.add_argument("--user-fault-test", action="store_true")
     parser.add_argument("--time-test", action="store_true")
+    parser.add_argument("--trace-test", action="store_true")
     parser.add_argument("--pool-test", action="store_true")
     parser.add_argument("--bench", action="store_true")
     parser.add_argument("--ipc-bench", action="store_true")
@@ -396,6 +397,34 @@ def main():
                 run_shell("run hello.elf", b"Spawned Task")
                 shares = ":".join(group.decode() for group in counts.groups())
                 print(f"Time slices: lent turns counted {shares} for 3:2:1 ({args.cpus} CPU(s))")
+                return
+            if args.trace_test:
+                import trace_report
+                # What the boot left in the recorder is read out and thrown away. Then a
+                # task that never yields, so that there are ticks and turns to see, and the
+                # program whose trail the read-out must hold; it runs last, because the
+                # ring keeps the newest events.
+                def read_out():
+                    began = time.monotonic()
+                    readout = trace_report.last_readout(run_shell("trace", b"[trace] end ", routed=False))
+                    trace_report.check(readout)
+                    return readout, time.monotonic() - began
+
+                _, seconds = read_out()
+                # A client and a server that exchange synchronous messages.
+                start_service("sync_srv.elf", b"[SYNC SERVER] READY", routed=False)
+                run_program("sync_cli.elf", b"[SYNC IPC TEST] PASS", routed=False)
+                messages, _ = read_out()
+                sent, answered = trace_report.check_messages(messages)
+                run_shell("bg spinner.elf", b"Background Task", routed=False)
+                run_program("trace.elf", b"[TRACE APP] done", routed=False)
+                readout, busy_seconds = read_out()
+                task = trace_report.check_trail(readout)
+                print(trace_report.report(readout))
+                print(f"Flight recorder: three possible histories; {sent} synchronous messages and "
+                      f"{answered} replies that pair up; task {task}'s trail, event for event; a read-out "
+                      f"takes {seconds:.1f} s at an idle prompt and {busy_seconds:.1f} s beside a busy task "
+                      f"({args.cpus} CPU(s))")
                 return
             if args.notification_test:
                 start_service("notify_srv.elf", b"[NOTIFY SERVER] READY")

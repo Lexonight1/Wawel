@@ -1,3 +1,4 @@
+#include "trace/trace.h"
 #include "syscall_internal.h"
 #include "sync_ipc.h"
 #include "sched/sched.h"
@@ -10,6 +11,7 @@ static bool copy_in(uint64_t space, uint64_t address, struct exo_ipc_message *ms
 }
 
 static void finish_error(struct task *task, int error) {
+    exo_trace(EXO_TRACE_SYNC_ERROR, task->id, (uint64_t)(int64_t)error, 0);
     struct trapframe *tf = (struct trapframe *)(uintptr_t)task->saved_frame;
     arch_syscall_return(tf, (uint64_t)(int64_t)error);
     task->ipc_wait_target = 0;
@@ -49,6 +51,7 @@ static int deliver(struct task *sender, struct task *receiver) {
         receiver->ipc_wait_target = 0;
         sched_wake_task(receiver);
     }
+    exo_trace(EXO_TRACE_SYNC_SEND, sender->id, receiver->id, 0);
     return 0;
 }
 
@@ -129,6 +132,7 @@ static int reply(struct task *caller, uint64_t space, cap_id_t reply_id, uint64_
     target->ipc_wait_target = 0;
     target->ipc_reply = EXO_INVALID_CAP;
     sched_wake_task(target);
+    exo_trace(EXO_TRACE_SYNC_REPLY, caller->id, target->id, 0);
     return 0;
 }
 

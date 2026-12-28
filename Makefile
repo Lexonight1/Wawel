@@ -27,14 +27,14 @@ CFLAGS  = $(ARCH_CFLAGS) -ffreestanding -fno-builtin -fno-tree-loop-distribute-p
 # for the built-in Ring-3 drivers. A name may be used once across all of them: a second
 # file of the same name would replace the first one's object. check-unique-objects, which
 # the kernel link depends on, refuses such a tree.
-KERNEL_DIRS = kernel core/block core/cap core/elf core/mm core/sched core/smp \
+KERNEL_DIRS = kernel core/block core/cap core/elf core/mm core/sched core/smp core/trace \
               ports/inbound adapters/arch/$(ARCH) $(ARCH_KERNEL_DIRS)
 KERNEL_OBJS = $(addprefix $(BUILD)/,$(addsuffix .o, \
               main stack_chk console \
               cap block elf_loader pmm $(ARCH_TASK_OBJS) \
               sched mailbox kernel_lock syscall trap_policy syscall_mem syscall_ipc syscall_notify syscall_sync syscall_io syscall_block_async \
               $(ARCH_MACHINE_OBJS) \
-              first_task \
+              first_task trace \
               $(ARCH_DRIVER_OBJS)))
 
 ASM_OBJS     = $(addprefix $(BUILD)/,$(addsuffix .o,$(ARCH_ASM_OBJS)))
@@ -222,6 +222,10 @@ test-sync-ipc: | $(BUILD)
 
 test-sched-io: | $(BUILD)
 	$(call host_test,sched_io_test,$(HOST_GC) tests/sched_io_test.c)
+
+# The flight recorder's ring (a build with -DEXO_TRACE has it; the test defines the flag).
+test-trace: | $(BUILD)
+	$(call host_test,trace_test,tests/trace_test.c)
 
 test-sched-slices: | $(BUILD)
 	$(call host_test,sched_slices_test,$(HOST_GC) tests/sched_slices_test.c core/cap/cap.c)

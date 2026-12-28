@@ -1,3 +1,4 @@
+#include "trace/trace.h"
 #include "syscall_internal.h"
 #include "elf_loader.h"
 #include "console.h"
@@ -185,6 +186,7 @@ bool exo_syscall_io_init(void) {
 static cap_id_t irq_bells[EXO_IRQ_LINES];
 
 void exo_irq_notify(uint32_t irq_line) {
+    exo_trace(EXO_TRACE_IRQ, 0, irq_line, 0);
     if (irq_line >= EXO_IRQ_LINES) {
         /* No driver can have bound it, so nobody will serve the device. */
         kprint("[IRQ] An interrupt on a line beyond the kernel's books was dropped.\n");

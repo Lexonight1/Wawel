@@ -1,0 +1,47 @@
+"""Broken versions of the flight recorder's ring: what it keeps, what it loses and says it
+lost, and when it records.
+
+Run it: python3 tests/broken_versions.py tests/broken_versions/trace.py"""
+TARGET = "test-trace"
+RING = 'core/trace/trace.c'
+BROKEN = [
+    (RING, 'recording goes on during a read-out',
+     '    if (reading) return;\n', ''),
+    (RING, 'a read-out does not stop the recording',
+     '        reading = true;\n', ''),
+    (RING, 'the recording never goes on again',
+     'void exo_trace_resume(void) {\n    reading = false;\n}', 'void exo_trace_resume(void) {\n}'),
+    (RING, 'a full ring is taken for an empty one',
+     '    if (recorded - taken > EXO_TRACE_EVENTS) {', '    if (recorded - taken > 2 * EXO_TRACE_EVENTS) {'),
+    (RING, 'the event before the ring is full counts as lost',
+     '    if (recorded - taken > EXO_TRACE_EVENTS) {', '    if (recorded - taken >= EXO_TRACE_EVENTS) {'),
+    (RING, 'overwritten events are not counted',
+     '        lost++;\n', ''),
+    (RING, 'the count of lost events is never cleared',
+     '        lost = 0;\n', ''),
+    (RING, 'the header does not say how many were lost',
+     '.arg0 = arch_clock_cycles_per_us(), .arg1 = lost,', '.arg0 = arch_clock_cycles_per_us(), .arg1 = 0,'),
+    (RING, "the header does not give the counter's rate",
+     '.arg0 = arch_clock_cycles_per_us(), .arg1 = lost,', '.arg0 = 0, .arg1 = lost,'),
+    (RING, 'the header is given at every take',
+     '    if (!reading) {\n        reading = true;', '    {\n        reading = true;'),
+    (RING, 'the newest event comes out first',
+     '    *out = ring[taken++ % EXO_TRACE_EVENTS];', '    *out = ring[(recorded - 1 - taken++) % EXO_TRACE_EVENTS];'),
+    (RING, 'an event is handed out and kept',
+     '    *out = ring[taken++ % EXO_TRACE_EVENTS];', '    *out = ring[taken % EXO_TRACE_EVENTS];'),
+    (RING, 'an empty ring hands out what it last held',
+     '    if (taken == recorded) return false;\n', ''),
+    (RING, 'the two values of an event change places',
+     '.time = arch_entropy_counter(), .arg0 = arg0, .arg1 = arg1,', '.time = arch_entropy_counter(), .arg0 = arg1, .arg1 = arg0,'),
+    (RING, 'an event carries no time',
+     '.time = arch_entropy_counter(), .arg0 = arg0, .arg1 = arg1,', '.time = 0, .arg0 = arg0, .arg1 = arg1,'),
+    (RING, 'an event carries no CPU',
+     '        .task = task, .cpu = (uint16_t)arch_cpu_id(), .type = (uint16_t)type,',
+     '        .task = task, .cpu = 0, .type = (uint16_t)type,'),
+    (RING, 'an event carries no task',
+     '        .task = task, .cpu = (uint16_t)arch_cpu_id(), .type = (uint16_t)type,',
+     '        .task = 0, .cpu = (uint16_t)arch_cpu_id(), .type = (uint16_t)type,'),
+    (RING, 'the ring wraps one event early',
+     '    ring[recorded % EXO_TRACE_EVENTS] = (struct exo_trace_event){',
+     '    ring[recorded % (EXO_TRACE_EVENTS - 1)] = (struct exo_trace_event){'),
+]
