@@ -1,13 +1,13 @@
 #include "shell.h"
 
-/* The display's text cells (text_cells.h): a PC's VGA memory, or a frame that a display
- * driver task draws from each time display_bell rings. */
+/* The shell's text cells (text_cells.h): a frame that the task that holds the display
+ * shows each time display_bell rings. */
 volatile uint16_t *vga_buf = (volatile uint16_t *)0;
 cap_id_t display_bell = EXO_INVALID_CAP;
 static int vga_row = 0;
 static int vga_col = 0;
 
-/* The cells changed: a display that is drawn by a driver task shows it once told. */
+/* The cells changed: the task that shows them does so once told. */
 static void display_changed(void) {
     if (vga_buf && display_bell != EXO_INVALID_CAP) sys_mailbox_ring(display_bell);
 }

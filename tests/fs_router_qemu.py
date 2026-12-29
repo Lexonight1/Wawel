@@ -42,6 +42,9 @@ def main():
     parser.add_argument("--user-fault-test", action="store_true")
     parser.add_argument("--time-test", action="store_true")
     parser.add_argument("--trace-test", action="store_true")
+    parser.add_argument("--console-log-test", action="store_true")
+    parser.add_argument("--console-switch-test", action="store_true",
+                        help="F12 and F10 switch the display between the shell and the console log")
     parser.add_argument("--pool-test", action="store_true")
     parser.add_argument("--bench", action="store_true")
     parser.add_argument("--ipc-bench", action="store_true")
@@ -397,6 +400,26 @@ def main():
                 run_shell("run hello.elf", b"Spawned Task")
                 shares = ":".join(group.decode() for group in counts.groups())
                 print(f"Time slices: lent turns counted {shares} for 3:2:1 ({args.cpus} CPU(s))")
+                return
+            if args.console_log_test:
+                import console_log_qemu
+                # The shell read the log out while it was root, before its prompt: that
+                # must be the console's own text up to there. At the prompt it is refused.
+                printed = console_log_qemu.check_boot_readout(bytes(output))
+                console_log_qemu.check_refusal(run_shell("log", console_log_qemu.REFUSED, routed=False))
+                print(f"Console log: root read back the {printed} characters the console had been "
+                      f"given, byte for byte; the shell at its prompt was refused ({args.cpus} CPU(s))")
+                return
+            if args.console_switch_test:
+                import console_switch_qemu
+                import guest_screen
+                summary = console_switch_qemu.check(
+                    console=lambda: bytes(output),
+                    run_shell=lambda line, expected: run_shell(line, expected, routed=False),
+                    wait_for=wait_for,
+                    press=lambda key: qmp("human-monitor-command", {"command-line": f"sendkey {key} 30"}),
+                    screen=lambda: guest_screen.rows(qmp, directory, PC))
+                print(f"Console switch: {summary} ({args.cpus} CPU(s))")
                 return
             if args.trace_test:
                 import trace_report

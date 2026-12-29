@@ -42,6 +42,7 @@ void cmd_rm(const char *filename);
 
 void cmd_ps(void);
 void cmd_caps(cap_id_t insp_cap);
+void cmd_log(void);
 #ifdef EXO_TRACE
 void cmd_trace(void);
 #endif

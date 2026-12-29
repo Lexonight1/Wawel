@@ -19,7 +19,7 @@ pointers, not as checked facts.
   interfere with each other, and that running without syncs can break consistency after
   a crash (openldap-devel list, 2018:
   https://www.openldap.org/lists/openldap-devel/201806/msg00003.html). ExoFS states the
-  same two assumptions in `CLAUDE.md`, section 4: a write never damages sectors outside
+  same two assumptions as the filesystem's own: a write never damages sectors outside
   its range, and a flush is honoured.
 * A fork, libmdbx, keeps three meta pages, so that one committed page is never at risk
   while another is written (https://erthink.github.io/libmdbx/intro.html).
@@ -37,7 +37,7 @@ Read on 2026-12-27:
   inside the filesystem's sectors, and hands back whatever tag the task gave
   (`ports/inbound/syscall_block_async.c`). A table copy is at most 5 sectors.
 * On an AHCI disk a write is not queued: it waits until the drive holds no read and
-  holds back the reads behind it (`CLAUDE.md`, section 4). So a worker that no longer
+  holds back the reads behind it. So a worker that no longer
   blocks during a table write does not make the drive serve reads during it; what it
   can do is take requests and have them waiting at the drive. How much that is worth is
   a measurement, not a deduction.
@@ -48,5 +48,5 @@ The asynchronous commit was written, tested and measured, and changed nothing th
 benchmark shows: the third point above was the whole story. With twelve runs a side in
 turn, read p99 at queue depth 28 was 15.05 against 14.82 million cycles and every other
 figure's range overlapped as well. It was not merged; it is on the branch
-`async-commit` of the development repository, which is not published. `CLAUDE.md`, known issues, has the numbers and what they mean for where
-to look next: at the disk, for one that queues writes.
+`async-commit` of the development repository, which is not published. Where to look
+next, by those numbers: at the disk, for one that queues writes.

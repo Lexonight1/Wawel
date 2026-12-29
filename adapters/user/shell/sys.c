@@ -130,7 +130,6 @@ void cmd_kill(const char *arg) {
     }
 }
 
-#ifdef EXO_TRACE
 /* A number in hexadecimal, without leading zeroes, and a space after it. */
 static char *put_hex(char *at, uint64_t value) {
     char digits[16];
@@ -144,11 +143,11 @@ static char *put_hex(char *at, uint64_t value) {
     return at;
 }
 
-/* A line of the read-out: `label` and then `count` numbers. It is written with one call,
- * so that no other task's output lands in it, and to the console alone: the lines are
- * for a program to read, there are thousands of them, and drawing and scrolling each on
- * the display took a PC under KVM 7 ms a line, half a minute for a full ring. */
-static void trace_line(const char *label, const uint64_t *numbers, int count) {
+/* A line for a program to read: `label` and then `count` numbers. It is written with one
+ * call, so that no other task's output lands in it, and to the console alone: a read-out
+ * of the flight recorder is thousands of them, and drawing and scrolling each on the
+ * display took a PC under KVM 7 ms a line, half a minute for a full ring. */
+static void console_line(const char *label, const uint64_t *numbers, int count) {
     static char line[16 + 6 * 17 + 2];
     char *at = line;
     while (*label) *at++ = *label++;
@@ -157,6 +156,40 @@ static void trace_line(const char *label, const uint64_t *numbers, int count) {
     sys_write(1, line, (size_t)(at - line));
 }
 
+/* `log`: print the kernel's console log, the last 16 KiB the console was given, between
+ * a `[log] begin` line and a `[log] end` line with two numbers: how many characters were
+ * printed, and how many more the console was given before them that the log no longer
+ * holds. Only as far as the end was when the command began: what it prints is itself
+ * console text, and following it would never end. And to the console alone, where the
+ * text came from. The kernel gives the log to root only, so at the prompt, where the
+ * shell is an ordinary user, this says so and prints nothing. */
+void cmd_log(void) {
+    static char text[256];
+    uint64_t end = UINT64_MAX;
+    if (sys_console_read(inspect_cap_handle, &end, text, sizeof(text)) != 0) {
+        shell_puts("log: refused. The console log is for root, with the right to inspect tasks.\n");
+        return;
+    }
+    console_line("[log] begin ", 0, 0);
+    uint64_t position = 0, printed = 0, missed = 0;
+    while (position < end) {
+        uint64_t asked = position;
+        size_t wanted = end - position < sizeof(text) ? (size_t)(end - position) : sizeof(text);
+        int64_t count = sys_console_read(inspect_cap_handle, &position, text, wanted);
+        if (count < 0) {
+            shell_puts("[log] ERROR: the read was refused\n");
+            return;
+        }
+        missed += position - (uint64_t)count - asked;
+        /* Nothing, short of the end: a CPU is in the middle of printing a character. */
+        if (count == 0) break;
+        sys_write(1, text, (size_t)count);
+        printed += (uint64_t)count;
+    }
+    console_line("[log] end ", (uint64_t[]){printed, missed}, 2);
+}
+
+#ifdef EXO_TRACE
 /* `trace`: read the kernel's flight recorder out and print it, one event a line, six
  * numbers each: time, CPU, type, task, and the event's two values (core/trace/trace.h).
  * The numbers are for a program to read (tests/trace_report.py); the first event is the
@@ -169,7 +202,7 @@ void cmd_trace(void) {
     static struct exo_trace_event events[BATCH];
     uint64_t total = 0;
     int64_t count;
-    trace_line("[trace] begin ", 0, 0);
+    console_line("[trace] begin ", 0, 0);
     do {
         count = sys_trace_read(inspect_cap_handle, events, BATCH);
         if (count < 0) {
@@ -178,12 +211,12 @@ void cmd_trace(void) {
         }
         for (int64_t i = 0; i < count; i++) {
             const struct exo_trace_event *event = &events[i];
-            trace_line("[trace] ", (uint64_t[]){event->time, event->cpu, event->type, event->task,
+            console_line("[trace] ", (uint64_t[]){event->time, event->cpu, event->type, event->task,
                                                 event->arg0, event->arg1}, 6);
         }
         total += (uint64_t)count;
     } while (count == BATCH);
-    trace_line("[trace] end ", &total, 1);
+    console_line("[trace] end ", &total, 1);
     shell_puts("Trace: ");
     shell_print_uint(total);
     shell_puts(" events written to the console.\n");

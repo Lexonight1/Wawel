@@ -19,17 +19,17 @@ SECTIONS {
     .text : AT(ADDR(.text) - KERNEL_OFFSET) {
         *(.text.boot)
         *(.text.entry)
-        *(EXCLUDE_FILE(*shell_loader.o *pl011_driver.o *virtio_kbd_driver.o *virtio_gpu_driver.o *init_task.o *init_arm_virt.o) .text*)
+        *(EXCLUDE_FILE(*shell_loader.o *pl011_driver.o *virtio_kbd_driver.o *virtio_gpu_driver.o *init_task.o *init_arm_virt.o *console_task.o) .text*)
     } :rx
 
     .rodata : AT(ADDR(.rodata) - KERNEL_OFFSET) {
-        *(EXCLUDE_FILE(*shell_loader.o *pl011_driver.o *virtio_kbd_driver.o *virtio_gpu_driver.o *init_task.o *init_arm_virt.o) .rodata*)
+        *(EXCLUDE_FILE(*shell_loader.o *pl011_driver.o *virtio_kbd_driver.o *virtio_gpu_driver.o *init_task.o *init_arm_virt.o *console_task.o) .rodata*)
     } :rx
 
     . = ALIGN(4096);
 
     .data : AT(ADDR(.data) - KERNEL_OFFSET) {
-        *(EXCLUDE_FILE(*shell_loader.o *pl011_driver.o *virtio_kbd_driver.o *virtio_gpu_driver.o *init_task.o *init_arm_virt.o) .data*)
+        *(EXCLUDE_FILE(*shell_loader.o *pl011_driver.o *virtio_kbd_driver.o *virtio_gpu_driver.o *init_task.o *init_arm_virt.o *console_task.o) .data*)
     } :rw
 
     /* The built-in user-mode drivers: linked to run at the start of user addresses, and
@@ -46,6 +46,7 @@ SECTIONS {
         *pl011_driver.o(.text* .rodata*)
         *virtio_kbd_driver.o(.text* .rodata*)
         *virtio_gpu_driver.o(.text* .rodata*)
+        *console_task.o(.text* .rodata*)
     } :urx
 
     . = ALIGN(4096);
@@ -55,7 +56,7 @@ SECTIONS {
     .bss : AT(ADDR(.bss) - KERNEL_OFFSET) {
         _bss_start = .;
         *(COMMON)
-        *(EXCLUDE_FILE(*shell_loader.o *pl011_driver.o *virtio_kbd_driver.o *virtio_gpu_driver.o *init_task.o *init_arm_virt.o) .bss*)
+        *(EXCLUDE_FILE(*shell_loader.o *pl011_driver.o *virtio_kbd_driver.o *virtio_gpu_driver.o *init_task.o *init_arm_virt.o *console_task.o) .bss*)
         _bss_end = .;
     } :rw
 
@@ -68,6 +69,7 @@ SECTIONS {
         *pl011_driver.o(.data* .bss*)
         *virtio_kbd_driver.o(.data* .bss*)
         *virtio_gpu_driver.o(.data* .bss*)
+        *console_task.o(.data* .bss*)
     } :rw
     ASSERT(SIZEOF(.user_rw) == 0, "Built-in user-mode drivers must not have writable globals")
 

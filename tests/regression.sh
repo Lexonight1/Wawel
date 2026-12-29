@@ -114,6 +114,8 @@ rv rv_notify         python3 tests/notification_qemu.py --cpus 4
 rv rv_ipc_sender     python3 tests/ipc_sender_qemu.py --cpus 4
 rv rv_idle_1         python3 tests/idle_qemu.py --cpus 1
 rv rv_idle_4         python3 tests/idle_qemu.py --cpus 4
+rv rv_console_switch_1 python3 tests/console_switch_qemu.py --cpus 1
+rv rv_console_switch_4 python3 tests/console_switch_qemu.py --cpus 4
 # RAM reached through an alias only: a physical address taken for a pointer faults.
 rv_build -DEXO_RAM_ALIAS_TEST
 rv rv_alias_router   $ROUTER --cpus 4 --normal-build
@@ -131,6 +133,9 @@ rv rv_privacy_4      python3 tests/ipc_sender_qemu.py --privacy --cpus 4
 rv_build -DEXO_TRACE
 rv rv_trace_1        python3 tests/trace_qemu.py --cpus 1
 rv rv_trace_4        python3 tests/trace_qemu.py --cpus 4
+rv_build -DEXO_CONSOLE_LOG_TEST
+rv rv_console_log_1  python3 tests/console_log_qemu.py --cpus 1
+rv rv_console_log_4  python3 tests/console_log_qemu.py --cpus 4
 rv_build
 
 build
@@ -140,6 +145,10 @@ run idle_kvm_2cpu    python3 tests/idle_qemu.py --cpus 2 --kvm --max-wakeups 5
 run idle_tcg_4       python3 tests/idle_qemu.py --cpus 4
 run idle_tcg_1       python3 tests/idle_qemu.py --cpus 1
 run shell_exit       python3 tests/shell_exit_qemu.py
+# The consoles on one display: F12 shows the console log, F10 the shell again.
+run console_switch_kvm python3 tests/console_switch_qemu.py --cpus 4 --kvm
+run console_switch_tcg python3 tests/console_switch_qemu.py --cpus 4
+run console_switch_1   python3 tests/console_switch_qemu.py --cpus 1 --no-apic
 run ide_1cpu         $ROUTER --cpus 1 --no-apic --normal-build
 run ide_4cpu         $ROUTER --cpus 4 --normal-build
 run ide_4cpu_kvm     $ROUTER --cpus 4 --normal-build --kvm
@@ -196,6 +205,10 @@ run core_mailbox     $ROUTER --cpus 4 --normal-build --boot-only --mailbox-test
 build -DEXO_TRACE
 run trace_kvm        python3 tests/trace_qemu.py --cpus 4 --kvm
 run trace_tcg        python3 tests/trace_qemu.py --cpus 1 --no-apic
+# The console log: what root reads back is what the console was given, on every machine.
+build -DEXO_CONSOLE_LOG_TEST
+run console_log_kvm  python3 tests/console_log_qemu.py --cpus 4 --kvm
+run console_log_tcg  python3 tests/console_log_qemu.py --cpus 1 --no-apic
 build -DEXO_NO_DISPLAY_TEST
 run no_display_kvm   $ROUTER --cpus 4 --normal-build --no-display --ahci --ahci-irq --kvm
 run no_display_tcg   $ROUTER --cpus 1 --no-apic --normal-build --no-display
@@ -222,6 +235,8 @@ arm arm_notify       python3 tests/notification_qemu.py --cpus 4
 arm arm_ipc_sender   python3 tests/ipc_sender_qemu.py --cpus 4
 arm arm_idle_1       python3 tests/idle_qemu.py --cpus 1
 arm arm_idle_4       python3 tests/idle_qemu.py --cpus 4
+arm arm_console_switch_1 python3 tests/console_switch_qemu.py --cpus 1
+arm arm_console_switch_4 python3 tests/console_switch_qemu.py --cpus 4
 arm_build -DEXO_FS_CRASH_TEST
 arm arm_crash_1      python3 tests/fs_crash_qemu.py --cpus 1
 arm arm_crash_4      python3 tests/fs_crash_qemu.py --cpus 4
@@ -231,6 +246,9 @@ arm arm_privacy_4    python3 tests/ipc_sender_qemu.py --privacy --cpus 4
 arm_build -DEXO_TRACE
 arm arm_trace_1      python3 tests/trace_qemu.py --cpus 1
 arm arm_trace_4      python3 tests/trace_qemu.py --cpus 4
+arm_build -DEXO_CONSOLE_LOG_TEST
+arm arm_console_log_1 python3 tests/console_log_qemu.py --cpus 1
+arm arm_console_log_4 python3 tests/console_log_qemu.py --cpus 4
 arm_build
 
 echo "## boot loops"

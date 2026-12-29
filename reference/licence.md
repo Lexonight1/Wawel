@@ -1,7 +1,7 @@
 # The licence
 
-Decided on 2026-12-27, before the repository is made public. The user's aim, in their
-words: "would like if anyone makes money on it we get a licensing fee".
+Decided on 2026-12-27, before the repository is made public. The author's aim: anyone
+may read, run and change the code, and whoever makes money with it pays a licence fee.
 
 ## What was chosen
 
@@ -33,7 +33,7 @@ Read from the text itself (`LICENSE`):
 
 ## What was considered and not chosen
 
-From the assistant's knowledge of these licences, not from their texts, which were not
+From what is generally known of these licences, not from their texts, which were not
 fetched:
 
 * **BSD 2-Clause** (the display font's licence, and the first suggestion): anyone may

@@ -1,29 +1,38 @@
 #include <stdbool.h>
 #include "init_task.h"
+#include "console_task.h"
 #include "shell_loader.h"
 #include "user/sdk/exo_user.h"
 #include "exo_config.h"
 
 /* The first task. The kernel starts it alone, with one time slice to run on, and hands it
  * the machine: the right to the machine's devices (CAP_DEVICES), the time slices nobody
- * holds (CAP_TIME_POOL), the boot disk, and the right to inspect tasks. It decides what
- * the kernel used to decide while booting:
+ * holds (CAP_TIME_POOL), the boot disk, and the right to inspect tasks, twice: once for
+ * whoever starts the programs, once for the task that shows the console log. It decides
+ * what the kernel used to decide while booting:
  *
  *   which device the console is typed on: a keyboard if the machine has one, as on a PC,
  *   and otherwise its serial port. The console input ring has one producer;
  *   what the display is: a PC's text cells as they are, or cells that a driver task
  *   draws, with the doorbell that tells that driver;
  *   which driver is started for which device, and what each is handed;
+ *   that a machine with a display gets the console task (console_task.c), which holds
+ *   the input and the display and is to the shell what their drivers would have been:
+ *   it fills a ring of its own for the shell and shows the cells the shell writes;
  *   who gets CPU time: one slice for each task it starts, and the rest, with the right
  *   to hand them out, for whoever starts the programs;
- *   that the shell loader gets the disk, the ring's other end, the display, the time
- *   slices and the right to inspect tasks, in that order, which it passes on to the shell.
+ *   that the shell loader gets the disk, a console input ring's other end, the display,
+ *   the time slices and the right to inspect tasks, in that order, which it passes on to
+ *   the shell.
  *
  * Then it sleeps, for good. It must not end: the frames it lends to drivers whose devices
  * write into memory are its own, and a device goes on writing until it is reset, whatever
  * becomes of its driver. */
 #define PROBE_VADDR  USER_SCRATCH_VADDR /* where a device's registers are looked at */
 #define MAX_DEVICES  16
+/* The most capabilities this task holds: what it is handed, its frames, a doorbell on
+ * its way from the task that made it to the task that rings it. */
+#define OWN_CAPS_MAX 24
 #define HANDOVER_TIMEOUT_MS 5000U       /* for a task to take what it is sent, or to answer */
 
 /* Sleep for good, giving back whatever is sent here: nothing to do, and nothing to poll. */
@@ -119,20 +128,31 @@ static exo_task_t start_driver(cap_id_t devices, cap_id_t time, const struct cho
     return task;
 }
 
-/* The doorbell a display driver makes for the task that prints, sent here by `driver`. */
-static cap_id_t doorbell_from(exo_task_t driver) {
+/* The doorbell a task that shows text cells makes for the task that writes them, sent
+ * here by `shower`: a display's driver, or the console task. */
+static cap_id_t doorbell_from(exo_task_t shower) {
     uint64_t deadline = exo_deadline_ms(HANDOVER_TIMEOUT_MS);
     for (;;) {
-        struct exo_cap_info own[MAX_DEVICES];
+        struct exo_cap_info own[OWN_CAPS_MAX];
         exo_task_t sender = 0;
         cap_id_t cap = sys_cap_recv_from(EXO_INVALID_CAP, &sender);
-        if (cap != EXO_INVALID_CAP && sender == driver &&
-            exo_own_cap_type(cap, own, MAX_DEVICES) == CAP_DOORBELL) return cap;
+        if (cap != EXO_INVALID_CAP && sender == shower &&
+            exo_own_cap_type(cap, own, OWN_CAPS_MAX) == CAP_DOORBELL) return cap;
         if (cap != EXO_INVALID_CAP) sys_cap_revoke(cap);
-        if (exo_deadline_passed(deadline) || !sys_task_alive(driver))
-            fatal("[init] FATAL: The display's driver did not send its doorbell.\n");
+        if (exo_deadline_passed(deadline) || !sys_task_alive(shower))
+            fatal("[init] FATAL: A task that shows the display's cells did not send its doorbell.\n");
         sys_yield();
     }
+}
+
+/* The second right to inspect tasks: the one the kernel made this task's own without a
+ * message, so the one that is not `first`. EXO_INVALID_CAP if this task holds no other. */
+static cap_id_t other_inspect(cap_id_t first) {
+    struct exo_cap_info own[OWN_CAPS_MAX];
+    int64_t held = sys_caps(EXO_INVALID_CAP, own, OWN_CAPS_MAX);
+    for (int64_t i = 0; i < held; i++)
+        if (own[i].type == CAP_INSPECT && own[i].id != first) return own[i].id;
+    return EXO_INVALID_CAP;
 }
 
 /* Is this kind of device a serial port? The console is typed on one only where the
@@ -147,10 +167,10 @@ void init_task(void) {
     cap_id_t time = EXO_INVALID_CAP;
     while (devices == EXO_INVALID_CAP || disk == EXO_INVALID_CAP || inspect == EXO_INVALID_CAP ||
            time == EXO_INVALID_CAP) {
-        struct exo_cap_info own[MAX_DEVICES];
+        struct exo_cap_info own[OWN_CAPS_MAX];
         cap_id_t cap;
         while ((cap = sys_cap_recv()) == EXO_INVALID_CAP) sys_yield();
-        switch (exo_own_cap_type(cap, own, MAX_DEVICES)) {
+        switch (exo_own_cap_type(cap, own, OWN_CAPS_MAX)) {
         case CAP_DEVICES: devices = cap; break;
         case CAP_DISK:    disk = cap; break;
         case CAP_INSPECT: inspect = cap; break;
@@ -221,22 +241,59 @@ void init_task(void) {
         say("[init] Display: ", drawn.driver.name);
     }
 
-    /* 5. The shell loader: the disk, the ring, the display if there is one (its cells and
+    /* 5. With a display, the console task between the two drivers and the shell. It is
+     *    handed, in the order it expects: the input driver's ring, a ring of its own to
+     *    fill for the shell, a frame of cells the shell is to write, the display (the
+     *    adapter's memory, or the driver's cells and then its doorbell), and last its
+     *    own right to inspect tasks, to read only, with which it may read the console
+     *    log. From here on the shell's ring, cells and doorbell are the console task's.
+     *    A machine without a display has no second console to switch to and no console
+     *    task: the shell reads the input driver's ring itself, and nobody is to hold
+     *    the second right. */
+    cap_id_t log_right = other_inspect(inspect);
+#ifdef EXO_AHCI_STAGING_TEST
+    /* The loader's test reads a sector into memory that is no frame: the adapter's. */
+    cap_id_t no_frame = sys_cap_dup(cells_of_adapter, sys_getpid(),
+                                    CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
+#endif
+    if (cells_of_adapter != EXO_INVALID_CAP || cells != EXO_INVALID_CAP) {
+        exo_task_t console = start(time, console_task, "console");
+        cap_id_t typed = new_frame(), written = new_frame();
+        share(console, ring, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
+        share(console, typed, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
+        share(console, written, CAP_RIGHT_READ);
+        if (cells_of_adapter != EXO_INVALID_CAP) {
+            give(console, cells_of_adapter, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
+        } else {
+            share(console, cells, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
+            give(console, bell, CAP_RIGHT_WRITE);
+        }
+        give(console, log_right, CAP_RIGHT_READ);
+        ring = typed;
+        cells = written;
+        bell = doorbell_from(console);
+        say("[init] Consoles: ", "the shell's, and the console log at F12");
+    } else if (log_right != EXO_INVALID_CAP) {
+        sys_cap_revoke(log_right);
+    }
+
+    /* 6. The shell loader: the disk, the ring, the display if there is one (its cells and
      *    then its doorbell), the time slices nobody holds, which are whoever starts the
      *    programs' to hand out from here on, and last the right to inspect tasks, which
      *    ends its list. */
     exo_task_t loader = start(time, shell_loader_task, "shell_loader");
     give(loader, disk, CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
     share(loader, ring, CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
-    if (cells_of_adapter != EXO_INVALID_CAP)
-        give(loader, cells_of_adapter, CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
     if (cells != EXO_INVALID_CAP) {
         share(loader, cells, CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
         give(loader, bell, CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
     }
+#ifdef EXO_AHCI_STAGING_TEST
+    give(loader, no_frame, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
+#endif
     give(loader, time, CAP_RIGHT_READ | CAP_RIGHT_GRANT);
     give(loader, inspect, CAP_RIGHT_READ | CAP_RIGHT_GRANT);
 
-    /* 6. The machine is set up. */
+    /* 7. The machine is set up. */
     park();
 }

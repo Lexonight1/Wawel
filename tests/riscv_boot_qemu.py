@@ -37,7 +37,6 @@ It leaves the normal RISC-V build in place and does not touch the PC's.
 """
 import json
 import os
-import re
 import selectors
 import shutil
 import socket
@@ -48,6 +47,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
 import mkdisk_image
+from guest_screen import COLUMNS, ROWS, picture_rows
 
 QEMU = "qemu-system-riscv64"
 KERNEL = "build/riscv64/kernel.elf"
@@ -79,8 +79,6 @@ FIRMWARE_CONSOLE = b"[BOOT] Console: the firmware's; the device tree names no se
 NOT_A_KEYBOARD = b"[virtio keyboard] ERROR: The input device is not a keyboard this driver can drive."
 INPUT_NONE_SHOWN = b"[shell.elf] No display on this machine; console output only."
 DISPLAY_FOUND = b"[init] Display: virtio_gpu."
-FONT = "adapters/user/drivers/font_8x16.h"
-COLUMNS, ROWS, GLYPH_WIDTH, GLYPH_HEIGHT = 80, 25, 8, 16
 # What the emulator's "sendkey" calls the keys that are not a letter or a digit.
 KEY_NAMES = {" ": "spc", ".": "dot", "\n": "ret", "-": "minus", "_": "shift-minus", "/": "slash"}
 CLOCK_TOLERANCE = (0.97, 1.20)  # never early; late by at most what a busy host adds
@@ -145,17 +143,6 @@ def changed_copy(directory, name, offset):
         image[offset] ^= 1
         target.write(image)
     return path
-
-
-def glyphs():
-    """The display driver's font, read from its header: from a glyph's sixteen rows of
-    dots to the character it draws."""
-    with open(FONT, encoding="ascii") as header:
-        rows = re.findall(r"\{((?:0x[0-9A-F]{2},?){16})\}", header.read())
-    if len(rows) != 95:
-        raise RuntimeError(f"{FONT}: expected 95 glyphs, found {len(rows)}")
-    return {bytes(int(byte, 16) for byte in row.split(",")): chr(32 + index)
-            for index, row in enumerate(rows)}
 
 
 def as_displayed(text):
@@ -313,32 +300,10 @@ class Guest:
         return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")  # utime + stime
 
     def screen(self):
-        """What the display shows, as its rows of text: the emulator's picture of the
-        screen, read back cell by cell with the driver's own font. A cell that is no
-        character of the font fails."""
+        """What the display shows, as its rows of text (guest_screen.py)."""
         path = f"{self.directory}/screen.ppm"
         self.ask_monitor(self.monitor, "screendump", {"filename": path, "device": "gpu"})
-        with open(path, "rb") as picture:
-            magic, size, depth, pixels = picture.read().split(b"\n", 3)
-        width, height = map(int, size.split())
-        if (magic, depth) != (b"P6", b"255") or (width, height) != (COLUMNS * GLYPH_WIDTH, ROWS * GLYPH_HEIGHT):
-            raise RuntimeError(f"the screen is {magic} {size} {depth}, not a {COLUMNS}x{ROWS} display's picture")
-        font = glyphs()
-        rows = []
-        for row in range(ROWS):
-            text = ""
-            for column in range(COLUMNS):
-                dots = bytearray(GLYPH_HEIGHT)
-                for y in range(GLYPH_HEIGHT):
-                    start = 3 * ((row * GLYPH_HEIGHT + y) * width + column * GLYPH_WIDTH)
-                    for x in range(GLYPH_WIDTH):
-                        if pixels[start + 3 * x] > 127:  # white ink on black paper
-                            dots[y] |= 0x80 >> x
-                if bytes(dots) not in font:
-                    raise RuntimeError(f"the screen's cell at row {row}, column {column} is no character")
-                text += font[bytes(dots)]
-            rows.append(text.rstrip())
-        return rows
+        return picture_rows(path)
 
     def screen_shows(self, expected, seconds=10):
         """Wait until the display's rows are exactly `expected`."""

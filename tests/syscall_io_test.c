@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "../ports/inbound/syscall_io.c"
+#include "../core/console/console_log.c"
 #include "test_frame_arch.h"
 
 static struct task task;
@@ -146,8 +147,18 @@ int block_submit_irq(struct block_irq_req *req) {
     submitted = req;
     return submit_status;
 }
+/* User memory: all of it valid or none, but for one address that is refused whatever the
+ * rest is, and memory that may be read and not written. What was last asked about each
+ * of two addresses is kept, for the test of the call that names two. */
+static uint64_t refused_address;
+static bool memory_read_only;
+static struct { uint64_t addr; size_t len; bool write; } asked[2];
 bool exo_validate_user_buffer(uint64_t space, uint64_t addr, size_t len, bool write) {
-    (void)space; (void)addr; (void)len; (void)write;
+    (void)space;
+    asked[1] = asked[0];
+    asked[0].addr = addr, asked[0].len = len, asked[0].write = write;
+    if (refused_address && addr == refused_address) return false;
+    if (write && memory_read_only) return false;
     return valid_buffer;
 }
 static unsigned kernel_lines;
@@ -155,7 +166,7 @@ void kprint(const char *text) { (void)text; kernel_lines++; }
 
 /* A three-entry capability table for the IRQ doorbell tests. */
 enum { IRQ_CAP = 11, BELL_CAP = 12, FOREIGN_BELL_CAP = 13, DEVICES_CAP = 14, WEAK_DEVICES_CAP = 15,
-       POOL_CAP = 16, WEAK_POOL_CAP = 17, FIRST_KERNEL_BELL = 100, FIRST_DEVICE_CAP = 500,
+       POOL_CAP = 16, WEAK_POOL_CAP = 17, INSPECT_CAP = 18, WEAK_INSPECT_CAP = 19, OTHERS_INSPECT_CAP = 20, FIRST_KERNEL_BELL = 100, FIRST_DEVICE_CAP = 500,
        A_SLICE = 900 };
 static struct exo_cap test_caps[] = {
     {.id = IRQ_CAP, .owner = 7, .type = CAP_IRQ, .rights = CAP_RIGHT_READ, .resource = 1},
@@ -167,7 +178,19 @@ static struct exo_cap test_caps[] = {
     {.id = WEAK_DEVICES_CAP, .owner = 7, .type = CAP_DEVICES, .rights = CAP_RIGHT_GRANT},
     {.id = POOL_CAP, .owner = 7, .type = CAP_TIME_POOL, .rights = CAP_RIGHT_READ | CAP_RIGHT_GRANT},
     {.id = WEAK_POOL_CAP, .owner = 7, .type = CAP_TIME_POOL, .rights = CAP_RIGHT_GRANT},
+    {.id = INSPECT_CAP, .owner = 7, .type = CAP_INSPECT, .rights = CAP_RIGHT_READ},
+    {.id = WEAK_INSPECT_CAP, .owner = 7, .type = CAP_INSPECT, .rights = CAP_RIGHT_GRANT},
+    {.id = OTHERS_INSPECT_CAP, .owner = 8, .type = CAP_INSPECT, .rights = CAP_RIGHT_READ},
 };
+/* Who the one task is. */
+static uint64_t task_uid;
+static bool identity_known = true;
+bool sched_get_identity(exo_task_t id, uint64_t *uid, uint64_t *gid) {
+    if (id != task.id || !identity_known) return false;
+    *uid = task_uid;
+    *gid = 0;
+    return true;
+}
 /* The scheduler's slices: who was last given one, and how many were. */
 static exo_task_t slice_taker;
 static unsigned slices_taken;
@@ -423,7 +446,69 @@ static void test_machine_handed_to_init(void) {
     assert(started == 1);
 }
 
+/* SYS_CONSOLE_READ: who may read the console log, into what memory, and what the caller
+ * is told of where it got to. The log is the real one. */
+static void test_console_read(void) {
+    static char out[SYS_IO_MAX_BYTES + 2];
+    uint64_t position;
+    uintptr_t at = (uintptr_t)&position, to = (uintptr_t)(out + 1);
+    reset();
+    task_uid = 0;
+    for (int i = 0; i < 300; i++) exo_console_log_put((char)('a' + i % 26));
+
+    /* Root with the right to inspect tasks: the text, in several of the kernel's pieces,
+     * and the position after it. Both of the caller's ranges were asked about, whole and
+     * for writing. */
+    position = 0;
+    memset(out, '#', sizeof(out));
+    assert(console_read(7, 1, INSPECT_CAP, at, to, 200) == 200 && position == 200);
+    for (int i = 0; i < 200; i++) assert(out[1 + i] == (char)('a' + i % 26));
+    assert(out[0] == '#' && out[201] == '#');
+    assert(asked[1].addr == at && asked[1].len == sizeof(position) && asked[1].write);
+    assert(asked[0].addr == to && asked[0].len == 200 && asked[0].write);
+    /* From where it was, to the end; then nothing. */
+    assert(console_read(7, 1, INSPECT_CAP, at, to, 200) == 100 && position == 300);
+    assert(out[1] == (char)('a' + 200 % 26) && out[100] == (char)('a' + 299 % 26) && out[101] == 'a' + 100 % 26);
+    assert(console_read(7, 1, INSPECT_CAP, at, to, 200) == 0 && position == 300);
+    /* A position beyond the end comes back as the end. */
+    position = UINT64_MAX;
+    assert(console_read(7, 1, INSPECT_CAP, at, to, 1) == 0 && position == 300);
+    /* The most that may be asked for, and one more. */
+    position = 0;
+    assert(console_read(7, 1, INSPECT_CAP, at, to, SYS_IO_MAX_BYTES) == 300 && position == 300);
+    position = 0;
+    assert(console_read(7, 1, INSPECT_CAP, at, to, SYS_IO_MAX_BYTES + 1) == -1 && position == 0);
+    assert(console_read(7, 1, INSPECT_CAP, at, to, 0) == -1 && position == 0);
+
+    /* Refused, and then nothing is written, neither text nor position: without the
+     * capability, with one that is not the caller's, with one of another kind, with one
+     * that lacks the right to read, and for anybody but root. */
+    memset(out, '#', sizeof(out));
+    assert(console_read(7, 1, EXO_INVALID_CAP, at, to, 200) == -1);
+    assert(console_read(7, 1, OTHERS_INSPECT_CAP, at, to, 200) == -1);
+    assert(console_read(7, 1, DEVICES_CAP, at, to, 200) == -1);
+    assert(console_read(7, 1, WEAK_INSPECT_CAP, at, to, 200) == -1);
+    task_uid = 1000;
+    assert(console_read(7, 1, INSPECT_CAP, at, to, 200) == -1);
+    task_uid = 0;
+    identity_known = false;
+    assert(console_read(7, 1, INSPECT_CAP, at, to, 200) == -1);
+    identity_known = true;
+    /* Memory the caller may not write: the position's, the text's, either. */
+    refused_address = at;
+    assert(console_read(7, 1, INSPECT_CAP, at, to, 200) == -1);
+    refused_address = to;
+    assert(console_read(7, 1, INSPECT_CAP, at, to, 200) == -1);
+    refused_address = 0;
+    memory_read_only = true;
+    assert(console_read(7, 1, INSPECT_CAP, at, to, 200) == -1);
+    memory_read_only = false;
+    assert(position == 0 && out[1] == '#');
+    assert(console_read(7, 1, INSPECT_CAP, at, to, 200) == 200 && position == 200);
+}
+
 int main(void) {
+    test_console_read();
     test_irq_doorbell();
     test_machine_handed_to_init();
     test_spawn_name();

@@ -15,17 +15,17 @@ SECTIONS {
     .text : {
         *(.text.boot)
         *(.text.entry)
-        *(EXCLUDE_FILE(*shell_loader.o *uart_driver.o *virtio_kbd_driver.o *virtio_gpu_driver.o *init_task.o *init_virt.o) .text*)
+        *(EXCLUDE_FILE(*shell_loader.o *uart_driver.o *virtio_kbd_driver.o *virtio_gpu_driver.o *init_task.o *init_virt.o *console_task.o) .text*)
     } :rx
 
     .rodata : {
-        *(EXCLUDE_FILE(*shell_loader.o *uart_driver.o *virtio_kbd_driver.o *virtio_gpu_driver.o *init_task.o *init_virt.o) .rodata* .srodata*)
+        *(EXCLUDE_FILE(*shell_loader.o *uart_driver.o *virtio_kbd_driver.o *virtio_gpu_driver.o *init_task.o *init_virt.o *console_task.o) .rodata* .srodata*)
     } :rx
 
     . = ALIGN(4096);
 
     .data : {
-        *(EXCLUDE_FILE(*shell_loader.o *uart_driver.o *virtio_kbd_driver.o *virtio_gpu_driver.o *init_task.o *init_virt.o) .data* .sdata*)
+        *(EXCLUDE_FILE(*shell_loader.o *uart_driver.o *virtio_kbd_driver.o *virtio_gpu_driver.o *init_task.o *init_virt.o *console_task.o) .data* .sdata*)
     } :rw
 
     /* The built-in user-mode drivers: linked to run at the start of user addresses, and
@@ -40,6 +40,7 @@ SECTIONS {
         *uart_driver.o(.text* .rodata* .srodata*)
         *virtio_kbd_driver.o(.text* .rodata* .srodata*)
         *virtio_gpu_driver.o(.text* .rodata* .srodata*)
+        *console_task.o(.text* .rodata* .srodata*)
     } :urx
 
     . = ALIGN(4096);
@@ -49,7 +50,7 @@ SECTIONS {
     .bss : AT(_user_phys_end) {
         _bss_start = .;
         *(COMMON)
-        *(EXCLUDE_FILE(*shell_loader.o *uart_driver.o *virtio_kbd_driver.o *virtio_gpu_driver.o *init_task.o *init_virt.o) .sbss* .bss*)
+        *(EXCLUDE_FILE(*shell_loader.o *uart_driver.o *virtio_kbd_driver.o *virtio_gpu_driver.o *init_task.o *init_virt.o *console_task.o) .sbss* .bss*)
         _bss_end = .;
     } :rw
 
@@ -62,6 +63,7 @@ SECTIONS {
         *uart_driver.o(.data* .sdata* .bss* .sbss*)
         *virtio_kbd_driver.o(.data* .sdata* .bss* .sbss*)
         *virtio_gpu_driver.o(.data* .sdata* .bss* .sbss*)
+        *console_task.o(.data* .sdata* .bss* .sbss*)
     } :rw
     ASSERT(SIZEOF(.user_rw) == 0, "Built-in user-mode drivers must not have writable globals")
 

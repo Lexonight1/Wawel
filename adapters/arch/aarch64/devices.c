@@ -8,8 +8,8 @@
  *
  * This machine has eight virtio transports to a page, and a task is handed a device's
  * registers as the page they are in: the driver of one device has its neighbours'
- * registers mapped, the disk's among them. The user accepted that on 2026-12-27; a
- * built-in driver is trusted with all of memory as it is (CLAUDE.md). */
+ * registers mapped, the disk's among them. That was accepted on 2026-12-27; a
+ * built-in driver is trusted with all of memory as it is. */
 bool arch_device_next(unsigned *cursor, struct exo_device *out) {
     uint64_t registers;
     uint32_t line;

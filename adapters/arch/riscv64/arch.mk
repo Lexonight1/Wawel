@@ -22,7 +22,7 @@ ARCH_MACHINE_OBJS = cpu serial_console clock tick plic tree_entropy tree_memory_
                     trap boot_tasks machine_syscall fdt virtio_blk compiler_support
 ARCH_ASM_OBJS     = entry trap_entry
 # The built-in user-mode drivers this machine boots with, from adapters/user/drivers.
-ARCH_DRIVER_OBJS  = init_task init_virt uart_driver virtio_kbd_driver virtio_gpu_driver shell_loader
+ARCH_DRIVER_OBJS  = init_task init_virt uart_driver virtio_kbd_driver virtio_gpu_driver shell_loader console_task
 # Linked into every user program: GCC calls memset(), memcpy() and a libgcc routine on
 # this target.
 ARCH_USER_LIBS    = $(BUILD)/user_compiler_support.o

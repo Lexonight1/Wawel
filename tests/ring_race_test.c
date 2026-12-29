@@ -20,6 +20,7 @@
 #include "console_ring.h"
 #include "exo_fs_ring.h"
 #include "block_cq.h"
+#include "console/console_log.h"
 
 enum { ITEMS = 200000 };
 
@@ -121,6 +122,47 @@ static void block_cq_consumer(void *shared) {
     }
 }
 
+/* The console log, with two writers at once, which no other ring here has, and a reader.
+ * A writer's characters carry its number in the top bit and a count in the other seven.
+ * The reader requires each writer's counts to follow on from one another, except across
+ * text the log told it it had missed: a character taken before it was written, or after
+ * it was written over, breaks the count. */
+static void *log_writer(void *shared) {
+    unsigned writer = *(const unsigned char *)shared;
+    for (unsigned i = 0; i < ITEMS; i++) exo_console_log_put((char)(writer << 7 | (i & 0x7F)));
+    return 0;
+}
+
+static uint64_t console_log_race(void) {
+    static const unsigned char numbers[2] = {0, 1};
+    pthread_t writers[2];
+    for (int i = 0; i < 2; i++)
+        assert(pthread_create(&writers[i], 0, log_writer, (void *)(uintptr_t)&numbers[i]) == 0);
+
+    int next[2] = {-1, -1}; /* the count each writer's next character must carry; -1: any */
+    uint64_t offset = 0, taken = 0, missed = 0;
+    while (offset < 2 * ITEMS) {
+        char piece[512];
+        uint64_t from = offset;
+        size_t count = exo_console_log_read(&offset, piece, sizeof(piece));
+        if (offset - count != from) {
+            missed += offset - count - from;
+            next[0] = next[1] = -1;
+        }
+        for (size_t i = 0; i < count; i++) {
+            unsigned writer = (unsigned char)piece[i] >> 7;
+            int carried = piece[i] & 0x7F;
+            assert(next[writer] < 0 || next[writer] == carried);
+            next[writer] = (carried + 1) & 0x7F;
+        }
+        taken += count;
+        if (!count) thrd_yield();
+    }
+    for (int i = 0; i < 2; i++) assert(pthread_join(writers[i], 0) == 0);
+    assert(taken + missed == 2 * ITEMS);
+    return missed;
+}
+
 int main(void) {
     static struct console_ring console;
     static struct exo_fs_ring fs_ring;
@@ -133,6 +175,9 @@ int main(void) {
     run_both_ends(fs_pool_producer, fs_pool_consumer, &fs_pool);
     block_cq_init(&cq, &unused);
     run_both_ends(block_cq_producer, block_cq_consumer, &cq);
-    puts("ring race tests passed: four rings, two threads each, no data race");
+    uint64_t missed = console_log_race();
+    printf("ring race tests passed: four rings with two threads each, the console log with "
+           "two writers and a reader (who was told of %llu characters it missed), no data race\n",
+           (unsigned long long)missed);
     return 0;
 }

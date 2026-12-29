@@ -29,11 +29,13 @@ struct serial_receiver {
 #define SERIAL_VADDR USER_SCRATCH_VADDR /* where the task maps the registers */
 
 /* What a terminal sends, as the shell expects it: Enter arrives as a carriage return
- * and Backspace as DEL. */
+ * and Backspace as DEL. 0 for a byte from 0x80 up, which is not put into the ring: there
+ * such a byte is a key of the console's (console_ring.h), and a serial port has no keys,
+ * so nothing a terminal sends switches consoles. */
 static inline char serial_from_terminal(uint8_t byte) {
     if (byte == '\r') return '\n';
     if (byte == 0x7F) return '\b';
-    return (char)byte;
+    return byte < 0x80 ? (char)byte : 0;
 }
 
 static inline __attribute__((noreturn)) void serial_input_run(const struct serial_receiver *port) {
@@ -87,8 +89,10 @@ static inline __attribute__((noreturn)) void serial_input_run(const struct seria
         }
 
         bool added = false;
-        for (uint8_t byte; port->take(registers, &byte);)
-            if (console_ring_put(ring, serial_from_terminal(byte))) added = true;
+        for (uint8_t byte; port->take(registers, &byte);) {
+            char ch = serial_from_terminal(byte);
+            if (ch && console_ring_put(ring, ch)) added = true;
+        }
         /* The port holds nothing more, so its line has dropped: let it interrupt again.
          * A byte that arrived since the last look raises it at once. */
         if (sys_irq_done(irq_cap) != 0) sys_exit(1);

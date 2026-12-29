@@ -73,6 +73,11 @@ enum exo_syscall_num {
                             (1 to EXO_TRACE_READ_MAX) -> events written / -1. The first read
                             stops the recording and begins with a header; a read that returns
                             fewer than max has emptied the ring, and recording goes on */
+    SYS_CONSOLE_READ = 55, /* arg0 = inspect cap, arg1 = uint64_t *position, arg2 = char out[],
+                              arg3 = max (1 to SYS_IO_MAX_BYTES) -> characters written / -1, for
+                              root only. Text of the console log (core/console/console_log.h)
+                              from *position on; *position is moved past what was written, and
+                              first up to the oldest text still kept or down to the end */
 #ifdef EXO_AHCI_PROBE_TEST
     SYS_PCI_CONFIG_READ = 40, /* arg0 = PCI cap, arg1 = BDF, arg2 = aligned offset */
     SYS_AHCI_PROBE_MMIO = 41, /* arg0 = PCI cap, arg1 = BDF -> read-only MMIO cap */

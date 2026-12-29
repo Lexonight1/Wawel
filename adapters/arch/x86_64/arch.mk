@@ -20,7 +20,7 @@ ARCH_MACHINE_OBJS = cpu gdt idt pic pit tsc serial init memory_map boot_volume b
                     machine_syscall acpi smp ata_pio pci ahci ahci_dma
 ARCH_ASM_OBJS     = trap ap_trampoline
 # The built-in Ring-3 drivers this machine boots with, from adapters/user/drivers.
-ARCH_DRIVER_OBJS  = init_task init_pc kbd_driver shell_loader ahci_probe
+ARCH_DRIVER_OBJS  = init_task init_pc kbd_driver shell_loader ahci_probe console_task
 # Places the kernel at 1 MiB and the built-in drivers' code where tasks can run it.
 ARCH_LINKER_SCRIPT = adapters/arch/x86_64/linker.ld
 

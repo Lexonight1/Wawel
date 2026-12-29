@@ -2,6 +2,7 @@
 #include "syscall_internal.h"
 #include "elf_loader.h"
 #include "console.h"
+#include "console/console_log.h"
 #include "devices.h"
 #include "sched/sched.h"
 #include "mm/pmm.h"
@@ -254,6 +255,32 @@ static void print_user(uint64_t user, size_t len, bool text) {
         user += taken;
         len -= taken;
     }
+}
+
+/* SYS_CONSOLE_READ: text out of the console log, for a task that is root and holds the
+ * right to inspect tasks, because the console carries every task's output and the
+ * kernel's own. The caller's position is read once, into a copy; the copy is what the
+ * log moves and what is written back. */
+static int64_t console_read(exo_task_t caller, uint64_t space, cap_id_t inspect_cap,
+                            uint64_t user_position, uint64_t user_out, size_t max) {
+    const struct exo_cap *cap = exo_cap_lookup(caller, inspect_cap, CAP_RIGHT_READ);
+    uint64_t uid, gid, position;
+    if (!cap || cap->type != CAP_INSPECT || !sched_get_identity(caller, &uid, &gid) || uid != 0 ||
+        max == 0 || max > SYS_IO_MAX_BYTES ||
+        !exo_validate_user_buffer(space, user_position, sizeof(position), true) ||
+        !exo_validate_user_buffer(space, user_out, max, true)) return -1;
+
+    exo_copy_from_user(&position, user_position, sizeof(position));
+    char piece[64];
+    size_t done = 0, taken;
+    do {
+        size_t wanted = max - done < sizeof(piece) ? max - done : sizeof(piece);
+        taken = exo_console_log_read(&position, piece, wanted);
+        exo_copy_to_user(user_out + done, piece, taken);
+        done += taken;
+    } while (taken && done < max);
+    exo_copy_to_user(user_position, &position, sizeof(position));
+    return (int64_t)done;
 }
 
 /* What a task is called when its spawner gives no name. */
@@ -633,7 +660,13 @@ bool exo_dispatch_io_syscall(exo_task_t caller, uint64_t caller_space, uint64_t 
         arch_syscall_return(tf, (uint64_t)len);
         return true;
     }
-    
+
+    case SYS_CONSOLE_READ:
+        arch_syscall_return(tf, (uint64_t)console_read(caller, caller_space, (cap_id_t)arch_syscall_arg(tf, 0),
+                                                       arch_syscall_arg(tf, 1), arch_syscall_arg(tf, 2),
+                                                       (size_t)arch_syscall_arg(tf, 3)));
+        return true;
+
     default:
         return false;
     }

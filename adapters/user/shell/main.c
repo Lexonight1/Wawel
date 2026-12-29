@@ -49,7 +49,7 @@ static void run_command(const char *line, struct console_ring *ring) {
     if (line[0] == '\0') return;
 
     if (streq(line, "help")) {
-        shell_puts("Commands: help, ls, cat, touch, write, rm, run, bg, kill, ps, caps, mycaps, mem, alloc, clear, exit\n");
+        shell_puts("Commands: help, ls, cat, touch, write, rm, run, bg, kill, ps, caps, mycaps, log, mem, alloc, clear, exit\n");
     } else if (streq(line, "ls")) {
         cmd_ls();
     } else if (starts_with(line, "cat ")) {
@@ -90,6 +90,8 @@ static void run_command(const char *line, struct console_ring *ring) {
         cmd_caps(inspect_cap_handle);
     } else if (streq(line, "mycaps")) {
         cmd_caps(EXO_INVALID_CAP);
+    } else if (streq(line, "log")) {
+        cmd_log();
 #ifdef EXO_TRACE
     } else if (streq(line, "trace")) {
         cmd_trace();
@@ -153,12 +155,11 @@ static void receive_devices(void) {
         case CAP_DISK:    disk_cap_handle = cap; break;
         case CAP_INSPECT: inspect_cap_handle = cap; break;
         case CAP_DOORBELL:
-            /* The display's driver is told of what is on it already. */
+            /* The task that shows the cells is told of what is in them already. */
             display_bell = cap;
             vga_clear();
             break;
-        case CAP_MMIO:  /* the adapter's own memory */
-        case CAP_FRAME: /* text cells a driver task draws, whose doorbell follows */
+        case CAP_FRAME: /* text cells another task shows, whose doorbell follows */
             display = true;
             if (sys_cap_bind(cap, USER_VGA_MMIO_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0) {
                 shell_puts("[shell.elf] WARNING: Failed to bind the display; console output only.\n");
@@ -240,6 +241,10 @@ static void shell_main(void) {
 #ifdef EXO_PRIVACY_TEST
     cmd_bg("privacy.elf");
 #endif
+#ifdef EXO_CONSOLE_LOG_TEST
+    /* While the shell is still root: at its prompt the kernel refuses it the log. */
+    cmd_log();
+#endif
     if (sys_set_identity(1000, 0) != 0) {
         shell_puts("ERROR: Could not drop shell privileges.\n");
         sys_exit(1);
@@ -262,7 +267,9 @@ static void shell_main(void) {
                     len--;
                     shell_puts("\b \b");
                 }
-            } else if (len < 126) {
+            } else if (len < 126 && !console_ring_is_key(ch)) {
+                /* A key that types nothing (F12, say) is the console task's to act on;
+                 * one that reaches the shell, on a machine without a display, is dropped. */
                 line[len++] = ch;
                 char tmp[2] = { ch, '\0' };
                 shell_puts(tmp);

@@ -21,6 +21,10 @@ The output is one line for each, and a count:
     NOT FOUND         the text as it is occurs no longer, or more than once: the list is
                       out of date with the code
 
+A list whose target is not a test program but a check the build makes of itself names
+the command that is the check, by how it begins (TEST = "python3 tools/check_dependencies.py");
+"caught" then means the check refused the copy.
+
 Words after the list run only the broken versions whose description contains one of them.
 The exit status is 0 only if every one that was run was caught.
 
@@ -60,12 +64,12 @@ def commands_of(target, directory):
     return [line for line in printed.splitlines() if line.strip()]
 
 
-def run_target(commands, directory):
-    """Run the target's commands in order. Returns "passed", "failed" (a test program
-    exited non-zero or did not end) or "unbuilt" (anything else failed), with the first
-    line the failing command printed."""
+def run_target(commands, directory, test="build/"):
+    """Run the target's commands in order. Returns "passed", "failed" (a test program,
+    a command that begins with `test`, exited non-zero or did not end) or "unbuilt"
+    (anything else failed), with the first line the failing command printed."""
     for command in commands:
-        is_test = command.split()[0].startswith("build/")
+        is_test = command.startswith(test)
         try:
             done = subprocess.run(command, shell=True, cwd=directory, capture_output=True,
                                   text=True, timeout=TIMEOUT_SECONDS)
@@ -85,12 +89,15 @@ def main():
     os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
     listed = runpy.run_path(args.list)
     target, broken = listed["TARGET"], listed["BROKEN"]
+    # A list whose target is a check of the build's, not a test program, says how the
+    # check's command begins: TEST = "python3 tools/check_dependencies.py".
+    test = listed.get("TEST", "build/")
 
     counts = {"caught": 0, "MISSED": 0, "DOES NOT BUILD": 0, "NOT FOUND": 0}
     with tempfile.TemporaryDirectory(prefix="exo-broken-") as copy:
         copy_tree(copy)
         commands = commands_of(target, copy)
-        result, said = run_target(commands, copy)
+        result, said = run_target(commands, copy, test)
         if result != "passed":
             sys.exit(f"{target} does not pass on the code as it is ({result}): {said}")
 
@@ -104,7 +111,7 @@ def main():
             else:
                 with open(os.path.join(copy, path), "w", encoding="utf-8") as source:
                     source.write(text.replace(old, new))
-                result, said = run_target(commands, copy)
+                result, said = run_target(commands, copy, test)
                 with open(os.path.join(copy, path), "w", encoding="utf-8") as source:
                     source.write(text)
                 verdict = {"failed": "caught", "passed": "MISSED", "unbuilt": "DOES NOT BUILD"}[result]

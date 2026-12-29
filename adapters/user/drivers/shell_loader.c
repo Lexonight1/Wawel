@@ -110,12 +110,15 @@ static bool async_block_test(cap_id_t disk) {
 void shell_loader_task(void) {
     /* 1. Receive what init hands over, told apart by type: the disk, the console input
      *    ring, a display if the machine has one, the time slices nobody holds, and last
-     *    the right to inspect tasks, which ends the list. A display is the adapter's own memory (a CAP_MMIO) or text
-     *    cells that a driver task draws (a second CAP_FRAME, after the ring's) with the
-     *    doorbell that tells the driver. */
+     *    the right to inspect tasks, which ends the list. A display is a frame of text
+     *    cells (a second CAP_FRAME, after the ring's) with the doorbell that tells the
+     *    task that shows them. */
     cap_id_t disk_cap = EXO_INVALID_CAP, sh_ring_cap = EXO_INVALID_CAP;
     cap_id_t display_cap = EXO_INVALID_CAP, display_bell = EXO_INVALID_CAP, insp_cap = EXO_INVALID_CAP;
     cap_id_t time_cap = EXO_INVALID_CAP;
+#ifdef EXO_AHCI_STAGING_TEST
+    cap_id_t no_frame_cap = EXO_INVALID_CAP;
+#endif
     while (insp_cap == EXO_INVALID_CAP) {
         struct exo_cap_info own[OWN_CAPS_MAX];
         cap_id_t cap;
@@ -126,8 +129,10 @@ void shell_loader_task(void) {
             if (sh_ring_cap == EXO_INVALID_CAP) sh_ring_cap = cap;
             else display_cap = cap;
             break;
-        case CAP_MMIO:     display_cap = cap; break;
         case CAP_DOORBELL: display_bell = cap; break;
+#ifdef EXO_AHCI_STAGING_TEST
+        case CAP_MMIO:     no_frame_cap = cap; break; /* the adapter's memory, for the test below */
+#endif
         case CAP_TIME_POOL: time_cap = cap; break;
         case CAP_INSPECT: insp_cap = cap; break;
         default:
@@ -193,11 +198,14 @@ void shell_loader_task(void) {
     uint8_t *saved = (uint8_t *)ELF_BUF_ADDR + 8192;
     uint8_t *readback = (uint8_t *)ELF_BUF_ADDR + 12288;
     const uint8_t *image = (const uint8_t *)((uintptr_t)shell_loader_task & ~0xFFFULL);
-    if (sys_cap_bind(display_cap, mmio_addr, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0 ||
+    /* A read into memory that is no frame of this task's (the adapter's own), and a
+     * write out of some (this task's code): neither can be pinned for the disk, so both
+     * go through the kernel's own buffer. */
+    if (sys_cap_bind(no_frame_cap, mmio_addr, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0 ||
         sys_disk_read(disk_cap, 0, 1, (void *)mmio_addr) != 0 ||
         ((volatile uint8_t *)(uintptr_t)mmio_addr)[510] != 0x55 ||
         ((volatile uint8_t *)(uintptr_t)mmio_addr)[511] != 0xAA ||
-        sys_cap_unbind(display_cap) != 0 ||
+        sys_cap_revoke(no_frame_cap) != 0 ||
         sys_disk_read(disk_cap, EXOFS_END_LBA - 1, 1, saved) != 0 ||
         sys_disk_write(disk_cap, EXOFS_END_LBA - 1, 1, image) != 0 ||
         sys_disk_read(disk_cap, EXOFS_END_LBA - 1, 1, readback) != 0) {

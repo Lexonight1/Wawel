@@ -166,8 +166,8 @@ with a few lines added in a scratch copy to print what it had set up. What that 
 ## Before and after: code moved out of the RISC-V adapter for the port
 
 Two moves made RISC-V's device-tree code the code of every machine with a device tree.
-Each should change nothing on RISC-V, and that is what was checked. The user asked for
-the second as a comparison ("can i have the results on before and after?", 2026-12-27),
+Each should change nothing on RISC-V, and that is what was checked. The second was
+asked for as a comparison of the results before and after (2026-12-27),
 and that is now how such a move is checked: `TESTING.md`, "Before and after", has the
 method.
 
@@ -302,7 +302,7 @@ Page tables for tasks, all of RAM mapped, and the virtio disk.
   keyboard and a display attached in that order are at 0x0a00_3e00, 0x0a00_3c00 and
   0x0a00_3a00: one page. A task that is handed the page of its keyboard's registers has
   the disk's registers too. Nothing is handed out yet; the question is the next stage's
-  and the user's.
+  to decide.
 * **The order disks are examined in.** QEMU fills the transports from the last one
   down; the tree lists them upwards, and so the kernel examines the disk attached last
   first. With nine disks the one attached first is the ninth, which the block layer has
@@ -363,7 +363,7 @@ there the whole system on one CPU with a serial console.
 
 ## Measured while writing the fourth stage (2026-12-27)
 
-The keyboard and the display on ARM, under the user's ruling on the shared page, and the
+The keyboard and the display on ARM, under the decision on the shared page, and the
 PC's suites.
 
 * **Three devices in one page.** With a disk, a keyboard and a display attached, init

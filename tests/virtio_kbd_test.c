@@ -276,7 +276,21 @@ static void test_keymap(void) {
         {KEY_SPACE, ' ', ' '},
         /* Keys that type nothing. */
         {KEY_RESERVED, 0, 0}, {KEY_LEFTCTRL, 0, 0}, {KEY_LEFTSHIFT, 0, 0}, {KEY_RIGHTSHIFT, 0, 0},
-        {KEY_LEFTALT, 0, 0}, {KEY_CAPSLOCK, 0, 0}, {KEY_F1, 0, 0}, {KEY_MAX, 0, 0},
+        {KEY_LEFTALT, 0, 0}, {KEY_CAPSLOCK, 0, 0}, {KEY_F1, 0, 0}, {KEY_F9, 0, 0}, {KEY_MAX, 0, 0},
+        {KEY_NUMLOCK, 0, 0}, {KEY_KP8, 0, 0}, {KEY_KPMINUS, 0, 0}, {KEY_KP2, 0, 0}, {KEY_KP0, 0, 0},
+        {KEY_HOME, 0, 0}, {KEY_UP, 0, 0}, {KEY_LEFT, 0, 0}, {KEY_END, 0, 0}, {KEY_DOWN, 0, 0},
+        {KEY_INSERT, 0, 0},
+        /* Keys that type nothing and are the console's, with Shift or without: a byte
+         * from 0x80 up, which no character is. */
+        {KEY_F10, (char)CONSOLE_KEY_F10, (char)CONSOLE_KEY_F10},
+        {KEY_F11, (char)CONSOLE_KEY_F11, (char)CONSOLE_KEY_F11},
+        {KEY_F12, (char)CONSOLE_KEY_F12, (char)CONSOLE_KEY_F12},
+        {KEY_PAGEUP, (char)CONSOLE_KEY_PAGE_UP, (char)CONSOLE_KEY_PAGE_UP},
+        {KEY_PAGEDOWN, (char)CONSOLE_KEY_PAGE_DOWN, (char)CONSOLE_KEY_PAGE_DOWN},
+        /* What a PS/2 keyboard sends for Page Up and Page Down, after a byte its driver
+         * drops: the keypad's 9 and 3. */
+        {KEY_KP9, (char)CONSOLE_KEY_PAGE_UP, (char)CONSOLE_KEY_PAGE_UP},
+        {KEY_KP3, (char)CONSOLE_KEY_PAGE_DOWN, (char)CONSOLE_KEY_PAGE_DOWN},
     };
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         assert(keymap_char(keys[i].key, false) == keys[i].plain);
@@ -285,6 +299,35 @@ static void test_keymap(void) {
     assert(KEYMAP_LEFT_SHIFT == KEY_LEFTSHIFT && KEYMAP_RIGHT_SHIFT == KEY_RIGHTSHIFT);
     assert(INPUT_EVENT_KEY == EV_KEY && INPUT_KEY_ENTER == KEY_ENTER);
     assert(!keymap_char(KEY_SPACE + 1, false) && !keymap_char(255, true) && !keymap_char(UINT32_MAX, false));
+    assert(KEYMAP_F10 == KEY_F10 && KEYMAP_F11 == KEY_F11 && KEYMAP_F12 == KEY_F12 &&
+           KEYMAP_PAGE_UP == KEY_PAGEUP && KEYMAP_PAGE_DOWN == KEY_PAGEDOWN &&
+           KEYMAP_KEYPAD_9 == KEY_KP9 && KEYMAP_KEYPAD_3 == KEY_KP3);
+    /* Every key is a character or a key of the console's, never something between: no
+     * character is taken for a key, and no key for a character. */
+    for (uint32_t key = 0; key < 512; key++) {
+        for (int shift = 0; shift < 2; shift++) {
+            char ch = keymap_char(key, shift);
+            assert(!console_ring_is_key(ch) ||
+                   ((uint8_t)ch >= CONSOLE_KEY_F10 && (uint8_t)ch <= CONSOLE_KEY_PAGE_DOWN));
+        }
+    }
+    for (int key = CONSOLE_KEY_F10; key <= CONSOLE_KEY_PAGE_DOWN; key++) assert(console_ring_is_key((char)key));
+    assert(!console_ring_is_key('a') && !console_ring_is_key(0x7F) && !console_ring_is_key(0) &&
+           console_ring_is_key((char)0x80) && console_ring_is_key((char)0xFF));
+}
+
+/* A key of the console's goes into the ring as its one byte, when it goes down. */
+static void test_console_keys_reach_the_ring(void) {
+    struct virtio_kbd kbd;
+    char ch;
+    memset(&ring, 0, sizeof(ring));
+    fresh_device(64);
+    assert(start(&kbd));
+    device_key(KEY_F12, 1);
+    assert(virtio_kbd_serve(&kbd, &ring) == VIRTIO_KBD_TYPED);
+    device_key(KEY_F12, 0);
+    assert(virtio_kbd_serve(&kbd, &ring) == VIRTIO_KBD_NOTHING);
+    assert(console_ring_take(&ring, &ch) && (uint8_t)ch == CONSOLE_KEY_F12 && !console_ring_take(&ring, &ch));
 }
 
 static void test_queue_goes_round(uint32_t queue_max) {
@@ -353,6 +396,7 @@ int main(void) {
     test_start();
     test_typing();
     test_keymap();
+    test_console_keys_reach_the_ring();
     test_queue_goes_round(64);
     test_queue_goes_round(16);
     test_queue_goes_round(1);

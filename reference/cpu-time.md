@@ -120,7 +120,7 @@ time", against Composite, whose time capabilities "cannot be revoked unless empt
 
 ## What was built from this (2026-12-27)
 
-`CLAUDE.md`, section 3, "CPU time", has the rules; `LEXICON.md` the terms. In short: 32
+`core/sched/sched.h` has the rules; `LEXICON.md` the terms. In short: 32
 slices walked round robin by every CPU, each held through a capability; one capability
 for the pool of free slices, passed from init to the shell; a directed yield that lends
 the rest of a turn. Aegis's own experiment (three processes at 3:2:1 on a scheduler's

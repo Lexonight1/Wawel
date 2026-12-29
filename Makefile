@@ -22,19 +22,23 @@ CFLAGS  = $(ARCH_CFLAGS) -ffreestanding -fno-builtin -fno-tree-loop-distribute-p
 # every syscall runs: first_task.o in the middle of the syscall sources moved all that
 # followed it by 333 bytes, 13 off a 16-byte boundary, and a synchronous IPC round trip
 # at one CPU cost 2% more (measured against main on 2026-12-27, 24 boots a side).
-# The kernel's objects, in link order: $(BUILD)/<name>.o comes from <name>.c in one of
+# And nothing that is not on a syscall's path goes in front of it: main, stack_chk and
+# console were the first three objects until the console log put 14 bytes into console.o,
+# which moved every function after it and cost the doorbell round trip 2.8% (same day,
+# same measure). They are behind the machine's objects now, and the list begins with the
+# hot code; kmain() alone is still in front of it, as the image's first bytes.
+# $(BUILD)/<name>.o comes from <name>.c in one of
 # KERNEL_DIRS, from <name>.S in the architecture's directory, or from adapters/user/drivers
 # for the built-in Ring-3 drivers. A name may be used once across all of them: a second
 # file of the same name would replace the first one's object. check-unique-objects, which
 # the kernel link depends on, refuses such a tree.
-KERNEL_DIRS = kernel core/block core/cap core/elf core/mm core/sched core/smp core/trace \
+KERNEL_DIRS = kernel core/block core/cap core/console core/elf core/mm core/sched core/smp core/trace \
               ports/inbound adapters/arch/$(ARCH) $(ARCH_KERNEL_DIRS)
 KERNEL_OBJS = $(addprefix $(BUILD)/,$(addsuffix .o, \
-              main stack_chk console \
               cap block elf_loader pmm $(ARCH_TASK_OBJS) \
               sched mailbox kernel_lock syscall trap_policy syscall_mem syscall_ipc syscall_notify syscall_sync syscall_io syscall_block_async \
               $(ARCH_MACHINE_OBJS) \
-              first_task trace \
+              first_task trace main stack_chk console console_log \
               $(ARCH_DRIVER_OBJS)))
 
 ASM_OBJS     = $(addprefix $(BUILD)/,$(addsuffix .o,$(ARCH_ASM_OBJS)))
@@ -62,7 +66,7 @@ print-user-toolchain:
 $(BUILD):
 	mkdir -p $(BUILD)
 
-.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-riscv-mmu test-riscv-memory-map test-fdt test-elf-loader test-tsc test-acpi test-syscall-frame test-fs-ring test-console-ring test-ring-races test-fs-router-pool test-fs-server-async test-fs-power-loss test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-elf-loader fuzz-exofs-mount dev-image run-dev
+.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-riscv-mmu test-riscv-memory-map test-fdt test-elf-loader test-tsc test-acpi test-syscall-frame test-fs-ring test-console-ring test-console-log test-console-switch test-ring-races test-fs-router-pool test-fs-server-async test-fs-power-loss test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-elf-loader fuzz-exofs-mount dev-image run-dev
 force_cflags:
 
 # Host tests: Linux programs built from the kernel's own sources.
@@ -186,7 +190,7 @@ test-console-ring: | $(BUILD)
 # or read with too weak an ordering. Built with clang, whose sanitizer runtime is the
 # one installed here.
 test-ring-races: | $(BUILD)
-	clang -std=c11 -Wall -Wextra -g -O1 -fsanitize=thread -pthread tests/ring_race_test.c $(HOST_INC) -o $(BUILD)/ring_race_test
+	clang -std=c11 -Wall -Wextra -g -O1 -fsanitize=thread -pthread tests/ring_race_test.c core/console/console_log.c $(HOST_INC) -o $(BUILD)/ring_race_test
 	$(BUILD)/ring_race_test
 
 test-fs-server-async: | $(BUILD)
@@ -226,6 +230,12 @@ test-sched-io: | $(BUILD)
 # The flight recorder's ring (a build with -DEXO_TRACE has it; the test defines the flag).
 test-trace: | $(BUILD)
 	$(call host_test,trace_test,tests/trace_test.c)
+
+test-console-log: | $(BUILD)
+	$(call host_test,console_log_test,tests/console_log_test.c)
+
+test-console-switch: | $(BUILD)
+	$(call host_test,console_switch_test,tests/console_switch_test.c)
 
 test-sched-slices: | $(BUILD)
 	$(call host_test,sched_slices_test,$(HOST_GC) tests/sched_slices_test.c core/cap/cap.c)
@@ -331,10 +341,19 @@ check-cast-align:
 check-driver-symbols: $(DRIVER_OBJS)
 	@python3 tools/check_driver_symbols.py $(NM) $(DRIVER_OBJS)
 
+# Every kernel source file is compiled with the one include path above, the
+# architecture's directory and the user programs' among it, so the compiler accepts a
+# file of core/ that includes a machine header. tools/check_dependencies.py reads the
+# #include lines of core/, ports/ and kernel/, finds each file as the compiler would with
+# these directories, and refuses a build in which an inner layer reaches outward.
+.PHONY: check-dependencies
+check-dependencies:
+	@python3 tools/check_dependencies.py $(patsubst -I%,%,$(filter -I%,$(CFLAGS)))
+
 # Order-only: the checks run on every build without forcing a relink. The two makefiles
 # are prerequisites because the order of the objects is theirs: the same objects in
 # another order are another kernel, and nothing else would say so.
-$(BUILD)/kernel.elf: $(KERNEL_OBJS) $(ASM_OBJS) $(ARCH_LINKER_SCRIPT) Makefile adapters/arch/$(ARCH)/arch.mk | check-unique-objects check-driver-symbols check-cast-align
+$(BUILD)/kernel.elf: $(KERNEL_OBJS) $(ASM_OBJS) $(ARCH_LINKER_SCRIPT) Makefile adapters/arch/$(ARCH)/arch.mk | check-unique-objects check-driver-symbols check-cast-align check-dependencies
 	$(LD) -z noexecstack -T $(ARCH_LINKER_SCRIPT) $(KERNEL_OBJS) $(ASM_OBJS) -o $@
 
 $(BUILD)/kernel.bin: $(BUILD)/kernel.elf Makefile

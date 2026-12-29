@@ -1,8 +1,10 @@
 #include "console.h"
+#include "console/console_log.h"
 #include "smp.h"
 
 /* A terminal wants a carriage return before each line feed. */
 static void put(char c) {
+    exo_console_log_put(c);
     if (c == '\n') arch_console_putc('\r');
     arch_console_putc(c);
 }

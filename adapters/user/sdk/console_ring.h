@@ -9,8 +9,11 @@
 
 /* The console's input: characters from whatever device this machine types on, to the
  * shell. One shared 4 KiB frame mapped into the producer (the input driver: the PS/2
- * keyboard driver on a PC) and the consumer (the shell). Nothing here says what the
- * device is: a driver for any other one fills the same ring. */
+ * keyboard driver on a PC) and the consumer. Nothing here says what the device is: a
+ * driver for any other one fills the same ring. On a machine with a display there are
+ * two such rings, with the console task (drivers/console_task.c) between them: it is the
+ * consumer of the input driver's and the producer of the one the shell reads. Without a
+ * display the shell reads the input driver's. */
 struct console_ring {
     uint32_t head;               /* Written only by the producer */
     uint32_t tail;               /* Written only by the consumer */
@@ -23,6 +26,23 @@ struct console_ring {
     cap_id_t   consumer_bell;
     char       buf[CONSOLE_RING_SIZE];
 };
+
+/* What the ring carries. A byte below 0x80 is a character that was typed. A byte from
+ * 0x80 up is a key that types none and means something to the console all the same; only
+ * a keyboard has such keys, and a producer that reads bytes from elsewhere (a serial
+ * port) puts none of them in. The task that holds the keyboard and the display for the
+ * shell acts on them (adapters/user/drivers/console_task.c); a consumer that knows no
+ * use for a key drops it. */
+enum console_key {
+    CONSOLE_KEY_F10 = 0x80,
+    CONSOLE_KEY_F11,
+    CONSOLE_KEY_F12,
+    CONSOLE_KEY_PAGE_UP,
+    CONSOLE_KEY_PAGE_DOWN,
+};
+static inline bool console_ring_is_key(char ch) {
+    return (uint8_t)ch >= 0x80;
+}
 
 /* The two ends run on different CPUs with nothing but this page between them. Each
  * publishes its own index with a release store, after the byte it covers is in place,

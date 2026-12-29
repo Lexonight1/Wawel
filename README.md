@@ -2,7 +2,32 @@
 
 Named for Wawel, the castle hill in Kraków.
 
-A minimal, freestanding 64-bit x86_64 exokernel built from scratch in C and NASM assembly (it also runs on 64-bit RISC-V and on 64-bit ARM; see "The Same System on 64-bit RISC-V" and "And on 64-bit ARM" below), structured around **Hexagonal Architecture (Ports & Adapters)** enforced by hardware privilege rings. Physical memory frames, IRQs, I/O ports, MMIO regions, disk sectors, and task inspection are multiplexed through unforgeable, generation-tagged **capabilities**, while device drivers, name resolution (`ns.elf`), filesystems (`ExoFS`), and interactive user applications run isolated in Ring 3.
+![The shell on the RISC-V machine's display: help, ls, writing and reading a file, running a program](docs/shell.png)
+
+*The shell on the RISC-V machine, as its display driver draws it.*
+
+Wawel is a small operating system kernel, written from scratch in C and assembly with no library underneath it. It boots under QEMU to a shell on three machines: a PC (x86_64), 64-bit RISC-V and 64-bit ARM, each on one to eight CPUs.
+
+**What works today**
+
+- **Everything is held through a capability.** Memory frames, interrupt lines, device registers, the disk, CPU time and the right to inspect tasks are each a capability that cannot be forged. The kernel starts one task and hands it the machine; drivers, the filesystem, the name service, the console and the shell are ordinary user-mode tasks.
+- **A filesystem that survives a power cut.** ExoFS is served by user-mode workers over shared-memory rings and commits every change atomically. The disk is interrupt-driven: AHCI with queued reads on the PC, virtio on the other two.
+- **One system, three machines.** The kernel's core, the syscall layer, the drivers for virtio devices and every program are the same source on all three; only what touches the CPU and its interrupt controller differs.
+- **Tested from both sides.** Host unit tests, each tried against deliberately broken copies of the code it tests, two fuzz targets, and QEMU suites on all three machines, all run by one script (`tests/regression.sh`).
+
+**Try it**
+
+```bash
+make run                 # the PC, in a QEMU window (needs KVM); the kernel's console is on this terminal
+make ARCH=riscv64 run    # RISC-V, on this terminal
+make ARCH=aarch64 run    # ARM, on this terminal
+```
+
+Type `help` at the `exo>` prompt. On a machine with a display, F12 shows the kernel's console log and F10 goes back to the shell. What you need installed is under [Building & Running](#building--running).
+
+Wawel is source-available for noncommercial use, not open source: see [Licence](#licence). It runs under QEMU only and is not in production use. Bug reports are welcome; patches are not accepted for now ([CONTRIBUTING.md](CONTRIBUTING.md)), and a security hole is reported privately ([SECURITY.md](SECURITY.md)).
+
+The rest of this file is reference: how the source is laid out, the design's main points, the memory and disk layout, the system calls, the ports, the shell's commands and the AHCI driver.
 
 ---
 
@@ -12,6 +37,7 @@ A minimal, freestanding 64-bit x86_64 exokernel built from scratch in C and NASM
 ├── core/                       # Pure policy & hardware-independent mechanisms
 │   ├── block/                  # Block backend registry & boot-disk selection
 │   ├── cap/                    # Generation-tagged capability table, rights, revocation & DMA pins
+│   ├── console/                # The console log: the last 16 KiB of console text, written without a lock
 │   ├── elf/                    # ELF64 validation and isolated address-space loader
 │   ├── exofs/                  # Filesystem format, validation, shard geometry and access policy
 │   ├── mm/                     # Physical frame bitmap allocator (PMM)
@@ -102,7 +128,7 @@ smaller development images are not resized. Back up existing images and test any
 | `0x00000000` – `0x3FFFFFFF` | — | Kernel identity map (`1 GiB`, Supervisor-only, `NX` on data) |
 | `0x40000000`+ | `USER_CODE_BASE` | User ELF `PT_LOAD` segments (`.text` `R-X`, `.data`/`.bss` `RW- NX`) |
 | `0x50000000` – `0x50001000` | `USER_STACK_VADDR` | User Ring-3 stack (`4 KiB`, `RW- NX`) |
-| `0x60000000` | `USER_CONSOLE_RING_VADDR` | Console input ring, filled by the input driver (PS/2 keyboard on a PC; `CAP_FRAME`) |
+| `0x60000000` | `USER_CONSOLE_RING_VADDR` | Console input ring, filled by the input driver (PS/2 keyboard on a PC; `CAP_FRAME`). The console task maps the ring it fills for the shell one page above |
 | `0x61000000` | `USER_LOADER_BUF_VADDR` | Shell loader's ELF staging buffer |
 | `0x70000000` | `USER_FS_BUF_VADDR` | `ExoFS` sector read/write scratch buffer |
 | `0x71000000` | `USER_SCRATCH_VADDR` | General Ring-3 scratch & IPC client buffer |
@@ -111,7 +137,7 @@ smaller development images are not resized. Back up existing images and test any
 | `0x74000000` | `USER_FS_RING_VADDR` | Experimental router-to-filesystem shared channel |
 | `0x75000000` | `USER_FS_POOL_VADDR` | Router-to-worker shared data pages (28 pool slots per worker) |
 | `0x76000000` | `USER_BLOCK_CQ_VADDR` | Filesystem worker's block completion queue page |
-| `0x77000000` | `USER_VGA_MMIO_VADDR` | VGA text framebuffer (`0xB8000`, `CAP_MMIO`, uncached `PCD`/`PWT`) |
+| `0x77000000` | `USER_VGA_MMIO_VADDR` | Text cells. In the console task: the VGA text framebuffer (`0xB8000`, `CAP_MMIO`, uncached `PCD`/`PWT`), and the shell's cells one page above. In the shell: its own frame of cells (`CAP_FRAME`) |
 
 ---
 
@@ -162,6 +188,7 @@ Disk read/write calls return 0 on success, -1 for invalid requests, and `EXO_DIS
 | `38` | `SYS_CAP_REPLY_VALIDATE` | `rdi = reply_cap, rsi = target_tid` | Check reply authority and expected recipient |
 | `42` | `SYS_BLOCK_BIND_CQ` | `rdi = disk, rsi = cq_page, rdx = doorbell` | Register the caller's block completion queue and doorbell |
 | `43` | `SYS_BLOCK_SUBMIT` | `rdi = disk, rsi = user_block_req` | Queue an asynchronous block request |
+| `55` | `SYS_CONSOLE_READ` | `rdi = inspect_cap, rsi = position_ptr, rdx = buf, r10 = max` | Read console text back out of the kernel's console log (UID 0 with `CAP_INSPECT` only) |
 
 IDs `39` (`SYS_SET_AFFINITY`, `EXO_BENCH` builds) and `40`–`41` (`SYS_PCI_CONFIG_READ`,
 `SYS_AHCI_PROBE_MMIO`, `EXO_AHCI_PROBE_TEST` builds) exist only in those builds.
@@ -207,10 +234,10 @@ It needs `riscv64-linux-gnu-gcc` with its binutils and `qemu-system-riscv64`, wh
 | Disk | ATA PIO or AHCI, in the kernel | a virtio block device, in the kernel: interrupt-driven, up to 32 reads at the device |
 | Kernel console | COM1 | the machine's 16550, written by the kernel itself |
 | Keyboard | PS/2, a Ring-3 driver | a virtio keyboard, a Ring-3 driver; without one, the serial port's receiver |
-| Display | VGA text memory, written by the shell | a virtio GPU: a Ring-3 driver draws the shell's 80×25 text cells with an 8×16 font |
+| Display | VGA text memory, written by the console task | a virtio GPU: a Ring-3 driver draws 80×25 text cells, which the console task writes, with an 8×16 font |
 | Interrupt controller | PIC and local APICs | PLIC, and the firmware for timer and cross-CPU interrupts |
 
-`make ARCH=riscv64 run` starts the machine with a disk and a serial console only. A keyboard and a display are devices to add (`-device virtio-keyboard-device -device virtio-gpu-device`), as the tests do: `tests/riscv_boot_qemu.py` boots the machine 56 times in about a minute, and the PC's test suites run on it unchanged with `ARCH=riscv64` in the environment, for example `ARCH=riscv64 python3 tests/fs_router_qemu.py --cpus 4 --normal-build`. `TESTING.md` lists them, and `CLAUDE.md` (known issues) says what the port is made of and what it lacks.
+`make ARCH=riscv64 run` starts the machine with a disk and a serial console only. A keyboard and a display are devices to add (`-device virtio-keyboard-device -device virtio-gpu-device`), as the tests do: `tests/riscv_boot_qemu.py` boots the machine 56 times in about a minute, and the PC's test suites run on it unchanged with `ARCH=riscv64` in the environment, for example `ARCH=riscv64 python3 tests/fs_router_qemu.py --cpus 4 --normal-build`. `TESTING.md` lists them.
 
 The display driver's font is Spleen 8x16 by Frederic Cambus, under the BSD 2-Clause licence, whose text is kept with the glyphs in `adapters/user/drivers/font_8x16.h`.
 
@@ -255,21 +282,44 @@ It needs `aarch64-linux-gnu-gcc` with its binutils and `qemu-system-aarch64`. Wh
 | `kill <tid>` | Terminate a background task and reclaim its capabilities and `CR3` |
 | `ps` | List active tasks and states |
 | `caps` / `mycaps` | Inspect all system capabilities (`CAP_INSPECT`) or shell-owned capabilities |
+| `log` | Print the kernel's console log, the last 16 KiB of console text. The kernel gives it to root only, and the shell at its prompt is an ordinary user, so there it is refused; nothing in the system signs a user in as root yet. F12 shows the log on the display (below) |
 | `mem` | Display free physical 4 KiB frames and MiB available |
 | `alloc` | Mint, zero-verify, bind, write, and revoke a test `CAP_FRAME` |
 | `clear` | Clear the VGA text screen |
-| `exit` | Shut down the shell and signal `kbd_driver` to exit cleanly |
+| `exit` | Shut down the shell; the console task and the input driver then exit cleanly |
+
+### Consoles on the display
+
+On a machine with a display, a built-in Ring-3 task, the console task, holds the keyboard and the display for the shell and switches the display between two consoles. The shell is not told: it writes its own text cells whether they are shown or not.
+
+| Key | What it does |
+| :--- | :--- |
+| `F12` | Show a window on the kernel's console log: the last 24 rows of it, as it is at that moment, and a status row. Pressed again, back to the shell |
+| `F10` | Back to the shell's console |
+| `Page Up` / `Page Down` | In the log's window: scroll by 23 rows |
+| `Enter` or `r` | In the log's window: read the log again and show its end |
+| `F11` | Nothing yet: kept for the console one signs in at |
+
+![The window on the console log, at F12](docs/console-log.png)
+
+What is typed goes to the console that is shown and to no other. The window is open to whoever is at the keyboard until there is a way to sign in. A serial terminal has no such keys, and a machine without a display has one console.
 
 ## Experimental AHCI
 
 The kernel discovers AHCI over PCI, enables memory decoding and, for usable controllers,
 bus mastering. It maps validated 32-bit BAR5 registers into supervisor-only uncacheable
 memory and registers supported SATA disks as boot candidates. Boot discovery uses polled
-slot-0 DMA. After interrupt-controller initialization, a selected AHCI disk with MSI uses
-an interrupt-driven, single-slot FIFO; otherwise it remains polled. Writes complete only
-after `FLUSH CACHE EXT`. Build with `EXO_BLOCK_POLL_ONLY` to force polling. The boot log
-names the mode in use: `[BLOCK] Backend: ata-pio`, `ahci-polled`, `ahci-irq` or `ahci-ncq`
-(on RISC-V, `virtio-blk` or `virtio-blk-irq`).
+slot-0 DMA. After interrupt-controller initialization, a selected AHCI disk with MSI is
+driven by interrupts, through a FIFO that keeps requests in the order they were submitted;
+otherwise it remains polled. On such a disk reads are queued at the drive with NCQ
+(`READ FPDMA QUEUED`, one tag a request, up to the depth both the controller and the drive
+support). A write is not queued: it has the drive to itself, in command slot 0, and
+completes only after `FLUSH CACHE EXT`, because the drive does not advertise FUA. So does
+a read that needs the bounce frame. Queued and non-queued commands are never outstanding
+together. Build with `EXO_BLOCK_POLL_ONLY` to force polling, or with `EXO_AHCI_NO_NCQ` to
+keep the interrupt-driven port to one command at a time. The boot log names the mode in
+use: `[BLOCK] Backend: ata-pio`, `ahci-polled`, `ahci-irq` (one command at a time) or
+`ahci-ncq` (on RISC-V and ARM, `virtio-blk` or `virtio-blk-irq`).
 
 Interrupt-driven syscalls pin user frames where possible and use a per-port bounce frame
 for unaligned sector boundaries. Buffers without pinnable frame capabilities use temporary
@@ -286,12 +336,12 @@ drain it after a doorbell, which can coalesce. A task may have at most 32 reques
 filesystem workers, so one worker cannot starve another. A full ring, a task at its quota
 or an exhausted pool returns `-EAGAIN`, and
 PIO or non-MSI AHCI returns `-ENOTSUP`. The CQ and DMA pins survive task exit until their
-requests finish or the port is safely quiesced. Writes complete after the flush; reads and
-writes are processed by a single-slot FIFO, not concurrently by the device.
+requests finish or the port is safely quiesced. Writes complete after the flush. Reads
+that map to whole sectors in aligned frames are with the drive several at a time; a write
+waits until the drive holds nothing and holds back what follows it.
 
-This is tested with QEMU, not physical hardware. Hot-plug and NCQ are not implemented.
-Port discovery records the supported NCQ depth, capped by both the HBA and drive, but uses
-only slot 0.
+This is tested with QEMU, not physical hardware. Hot-plug is not implemented, and only
+reads are queued. Only the selected boot disk is interrupt-driven.
 
 AHCI test commands are in [TESTING.md](TESTING.md#ahci).
 

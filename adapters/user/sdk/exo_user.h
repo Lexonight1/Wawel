@@ -278,6 +278,19 @@ static inline int64_t sys_trace_read(cap_id_t inspect_cap, struct exo_trace_even
     return (int64_t)exo_syscall3(SYS_TRACE_READ, inspect_cap, (uint64_t)(uintptr_t)out, max_events);
 }
 
+/* Text out of the kernel's console log, which keeps the last 16 KiB the console was
+ * given: up to `max` characters (at most SYS_IO_MAX_BYTES) from *position on, for a task
+ * that is root and holds the right to inspect tasks; how many were written, or -1. Every
+ * character has a position, counted from the first one of the boot. *position is moved
+ * past what was written; before that it is moved up to the oldest character still kept,
+ * if the log no longer holds the one asked for, and down to the end if it was beyond it,
+ * so what a reader missed is (*position after) - (the count) - (*position before), and a
+ * read from UINT64_MAX writes nothing and says where the end is. */
+static inline int64_t sys_console_read(cap_id_t inspect_cap, uint64_t *position, char *out, size_t max) {
+    return (int64_t)exo_syscall4(SYS_CONSOLE_READ, inspect_cap, (uint64_t)(uintptr_t)position,
+                                 (uint64_t)(uintptr_t)out, max);
+}
+
 static inline int64_t sys_caps(cap_id_t inspect_cap, struct exo_cap_info *out, size_t max_entries) {
     return (int64_t)exo_syscall3(SYS_CAPS, inspect_cap, (uint64_t)(uintptr_t)out, max_entries);
 }
