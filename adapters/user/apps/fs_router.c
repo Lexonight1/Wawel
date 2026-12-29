@@ -239,13 +239,15 @@ static bool reply_job(struct router_job *job) {
                                CAP_RIGHT_READ | CAP_RIGHT_WRITE);
     if (rc == -11) return false;
     if (rc != 0) {
-        if (sys_cap_reply_validate(job->reply_cap, job->client_tid) != 0) {
+        /* The client's doing either way, and the client's loss: its reply capability is
+         * gone, or it gave its frame without the right to pass it on, so that the answer
+         * cannot go back. The router used to exit here, and any program could end it. */
+        if (sys_cap_reply_validate(job->reply_cap, job->client_tid) != 0)
             job->reply_cap = EXO_INVALID_CAP;
-            discard_job(job);
-            return true;
-        }
-        sys_print("[fs_router.elf] ERROR: Could not deliver client reply.\n");
-        sys_exit(1);
+        else
+            sys_print("[fs_router.elf] ERROR: A client's frame cannot be handed back; request dropped.\n");
+        discard_job(job);
+        return true;
     }
     *job = (struct router_job){0};
     return true;

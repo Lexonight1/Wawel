@@ -81,11 +81,9 @@ static void give(exo_task_t task, cap_id_t cap, uint16_t rights) {
 
 /* Give `task` a capability of its own for the frame behind `frame`, which stays init's. */
 static void share(exo_task_t task, cap_id_t frame, uint16_t rights) {
-    cap_id_t copy = sys_cap_dup(frame, task, rights);
     uint64_t deadline = exo_deadline_ms(HANDOVER_TIMEOUT_MS);
-    while (copy == EXO_INVALID_CAP || sys_cap_send(task, copy) != 0) {
-        if (copy == EXO_INVALID_CAP || exo_deadline_passed(deadline))
-            fatal("[init] FATAL: Could not share a frame.\n");
+    while (exo_cap_share(task, frame, rights) == EXO_INVALID_CAP) {
+        if (exo_deadline_passed(deadline)) fatal("[init] FATAL: Could not share a frame.\n");
         sys_yield();
     }
 }

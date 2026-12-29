@@ -313,18 +313,24 @@ static void spawn_from_exofs(const char *filename, bool wait_briefly) {
                 }
             }
         }
+        /* A worker started at boot gets a copy of the disk capability. The copy is the
+         * shell's own until it is handed over, because the kernel delivers only what the
+         * sender owns: if the worker is never given it, the shell revokes it. */
         cap_id_t worker_disk = disk_cap_handle;
+        cap_id_t disk_copy = EXO_INVALID_CAP;
         if (is_fs_server && fs_bootstrapping) {
-            worker_disk = sys_cap_dup(disk_cap_handle, tid,
-                                      CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
-            if (worker_disk == EXO_INVALID_CAP) {
+            disk_copy = sys_cap_dup(disk_cap_handle, sys_getpid(),
+                                    CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
+            if (disk_copy == EXO_INVALID_CAP) {
                 abort_spawned_child(tid, "ERROR: Failed to duplicate disk capability");
                 unmap_exofs_buf(caps);
                 return;
             }
+            worker_disk = disk_copy;
         }
         cap_id_t boot_cap = shell_scratch_map(USER_SCRATCH_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
         if (boot_cap == EXO_INVALID_CAP) {
+            if (disk_copy != EXO_INVALID_CAP) sys_cap_revoke(disk_copy);
             abort_spawned_child(tid, "ERROR: Failed to allocate bootstrap frame");
             unmap_exofs_buf(caps);
             return;
@@ -339,6 +345,7 @@ static void spawn_from_exofs(const char *filename, bool wait_briefly) {
 
         if (sys_cap_transfer(tid, boot_cap, CAP_RIGHT_READ) != 0) {
             sys_cap_revoke(boot_cap);
+            if (disk_copy != EXO_INVALID_CAP) sys_cap_revoke(disk_copy);
             if (shell_check_task_alive(tid) == 0) {
                 shell_puts(wait_briefly ? "Spawned Task " : "Background Task ");
                 shell_print_uint(tid);
@@ -354,9 +361,9 @@ static void spawn_from_exofs(const char *filename, bool wait_briefly) {
 
         if (is_fs_server) {
             cap_id_t saved_disk = worker_disk;
-            int64_t sent = fs_bootstrapping ? sys_cap_send(tid, saved_disk) :
-                sys_cap_transfer(tid, saved_disk, CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
-            if (sent != 0) {
+            if (sys_cap_transfer(tid, saved_disk,
+                                 CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT) != 0) {
+                if (disk_copy != EXO_INVALID_CAP) sys_cap_revoke(disk_copy);
                 abort_spawned_child(tid, "ERROR: Failed to delegate CAP_DISK to fs_server.elf");
                 unmap_exofs_buf(caps);
                 return;

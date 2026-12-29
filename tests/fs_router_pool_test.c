@@ -10,6 +10,7 @@ static unsigned replies;
 static unsigned doorbells;
 static unsigned reply_backpressure;
 static bool invalid_reply;
+static bool refused_reply;
 static unsigned revocations;
 static int last_status;
 
@@ -28,6 +29,7 @@ static int64_t fake_reply(cap_id_t reply, cap_id_t payload, uint16_t rights) {
         reply_backpressure--;
         return -11;
     }
+    if (refused_reply) return -1;
     replies++;
     last_status = client_frame.status;
     return 0;
@@ -62,7 +64,7 @@ static void reset_test(void) {
     waiting_input = NULL;
     worker_count = 2;
     replies = doorbells = reply_backpressure = revocations = 0;
-    invalid_reply = false;
+    invalid_reply = refused_reply = false;
     for (uint32_t i = 0; i < worker_count; i++) {
         workers[i].channel = &channels[i];
         workers[i].buffers = (uint64_t)(uintptr_t)&buffers[i][0][0];
@@ -164,5 +166,25 @@ int main(void) {
     client_frame.op = FS_OP_READ;
     accept_client(999, &peer);
     assert(revocations == 1 && replies == 0 && !jobs[0].client_cap);
+
+    /* A client gave its frame without the right to pass it on: the answer cannot go
+     * back, whatever the router does. The request is dropped, with the reply capability
+     * and the frame, and the router goes on (sys_exit() aborts this test). */
+    reset_test();
+    struct router_job *unanswerable = new_job(0, FS_OP_READ, 1);
+    cap_id_t its_reply = unanswerable->reply_cap;
+    assert(its_reply && submit_job(unanswerable));
+    refused_reply = true;
+    complete(&workers[0], 0, 0);
+    assert(replies == 0 && revocations == 2 && !unanswerable->client_cap);
+    assert(workers[0].free_slots_mask == ALL_SLOTS_MASK);
+
+    /* The same when the reply capability is gone as well: only the frame is left to drop. */
+    reset_test();
+    unanswerable = new_job(0, FS_OP_READ, 1);
+    assert(submit_job(unanswerable));
+    refused_reply = invalid_reply = true;
+    complete(&workers[0], 0, 0);
+    assert(replies == 0 && revocations == 1 && !unanswerable->client_cap);
     return 0;
 }

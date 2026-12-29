@@ -25,8 +25,7 @@ void _start(void) {
     while ((client_endpoint = sys_cap_recv_identity(EXO_INVALID_CAP, &peer)) == EXO_INVALID_CAP)
         sys_yield();
     if (peer.sender == 0 || peer.uid != 1000) fail();
-    cap_id_t client_copy = sys_cap_dup(endpoint, peer.sender, CAP_RIGHT_WRITE);
-    if (client_copy == EXO_INVALID_CAP || sys_cap_send(peer.sender, client_copy) != 0) fail();
+    if (exo_cap_share(peer.sender, endpoint, CAP_RIGHT_WRITE) == EXO_INVALID_CAP) fail();
 
     for (unsigned i = 0; i < 9; i++) {
         struct exo_ipc_message msg;

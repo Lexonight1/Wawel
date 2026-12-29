@@ -27,8 +27,7 @@ void _start(void) {
         if (sys_cap_wait_any(NULL, 0, true) != 0) fail();
     }
     if (peer.sender == 0 || peer.uid != 1000 || sys_cap_revoke(request) != 0) fail();
-    cap_id_t signal = sys_cap_dup(event, peer.sender, CAP_RIGHT_WRITE);
-    if (signal == EXO_INVALID_CAP || sys_cap_send(peer.sender, signal) != 0) fail();
+    if (exo_cap_share(peer.sender, event, CAP_RIGHT_WRITE) == EXO_INVALID_CAP) fail();
     if (sys_cap_wait_any(&event, 1, true) != 0) fail();
     sys_print("[NOTIFICATION TEST] PASS\n");
     sys_exit(0);

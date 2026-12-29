@@ -139,8 +139,8 @@ void _start(void) {
     exo_task_t worker[WORKERS];
     for (uint64_t i = 0; i < WORKERS; i++) {
         worker[i] = sys_spawn_elf((const void *)SELF_IMAGE_VADDR, size, "time-worker");
-        cap_id_t copy = worker[i] ? sys_cap_dup(frame, worker[i], CAP_RIGHT_READ | CAP_RIGHT_WRITE) : EXO_INVALID_CAP;
-        if (copy == EXO_INVALID_CAP || sys_cap_send(worker[i], copy) != 0) fail("could not start a worker");
+        if (!worker[i] || exo_cap_share(worker[i], frame, CAP_RIGHT_READ | CAP_RIGHT_WRITE) == EXO_INVALID_CAP)
+            fail("could not start a worker");
         while (!__atomic_load_n(&shared->ready[i], __ATOMIC_ACQUIRE))
             if (!lend(worker[i])) fail("a worker never became ready");
         if (__atomic_load_n(&shared->slices[i], __ATOMIC_ACQUIRE) != 0)

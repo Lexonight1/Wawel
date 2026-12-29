@@ -43,12 +43,16 @@ cap_id_t exo_cap_mint(exo_task_t owner, enum cap_type type, uint64_t resource, u
     return 1;
 }
 
+/* Capability 99 is a reply capability for task 1, whoever asks. Capabilities 61 to 63 are
+ * frames, each owned by the task of its last digit and by nobody else. */
 const struct exo_cap *exo_cap_lookup(exo_task_t caller, cap_id_t id, uint16_t rights) {
     static const struct exo_cap reply = {
         .type = CAP_REPLY, .resource = 1, .rights = CAP_RIGHT_WRITE
     };
-    (void)caller; (void)rights;
-    return id == 99 ? &reply : NULL;
+    static const struct exo_cap frame = {.type = CAP_FRAME, .rights = CAP_RIGHT_READ};
+    (void)rights;
+    if (id == 99) return &reply;
+    return id >= 61 && id <= 63 && caller == id - 60 ? &frame : NULL;
 }
 
 bool exo_cap_bind_page(exo_task_t caller, cap_id_t id, uint64_t space,
@@ -95,6 +99,8 @@ int main(void) {
 
     for (cap_id_t id = 50; id < 54; id++)
         assert(call(2, SYS_CAP_SEND, 1, id, CAP_RIGHT_READ) == 0);
+    /* A mailbox holds four. */
+    assert((int64_t)call(2, SYS_CAP_SEND, 1, 54, CAP_RIGHT_READ) == -1);
     assert((int64_t)call(2, SYS_CAP_REPLY, 99, 22, CAP_RIGHT_READ) == -11);
     assert(task_stub.mailbox_space_watch & 1U);
     exo_syscall_clear_mailbox(0);
@@ -116,6 +122,16 @@ int main(void) {
     assert(call(0, SYS_CAP_SEND, 1, 40, 0) == 0);
     assert(call(1, SYS_CAP_RECV_FROM, EXO_INVALID_CAP, 0, 123) == 40 && extra(1) == 0);
 
+    /* Without rights a capability is only named, and a task names only its own. One the
+     * receiver owns is not a message from anyone else: a server revokes what arrives
+     * and it cannot use, and a stranger could have it revoke its own code. */
+    assert(call(2, SYS_CAP_SEND, 1, 62, 0) == 0);
+    assert(call(1, SYS_CAP_RECV_FROM, EXO_INVALID_CAP, 0, 123) == 62 && extra(1) == 2);
+    assert((int64_t)call(2, SYS_CAP_SEND, 1, 61, 0) == -1);
+    assert((int64_t)call(2, SYS_CAP_SEND, 1, 63, 0) == -1);
+    assert((int64_t)call(2, SYS_CAP_SEND, 1, 77, 0) == -1);
+    assert(call(1, SYS_CAP_RECV_FROM, EXO_INVALID_CAP, 0, 123) == EXO_INVALID_CAP);
+
     assert(call(3, SYS_CAP_SEND, 1, 41, CAP_RIGHT_READ) == 0);
     /* A plain receive has no extra result: argument 2 is left as it was. */
     assert(call(1, SYS_CAP_RECV, EXO_INVALID_CAP, 0, 123) == 41 &&
@@ -132,6 +148,9 @@ int main(void) {
            extra(2) == 1001 && extra(3) == 12);
     assert(call(1, SYS_CAP_RECV_IDENTITY, EXO_INVALID_CAP, 0, 123) == EXO_INVALID_CAP &&
            extra(2) == UINT64_MAX && extra(3) == UINT64_MAX);
+    /* A task that is gone sends nothing. */
+    assert((int64_t)call(2, SYS_CAP_SEND, 1, 44, CAP_RIGHT_READ) == -1);
+    assert(call(1, SYS_CAP_RECV, EXO_INVALID_CAP, 0, 0) == EXO_INVALID_CAP);
     puts("IPC sender tests passed");
     return 0;
 }

@@ -792,14 +792,14 @@ static bool flush_direct_reply(void) {
                                    CAP_RIGHT_READ | CAP_RIGHT_WRITE);
         if (rc == -11) return false;
         if (rc != 0) {
-            if (sys_cap_reply_validate(pending_direct_reply, pending_direct_peer) != 0) {
-                sys_cap_revoke(pending_direct_cap);
-                pending_direct_cap = pending_direct_reply = EXO_INVALID_CAP;
-                pending_direct_peer = 0;
-                return true;
+            /* The client's doing either way, and the client's loss: its reply capability
+             * is gone, or it gave its frame without the right to pass it on. The worker
+             * used to exit here, and any program could end it. */
+            if (sys_cap_reply_validate(pending_direct_reply, pending_direct_peer) == 0) {
+                sys_print("[fs_server.elf] ERROR: A client's frame cannot be handed back; request dropped.\n");
+                sys_cap_revoke(pending_direct_reply);
             }
-            sys_print("[fs_server.elf] ERROR: Could not deliver direct reply.\n");
-            sys_exit(1);
+            sys_cap_revoke(pending_direct_cap);
         }
     }
     pending_direct_cap = pending_direct_reply = EXO_INVALID_CAP;

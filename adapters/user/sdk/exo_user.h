@@ -344,6 +344,19 @@ static inline cap_id_t sys_time_slice(cap_id_t pool) {
     return (cap_id_t)exo_syscall1(SYS_TIME_SLICE, pool);
 }
 
+/* Give `task` a capability of its own for what `cap` names, with `rights`, in its mailbox.
+ * The copy is first the caller's and then handed over: the kernel delivers only what the
+ * sender owns, so a copy made the receiver's at once (sys_cap_dup() for another task)
+ * could not be announced to it. The copy's ID, which is the receiver's from then on, or
+ * EXO_INVALID_CAP if no copy could be made or the mailbox is full. */
+static inline cap_id_t exo_cap_share(exo_task_t task, cap_id_t cap, uint16_t rights) {
+    cap_id_t copy = sys_cap_dup(cap, sys_getpid(), rights | CAP_RIGHT_GRANT);
+    if (copy == EXO_INVALID_CAP) return EXO_INVALID_CAP;
+    if (sys_cap_transfer(task, copy, rights) == 0) return copy;
+    sys_cap_revoke(copy);
+    return EXO_INVALID_CAP;
+}
+
 /* Give `task` a time slice from the pool. A task that has just been started does not run
  * until it holds one, or is lent a turn with sys_yield_to(). False if no slice is free
  * or the task is gone. The slice is free again when the task exits. */

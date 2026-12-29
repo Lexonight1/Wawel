@@ -102,6 +102,8 @@ rv rv_router_4       $ROUTER --cpus 4 --normal-build
 rv rv_no_display     $ROUTER --cpus 4 --normal-build --no-display
 rv rv_user_fault_1   python3 tests/user_fault_qemu.py --cpus 1
 rv rv_user_fault_4   python3 tests/user_fault_qemu.py --cpus 4
+rv rv_srv_attack_1   python3 tests/server_attack_qemu.py --cpus 1
+rv rv_srv_attack_4   python3 tests/server_attack_qemu.py --cpus 4
 rv rv_time_slice_1   python3 tests/time_slice_qemu.py --cpus 1
 rv rv_time_slice_4   python3 tests/time_slice_qemu.py --cpus 4
 rv rv_pool_1         python3 tests/fs_pool_qemu.py --cpus 1
@@ -177,6 +179,8 @@ run ack_timeout_kvm  python3 tests/ack_timeout_qemu.py --cpus 4 --kvm
 run ack_timeout_tcg  python3 tests/ack_timeout_qemu.py --cpus 1
 run user_fault_kvm   python3 tests/user_fault_qemu.py --cpus 4 --kvm
 run user_fault_tcg   python3 tests/user_fault_qemu.py --cpus 1 --no-apic
+run srv_attack_kvm   python3 tests/server_attack_qemu.py --cpus 4 --kvm
+run srv_attack_tcg   python3 tests/server_attack_qemu.py --cpus 1 --no-apic
 run time_slice_kvm   python3 tests/time_slice_qemu.py --cpus 4 --kvm
 run time_slice_tcg   python3 tests/time_slice_qemu.py --cpus 1 --no-apic
 run time_slice_tcg4  python3 tests/time_slice_qemu.py --cpus 4
@@ -226,6 +230,8 @@ arm arm_router_4     $ROUTER --cpus 4 --normal-build
 arm arm_no_display   $ROUTER --cpus 4 --normal-build --no-display
 arm arm_user_fault_1 python3 tests/user_fault_qemu.py --cpus 1
 arm arm_user_fault_4 python3 tests/user_fault_qemu.py --cpus 4
+arm arm_srv_attack_1 python3 tests/server_attack_qemu.py --cpus 1
+arm arm_srv_attack_4 python3 tests/server_attack_qemu.py --cpus 4
 arm arm_time_slice_1 python3 tests/time_slice_qemu.py --cpus 1
 arm arm_time_slice_4 python3 tests/time_slice_qemu.py --cpus 4
 arm arm_pool_1       python3 tests/fs_pool_qemu.py --cpus 1

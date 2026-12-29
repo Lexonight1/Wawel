@@ -51,8 +51,7 @@ static cap_id_t receive_from_peer(void) {
 
 /* A capability of the caller's own, copied for the other task and put in its mailbox. */
 static void hand_over(cap_id_t own) {
-    cap_id_t copy = sys_cap_dup(own, peer, CAP_RIGHT_WRITE);
-    if (copy == EXO_INVALID_CAP || sys_cap_send(peer, copy) != 0) fail("capability hand-over");
+    if (exo_cap_share(peer, own, CAP_RIGHT_WRITE) == EXO_INVALID_CAP) fail("capability hand-over");
 }
 
 static void await_ring(void) {

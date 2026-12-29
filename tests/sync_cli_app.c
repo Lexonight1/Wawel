@@ -18,9 +18,8 @@ void _start(void) {
     if (server == 0) fail();
 
     cap_id_t endpoint = sys_ipc_create_endpoint();
-    cap_id_t server_copy = sys_cap_dup(endpoint, server, CAP_RIGHT_WRITE);
-    if (endpoint == EXO_INVALID_CAP || server_copy == EXO_INVALID_CAP ||
-        sys_cap_send(server, server_copy) != 0) fail();
+    if (endpoint == EXO_INVALID_CAP ||
+        exo_cap_share(server, endpoint, CAP_RIGHT_WRITE) == EXO_INVALID_CAP) fail();
     struct exo_ipc_identity peer;
     cap_id_t server_endpoint;
     while ((server_endpoint = sys_cap_recv_identity(EXO_INVALID_CAP, &peer)) == EXO_INVALID_CAP)

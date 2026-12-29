@@ -129,7 +129,7 @@ Shared names for this project. Use these terms in code, commits and discussion.
 
 | Term | Meaning |
 | :--- | :--- |
-| **Mailbox** | Per-task FIFO of capability IDs (`SYS_CAP_SEND` / `SYS_CAP_RECV`), stamped with the sender's task, UID and GID. |
+| **Mailbox** | Per-task FIFO of capability IDs (`SYS_CAP_SEND` / `SYS_CAP_RECV`), stamped with the sender's task, UID and GID. A task puts in only capabilities it owns: handed over with rights, or named without any. |
 | **Reply capability** | `CAP_REPLY`: a one-shot return channel bound to its creator, used by mailbox IPC. |
 | **Endpoint** | `CAP_ENDPOINT`: send authority to a server for synchronous IPC. |
 | **Sync IPC** | `sendrec` / `receive` / `reply`: a 64-byte kernel-staged message. The caller blocks until a `CAP_SYNC_REPLY` answers it. |

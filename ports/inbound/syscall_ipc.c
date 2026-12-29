@@ -49,9 +49,12 @@ bool exo_mailbox_send(exo_task_t caller, exo_task_t dest, cap_id_t id, uint16_t 
     }
     if (free_slot < 0) return false;
 
+    /* A task sends only what it owns: handed over with rights, or named without any. An
+     * ID the receiver owns is not a message from anyone else. A server revokes what
+     * arrives and it cannot use, and it would revoke its own. */
     if (new_rights != 0) {
         if (caller != 0 && !exo_cap_grant(caller, id, dest, new_rights)) return false;
-    } else if (caller != 0 && !exo_cap_lookup(caller, id, 0) && !exo_cap_lookup(dest, id, 0)) {
+    } else if (caller != 0 && !exo_cap_lookup(caller, id, 0)) {
         return false;
     }
 

@@ -18,7 +18,8 @@ enum exo_syscall_num {
     SYS_CAP_GRANT  = 5,  /* arg0 = cap_id, arg1 = new_owner, arg2 = new_rights -> returns 0 / -1 */
     SYS_YIELD      = 6,  /* Voluntarily yield remaining CPU time slice */
     SYS_CAP_UNBIND = 7,  /* arg0 = cap_id -> unmaps page without freeing frame */
-    SYS_CAP_SEND   = 8,  /* arg0 = dest_task, arg1 = cap_id -> deposits cap handle in mailbox */
+    SYS_CAP_SEND   = 8,  /* arg0 = dest_task, arg1 = one of the caller's capabilities, arg2 = rights to
+                          * hand it over with (0: it is only named) -> its ID in dest's mailbox */
     SYS_CAP_RECV   = 9,  /* -> returns cap_id_t from caller's mailbox */
     SYS_IRQ_WAIT   = 10, /* arg0 = irq_cap -> pending IRQ count since the last call; never blocks */
     SYS_PORT_IN8   = 11, /* PC only (machine_syscall.h): arg0 = irq_cap, arg1 = port -> 1 byte */

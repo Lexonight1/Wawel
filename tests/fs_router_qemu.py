@@ -40,6 +40,8 @@ def main():
     parser.add_argument("--shard-probe", action="store_true")
     parser.add_argument("--notification-test", action="store_true")
     parser.add_argument("--user-fault-test", action="store_true")
+    parser.add_argument("--server-attack-test", action="store_true",
+                        help="a program tries to end the name server and the router with messages")
     parser.add_argument("--time-test", action="store_true")
     parser.add_argument("--trace-test", action="store_true")
     parser.add_argument("--console-log-test", action="store_true")
@@ -376,6 +378,28 @@ def main():
                 run_shell("ls", b"ExoFS Files [via fs_server IPC]")
                 run_shell("run hello.elf", b"Spawned Task")
                 print(f"User fault contained and reported ({args.cpus} CPU(s))")
+                return
+            if args.server_attack_test:
+                # server_attack.elf names the name server's own capabilities to it and sends
+                # the router and the worker a request neither can answer. All three must
+                # be there afterwards.
+                start = len(output)
+                run_shell("run server_attack.elf", b"Spawned Task", routed=False, may_fault=True)
+                wait_for(b"[SERVER ATTACK]", start, 120)
+                at = output.index(b"[SERVER ATTACK]", start)
+                wait_for(b"\n", at)
+                line = bytes(output[at:output.index(b"\n", at)]).decode().rstrip()
+                print(line)
+                if line != ("[SERVER ATTACK] name server answers after 0 of its own capabilities "
+                            "named; router alive, worker alive after a request neither can answer"):
+                    raise RuntimeError("a program's messages reached a server it could end")
+                if b"FAULT CONTAINMENT" in output[start:]:
+                    raise RuntimeError("a task faulted under the attack")
+                # Everyone else is still served.
+                run_shell("ls", b"ExoFS Files [via fs_server IPC]")
+                run_shell("cat readme.txt", b"Welcome to ExoFS!")
+                run_shell("run hello.elf", b"Spawned Task")
+                print(f"Servers outlive a hostile client ({args.cpus} CPU(s))")
                 return
             if args.time_test:
                 # time.elf runs three copies of itself on turns it lends them, 3:2:1, and

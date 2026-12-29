@@ -156,7 +156,7 @@ Disk read/write calls return 0 on success, -1 for invalid requests, and `EXO_DIS
 | `5` | `SYS_CAP_GRANT` | `rdi = cap, rsi = dest, rdx = rights` | Transfer ownership and attenuate rights |
 | `6` | `SYS_YIELD` | — | Voluntarily yield remaining CPU time slice |
 | `7` | `SYS_CAP_UNBIND` | `rdi = cap_id` | Unmap page from `CR3` without freeing physical frame |
-| `8` | `SYS_CAP_SEND` | `rdi = dest, rsi = cap, rdx = rights` | Deposit capability into mailbox (atomic grant+send if `rdx != 0`) |
+| `8` | `SYS_CAP_SEND` | `rdi = dest, rsi = cap, rdx = rights` | Put one of the caller's capabilities in a mailbox: handed over if `rdx != 0`, only named if 0 |
 | `9` | `SYS_CAP_RECV` | `rdi = expected_cap (0 = any)` | FIFO pop from caller's mailbox (supports selective ID match) |
 | `10` | `SYS_IRQ_WAIT` | `rdi = irq_cap` | Return pending IRQ count for `CAP_IRQ` |
 | `11` | `SYS_PORT_IN8` | `rdi = irq_cap, rsi = port` | Read 1 byte from authorized I/O port (`0x60`/`0x64`) |
