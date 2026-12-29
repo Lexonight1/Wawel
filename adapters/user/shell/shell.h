@@ -34,6 +34,11 @@ void shell_scratch_unmap(cap_id_t cap);
 void cmd_ls(void);
 void cmd_cat(const char *filename);
 void cmd_run(const char *filename);
+/* At its prompt the shell waits for nothing in its mailbox but a disk capability a worker
+ * hands back. Whatever else is there, any task may have put there, and it is dropped: a
+ * mailbox keeps a slot for a reply whatever is in it, but what nobody takes out holds
+ * one of the others for good. */
+void shell_tidy_mailbox(void);
 void cmd_bg(const char *filename);
 bool shell_start_sharded_fs(void);
 void cmd_touch(const char *filename);

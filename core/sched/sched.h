@@ -39,6 +39,9 @@ struct task {
 #ifdef EXO_BENCH
     uint32_t        affinity;
 #endif
+    exo_task_t      parent;          /* the task that spawned it, or the one that took over when
+                                        that one ended: where its room goes back to; 0 for the first */
+    uint32_t        task_room;       /* how many tasks it may still spawn */
     bool            builtin_image;   /* it runs the kernel's built-in user image */
     bool            resources_cleaned;
     bool            stranded_reported; /* it has been said once that this task holds no time slice */
@@ -69,16 +72,34 @@ struct exo_task_info {
     uint32_t   state;
     char       name[16];
     uint32_t   slices; /* the time slices it holds: with none it runs only on time it is lent */
+    uint32_t   cap_room;  /* how many more capabilities it may come to hold */
+    uint32_t   task_room; /* how many tasks it may still spawn */
 };
-_Static_assert(sizeof(struct exo_task_info) == 28, "copied to user programs: no padding");
+_Static_assert(sizeof(struct exo_task_info) == 36, "copied to user programs: no padding");
 
 void sched_init(uint64_t kernel_space);
 
-exo_task_t sched_create_user_task(const char *name, void (*entry)(void));
+/* What a task may consume is what its spawner gave it out of its own: room in the
+ * capability table (cap.h) and tasks it may spawn in its turn. The first task has all of
+ * both. A task is spawned with the room for what the kernel makes for it (`caps`: its
+ * stack, and its image if it has one of its own), taken from its spawner's, and with no
+ * task of its own to spawn; sched_give_allowance() adds to that. When a task ends, what
+ * it had goes back to its spawner, and its own children end with it.
+ *
+ * A task the kernel makes after the first (spawner 0) is the first task's child, with a
+ * little room from the first task's. */
+exo_task_t sched_create_user_task(const char *name, void (*entry)(void), exo_task_t spawner);
+/* `caps` of `spawner`'s room and `tasks` of the tasks it may spawn become `child`'s, a
+ * task it spawned itself. False, and nothing moved, if it has less of either or the
+ * task is not its child. */
+bool       sched_give_allowance(exo_task_t spawner, exo_task_t child, uint32_t caps, uint32_t tasks);
+/* Did `spawner` spawn `task`, which still runs? */
+bool       sched_is_child(exo_task_t spawner, exo_task_t task);
+
 /* Is `entry` an address in the built-in user image, where a task of it may start? */
 bool       sched_builtin_entry(uint64_t entry);
-exo_task_t sched_create_elf_task(const char *name, uint64_t entry_vaddr,
-                                 uint64_t uid, uint64_t gid);
+exo_task_t sched_create_elf_task(const char *name, uint64_t entry_vaddr, uint64_t uid, uint64_t gid,
+                                 exo_task_t spawner, uint32_t caps);
 bool       sched_get_identity(exo_task_t id, uint64_t *uid, uint64_t *gid);
 bool       sched_set_identity(exo_task_t id, uint64_t uid, uint64_t gid);
 bool       sched_activate_task(exo_task_t id);
@@ -135,7 +156,10 @@ uint64_t sched_resume_after_irq(uint64_t current_frame);
  * CPU, or just off one. */
 uint64_t sched_yield_to(uint64_t current_frame, exo_task_t target);
 uint64_t sched_kill_current(const char *reason);
-bool sched_kill_task(exo_task_t target_id);
+/* `killer` ends `target` (0: the kernel does), and the tasks it spawned with it. False for
+ * the first task, for a task that is not there, and for a task `killer` descends from:
+ * a task's end is its descendants' end, so none of them may bring it about. */
+bool sched_kill_task(exo_task_t killer, exo_task_t target_id);
 void sched_cpu_resumed(void);
 /* Should the timer tick send this CPU to the scheduler? One that is running a task,
  * yes: its turn is up. An idle one only if some runnable task that holds a time slice

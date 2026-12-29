@@ -11,7 +11,7 @@ bool exo_delegate_cap(exo_task_t dest, cap_id_t cap, uint16_t rights) {
  * first task's to decide (adapters/user/drivers/init_task.c). */
 const char *exo_first_task_start(void (*entry)(void), uint64_t disk_resource) {
     /* The one time slice the kernel gives anyone: the first task's, to start on. */
-    exo_task_t init_tid = sched_create_user_task("init", entry);
+    exo_task_t init_tid = sched_create_user_task("init", entry, 0);
     if (!init_tid || sched_slice_take(init_tid) == EXO_INVALID_CAP)
         return "[BOOT] FATAL: Could not create the first task.\n";
 

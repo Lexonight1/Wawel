@@ -20,6 +20,16 @@ bool mmu_check_user_page(uint64_t space, uint64_t vaddr, bool write) {
 #define OWNER 7
 #define SLOT_MASK CAP_SLOT_MASK
 
+/* These tests are about the table and its IDs, not about who may fill it
+ * (tests/cap_account_test.c is): the owner is given room for more than the table holds.
+ * The file is included, so the count is in reach. */
+static void fresh_table(void) {
+    exo_cap_init();
+    unassigned_room = 2 * EXO_MAX_CAPS;
+    assert(exo_cap_account_open(OWNER) && exo_cap_account_open(OWNER + 1));
+    assert(exo_cap_room_give(0, OWNER, EXO_MAX_CAPS + 8) && exo_cap_room_give(0, OWNER + 1, 8));
+}
+
 static cap_id_t mint(void) {
     return exo_cap_mint(OWNER, CAP_IRQ, 1, CAP_RIGHT_READ | CAP_RIGHT_GRANT);
 }
@@ -33,7 +43,7 @@ static int compare_ids(const void *a, const void *b) {
 static void test_rotation(void) {
     enum { CYCLES = 5 * EXO_MAX_CAPS };
     static cap_id_t seen[CYCLES];
-    exo_cap_init();
+    fresh_table();
     cap_id_t previous = EXO_INVALID_CAP;
     for (int i = 0; i < CYCLES; i++) {
         cap_id_t id = mint();
@@ -48,7 +58,7 @@ static void test_rotation(void) {
 
 static void test_full_table(void) {
     static cap_id_t held[EXO_MAX_CAPS];
-    exo_cap_init();
+    fresh_table();
     for (int i = 0; i < EXO_MAX_CAPS; i++) assert((held[i] = mint()) != EXO_INVALID_CAP);
     assert(mint() == EXO_INVALID_CAP);
     assert(exo_cap_revoke(OWNER, held[500]));
@@ -60,7 +70,7 @@ static void test_full_table(void) {
 
 /* Leave exactly one free slot, so every mint reuses it, and return its index. */
 static uint32_t one_free_slot(void) {
-    exo_cap_init();
+    fresh_table();
     for (int i = 0; i < EXO_MAX_CAPS - 1; i++) assert(mint() != EXO_INVALID_CAP);
     cap_id_t probe = mint();
     assert(probe != EXO_INVALID_CAP && exo_cap_revoke(OWNER, probe));
@@ -111,7 +121,7 @@ static void test_ids_above_32_bits(void) {
 
 /* SYS_CAPS walks the table one capability at a time. */
 static void test_listing(void) {
-    exo_cap_init();
+    fresh_table();
     cap_id_t mine[3] = {mint(), mint(), mint()};
     cap_id_t other = exo_cap_mint(OWNER + 1, CAP_IRQ, 2, CAP_RIGHT_READ);
     assert(exo_cap_revoke(OWNER, mine[1]));

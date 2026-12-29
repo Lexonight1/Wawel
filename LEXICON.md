@@ -47,7 +47,7 @@ Shared names for this project. Use these terms in code, commits and discussion.
 | **Virtio transport** | The registers through which a virtio device is driven. The RISC-V machine's are memory-mapped ("virtio,mmio" in the device tree, eight slots on QEMU's `virt`); the kernel drives the one of VIRTIO 1.0 and later, not the legacy one QEMU defaults to. |
 | **Virtqueue** | The memory a virtio device and its driver share: a table of descriptors, each naming a buffer, a ring in which the driver offers chains of them and a ring in which the device hands them back. The disk has one, of up to 256 descriptors. |
 | **Slot** (virtio disk) | One request that is with the device: a chain of a header, the data in up to nine pieces and a status byte. The head of a slot's chain is the slot's number, which is what the device hands back. Up to 32, an eighth of the queue's size. |
-| **Init** | The first task, and the only one the kernel starts (`adapters/user/drivers/init_task.c`). It is handed the machine (`CAP_DEVICES`, the time slices nobody holds, the boot disk, and the right to inspect tasks twice: one for whoever starts the programs, one for the console task), decides which device is the console's input and which the display, starts the drivers, the console task where there is a display, and the shell loader, and then sleeps for good. |
+| **Init** | The first task, and the only one the kernel starts (`adapters/user/drivers/init_task.c`). It is handed the machine (`CAP_DEVICES`, the time slices nobody holds, the boot disk, and the right to inspect tasks twice: one for whoever starts the programs, one for the console task), decides which device is the console's input and which the display, starts the drivers and the console task where there is a display, reads the shell from the boot disk and starts it (its **shell loader** step, `shell_loader.c`: a step of init's own and not a task, because a task's children end with it and the shell is to be the child of a task that stays), hands the shell everything it may still hold and spawn, and then sleeps for good. |
 | **Device list** | What the kernel says about the machine's devices for tasks: each one's kind, the page of its registers and its interrupt line (`ports/outbound/devices.h`). Init reads it with `SYS_DEVICES`; the holder of `CAP_DEVICES` can get a capability for what is on it and for nothing else. |
 | **Lent frame** | A frame init mints for a driver task's virtio device and keeps for good: the device writes into it until it is reset, so it must never be given to anyone else, even after the driver is gone. |
 | **Exception level** (EL) | An ARM CPU's privilege: EL0 is a program, EL1 a kernel, EL2 a hypervisor, EL3 the secure monitor. This kernel runs at EL1 and refuses to start above it. |
@@ -88,7 +88,10 @@ Shared names for this project. Use these terms in code, commits and discussion.
 | Term | Meaning |
 | :--- | :--- |
 | **Task** | A schedulable Ring-3 context with its own address space; ID `exo_task_t`, never reused before reboot. At most 16 live. |
-| **Built-in driver** | Ring-3 code linked into the kernel image (`.user_text` at `0x40000000`): `kbd_driver`, `shell_loader`, `ahci_probe`. |
+| **Spawner** | The task that spawned another. A task's spawner pays for it and may give it more; when a task ends, the tasks it spawned end with it, and what each had goes back to the nearest spawner still there. No task may end one it descends from. The first task has no spawner. |
+| **Allowance** | What a task may consume, given to it by its spawner out of the spawner's own (`SYS_ALLOWANCE`): **room** and the number of tasks it may spawn. The kernel only counts; how much each task gets is the first task's and the shell's policy (`exo_config.h`). The first task starts with all there is. |
+| **Room** | How many more capabilities a task may come to hold. Each capability is on the count of its owner, except a reply capability (on the count of the task it answers to, wherever it is held), a pin (the task whose request it serves) and the kernel's own (nobody's; 128 of the 1,024 slots are kept for those). A task is spawned with room for exactly what the kernel made for it. `ps` shows a task its own. |
+| **Built-in driver** | Ring-3 code linked into the kernel image (`.user_text` at `0x40000000`): init with its shell loader step, `kbd_driver`, the console task, `ahci_probe`. |
 | **Standalone program** | A separate ELF64 (`shell.elf`, `apps/*.elf`) loaded by `SYS_SPAWN_ELF` / `SYS_SPAWN_AS`. |
 | **Zombie** | A task that has exited or been killed but whose resources are not yet reclaimed. The reaper frees it once it is off every CPU. |
 | **Blocked I/O** | `TASK_BLOCK_IO`: a task waiting on an interrupt-driven block request, resumed through a continuation keyed by `io_generation`. |
@@ -129,7 +132,7 @@ Shared names for this project. Use these terms in code, commits and discussion.
 
 | Term | Meaning |
 | :--- | :--- |
-| **Mailbox** | Per-task FIFO of capability IDs (`SYS_CAP_SEND` / `SYS_CAP_RECV`), stamped with the sender's task, UID and GID. A task puts in only capabilities it owns: handed over with rights, or named without any. |
+| **Mailbox** | Per-task FIFO of capability IDs (`SYS_CAP_SEND` / `SYS_CAP_RECV`), stamped with the sender's task, UID and GID. A task puts in only capabilities it owns: handed over with rights, or named without any. Four slots: any one sender has one of them at a time, and what the task did not ask for leaves one free, so that a reply (which comes by a reply capability of the task's own) is never shut out; the task's spawner is held to neither. |
 | **Reply capability** | `CAP_REPLY`: a one-shot return channel bound to its creator, used by mailbox IPC. |
 | **Endpoint** | `CAP_ENDPOINT`: send authority to a server for synchronous IPC. |
 | **Sync IPC** | `sendrec` / `receive` / `reply`: a 64-byte kernel-staged message. The caller blocks until a `CAP_SYNC_REPLY` answers it. |

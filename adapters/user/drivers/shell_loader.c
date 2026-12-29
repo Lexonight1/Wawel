@@ -104,46 +104,16 @@ static bool async_block_test(cap_id_t disk) {
 }
 #endif
 
-/* The most capabilities this task holds while it is still being handed its own. */
-#define OWN_CAPS_MAX 16
-
-void shell_loader_task(void) {
-    /* 1. Receive what init hands over, told apart by type: the disk, the console input
-     *    ring, a display if the machine has one, the time slices nobody holds, and last
-     *    the right to inspect tasks, which ends the list. A display is a frame of text
-     *    cells (a second CAP_FRAME, after the ring's) with the doorbell that tells the
-     *    task that shows them. */
-    cap_id_t disk_cap = EXO_INVALID_CAP, sh_ring_cap = EXO_INVALID_CAP;
-    cap_id_t display_cap = EXO_INVALID_CAP, display_bell = EXO_INVALID_CAP, insp_cap = EXO_INVALID_CAP;
-    cap_id_t time_cap = EXO_INVALID_CAP;
+void shell_loader_run(const struct shell_start *with) {
+    /* 1. What init starts the shell with: the disk, the console input ring, a display if
+     *    the machine has one (a frame of text cells and the doorbell that tells the task
+     *    that shows them), the time slices nobody holds, and the right to inspect tasks. */
+    cap_id_t disk_cap = with->disk, sh_ring_cap = with->ring;
+    cap_id_t display_cap = with->cells, display_bell = with->bell, insp_cap = with->inspect;
+    cap_id_t time_cap = with->time;
 #ifdef EXO_AHCI_STAGING_TEST
-    cap_id_t no_frame_cap = EXO_INVALID_CAP;
+    cap_id_t no_frame_cap = with->no_frame;
 #endif
-    while (insp_cap == EXO_INVALID_CAP) {
-        struct exo_cap_info own[OWN_CAPS_MAX];
-        cap_id_t cap;
-        while ((cap = sys_cap_recv()) == EXO_INVALID_CAP) sys_yield();
-        switch (exo_own_cap_type(cap, own, OWN_CAPS_MAX)) {
-        case CAP_DISK:    disk_cap = cap; break;
-        case CAP_FRAME:
-            if (sh_ring_cap == EXO_INVALID_CAP) sh_ring_cap = cap;
-            else display_cap = cap;
-            break;
-        case CAP_DOORBELL: display_bell = cap; break;
-#ifdef EXO_AHCI_STAGING_TEST
-        case CAP_MMIO:     no_frame_cap = cap; break; /* the adapter's memory, for the test below */
-#endif
-        case CAP_TIME_POOL: time_cap = cap; break;
-        case CAP_INSPECT: insp_cap = cap; break;
-        default:
-            sys_print("[shell loader] ERROR: Handed a capability it cannot identify!\n");
-            sys_exit(1);
-        }
-    }
-    if (disk_cap == EXO_INVALID_CAP || sh_ring_cap == EXO_INVALID_CAP || time_cap == EXO_INVALID_CAP) {
-        sys_print("[shell loader] ERROR: Not handed a disk, a console input ring and the time slices!\n");
-        sys_exit(1);
-    }
 
     /* 2. Mint & bind 8 pages (32 KiB) at 0x61000000..0x61008000 with full error checking */
     cap_id_t elf_caps[ELF_BUF_PAGES];
@@ -155,7 +125,7 @@ void shell_loader_task(void) {
             for (int j = 0; j <= i; j++) {
                 if (elf_caps[j] != EXO_INVALID_CAP) sys_cap_revoke(elf_caps[j]);
             }
-            sys_exit(1);
+            return;
         }
     }
 
@@ -163,7 +133,7 @@ void shell_loader_task(void) {
 #ifdef EXO_BLOCK_ASYNC_TEST
     if (!async_block_test(disk_cap)) {
         sys_print("[BLOCK ASYNC TEST] FAIL\n");
-        sys_exit(1);
+        return;
     }
     sys_print("[BLOCK ASYNC TEST] PASS\n");
 #endif
@@ -178,7 +148,7 @@ void shell_loader_task(void) {
         sys_disk_write(disk_cap, 136, 1, cross_page) == 0) {
         u_strcpy(log, "[BLOCK USER TEST] FAIL\n");
         sys_print(log);
-        sys_exit(1);
+        return;
     }
     u_strcpy(log, "[BLOCK USER TEST] PASS\n");
     sys_print(log);
@@ -187,17 +157,17 @@ void shell_loader_task(void) {
         sys_disk_read(disk_cap, EXOFS_BASE_LBA, 1, cross_page) != EXO_DISK_EIO ||
         sys_disk_write(disk_cap, EXOFS_BASE_LBA, 1, cross_page) != EXO_DISK_EIO) {
         sys_print("[AHCI SYSCALL ERROR TEST] FAIL\n");
-        sys_exit(1);
+        return;
     }
     sys_print("[AHCI SYSCALL ERROR TEST] PASS\n");
-    sys_exit(0);
+    return;
 #endif
 #endif
 #ifdef EXO_AHCI_STAGING_TEST
     const uint64_t mmio_addr = 0x63000000ULL;
     uint8_t *saved = (uint8_t *)ELF_BUF_ADDR + 8192;
     uint8_t *readback = (uint8_t *)ELF_BUF_ADDR + 12288;
-    const uint8_t *image = (const uint8_t *)((uintptr_t)shell_loader_task & ~0xFFFULL);
+    const uint8_t *image = (const uint8_t *)((uintptr_t)shell_loader_run & ~0xFFFULL);
     /* A read into memory that is no frame of this task's (the adapter's own), and a
      * write out of some (this task's code): neither can be pinned for the disk, so both
      * go through the kernel's own buffer. */
@@ -210,17 +180,17 @@ void shell_loader_task(void) {
         sys_disk_write(disk_cap, EXOFS_END_LBA - 1, 1, image) != 0 ||
         sys_disk_read(disk_cap, EXOFS_END_LBA - 1, 1, readback) != 0) {
         sys_print("[AHCI STAGING TEST] FAIL\n");
-        sys_exit(1);
+        return;
     }
     for (unsigned i = 0; i < SECTOR_SIZE; i++) {
         if (readback[i] != image[i]) {
             sys_print("[AHCI STAGING TEST] FAIL\n");
-            sys_exit(1);
+            return;
         }
     }
     if (sys_disk_write(disk_cap, EXOFS_END_LBA - 1, 1, saved) != 0) {
         sys_print("[AHCI STAGING TEST] FAIL\n");
-        sys_exit(1);
+        return;
     }
     sys_print("[AHCI STAGING TEST] PASS\n");
 #endif
@@ -232,7 +202,7 @@ void shell_loader_task(void) {
     if (sys_disk_read(disk_cap, SHELL_DISK_LBA, SHELL_DISK_SECTORS, elf_buf) != 0) {
         u_strcpy(log, "[shell loader] ERROR: Failed to read shell.elf from disk!\n");
         sys_print(log);
-        sys_exit(1);
+        return;
     }
 
     /* 4. Mint unforgeable ACK token + one-shot CAP_REPLY bound to our task */
@@ -241,7 +211,7 @@ void shell_loader_task(void) {
     if (ack_cap == EXO_INVALID_CAP || reply_cap == EXO_INVALID_CAP) {
         u_strcpy(log, "[shell loader] ERROR: Failed to mint handshake capabilities!\n");
         sys_print(log);
-        sys_exit(2);
+        return;
     }
 
     /* 5. Spawn standalone shell.elf into its own address space */
@@ -249,19 +219,23 @@ void shell_loader_task(void) {
     if (shell_tid == 0) {
         u_strcpy(log, "[shell loader] ERROR: Invalid ELF image on disk!\n");
         sys_print(log);
-        sys_exit(2);
+        return;
     }
 
-    /* 5b. A time slice for the shell, without which it would never run, and then the
-     *     slices nobody holds: the shell starts the programs, so it hands out their time.
-     *     Both are made the shell's own, not put in its mailbox; it finds the second among
-     *     its capabilities by type. */
-    if (!exo_give_time(time_cap, shell_tid) ||
+    /* 5b. Everything this task may still hold and spawn, but for a little it keeps, since
+     *     the shell starts the programs; a time slice, without which the shell would never
+     *     run; and the slices nobody holds, for the shell to hand out. The last two are
+     *     made the shell's own, not put in its mailbox; it finds the second among its
+     *     capabilities by type. */
+    uint32_t caps = 0, tasks = 0;
+    if (!exo_own_allowance(&caps, &tasks) || caps <= EXO_INIT_KEEPS_CAPS ||
+        sys_allowance_give(shell_tid, caps - EXO_INIT_KEEPS_CAPS, tasks) != 0 ||
+        !exo_give_time(time_cap, shell_tid) ||
         sys_cap_grant(time_cap, shell_tid, CAP_RIGHT_READ | CAP_RIGHT_GRANT) != 0) {
         u_strcpy(log, "[shell loader] ERROR: Could not give shell.elf its time!\n");
         sys_print(log);
         sys_kill(insp_cap, shell_tid);
-        sys_exit(3);
+        return;
     }
 
     /* 6. Atomically grant + deposit each capability into shell.elf's mailbox */
@@ -271,7 +245,7 @@ void shell_loader_task(void) {
         u_strcpy(log, "[shell loader] ERROR: Capability delegation to shell.elf failed!\n");
         sys_print(log);
         sys_kill(insp_cap, shell_tid);
-        sys_exit(3);
+        return;
     }
 
     /* 7. Wait for shell.elf's _start() to return ack_cap via sys_cap_reply() */
@@ -297,7 +271,7 @@ void shell_loader_task(void) {
             : "[shell loader] ERROR: shell.elf capability ACK timed out!\n");
         sys_print(log);
         sys_kill(insp_cap, shell_tid);
-        sys_exit(3);
+        return;
     }
 
     sys_cap_revoke(ack_cap);
@@ -313,7 +287,7 @@ void shell_loader_task(void) {
         u_strcpy(log, "[shell loader] ERROR: Failed to forward ExoFS capabilities!\n");
         sys_print(log);
         sys_kill(insp_cap, shell_tid);
-        sys_exit(4);
+        return;
     }
 
 
@@ -321,5 +295,4 @@ void shell_loader_task(void) {
     for (int i = 0; i < ELF_BUF_PAGES; i++) {
         sys_cap_revoke(elf_caps[i]);
     }
-    sys_exit(0);
 }

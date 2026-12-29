@@ -19,6 +19,10 @@ static struct task tasks[MAX_TASKS];
 static int current_idx[EXO_MAX_CPUS];
 static uint64_t base_kernel_space = 0;
 static exo_task_t next_tid = 1;
+static exo_task_t first_task;   /* the task the kernel made first, which has everything to give */
+/* The room of a task the kernel makes after the first, out of the first task's. */
+#define KERNEL_TASK_CAPS 16U
+_Static_assert(EXO_CAP_ACCOUNTS >= MAX_TASKS, "every task has a count in the capability table");
 static bool scheduler_started = false;
 static bool all_done_reported = false;
 #ifdef EXO_BENCH
@@ -86,6 +90,7 @@ static void copy_task_name(char dst[16], const char *src) {
 void sched_init(uint64_t kernel_space) {
     base_kernel_space = kernel_space;
     next_tid = 1;
+    first_task = 0;
     scheduler_started = false;
     all_done_reported = false;
     for (uint32_t cpu = 0; cpu < EXO_MAX_CPUS; cpu++) {
@@ -119,9 +124,18 @@ static size_t sched_cleanup_task(int slot) {
     }
 #endif
     size_t reclaimed = exo_cap_revoke_by_owner(t->id);
+    exo_cap_account_close(t->id, t->parent);
     exo_syscall_clear_mailbox(slot);
     t->resources_cleaned = true;
     return reclaimed;
+}
+
+/* The slot is empty again: the task that spawned its task, or took over from the one
+ * that did, may spawn one more, and those this one never spawned. */
+static void release_slot(int slot) {
+    struct task *heir = sched_get_task(tasks[slot].parent);
+    if (heir) heir->task_room += 1 + tasks[slot].task_room;
+    reset_slot(slot);
 }
 
 /* A task's kernel stack is one frame; kstack_top is the kernel's pointer just past it. */
@@ -145,7 +159,7 @@ static void sched_reap_zombies(void) {
             }
             free_kernel_stack(&tasks[i]);
             exo_syscall_clear_mailbox(i);
-            reset_slot(i);
+            release_slot(i);
         }
     }
 }
@@ -184,7 +198,8 @@ static bool map_in_image_user_code(uint64_t space) {
 }
 
 static exo_task_t alloc_task_internal(const char *name, uint64_t entry_vaddr,
-                                      bool map_builtin_user_code, enum task_state initial_state) {
+                                      bool map_builtin_user_code, enum task_state initial_state,
+                                      exo_task_t spawner, uint32_t caps) {
     sched_reap_zombies();
 
     int slot = -1;
@@ -196,33 +211,38 @@ static exo_task_t alloc_task_internal(const char *name, uint64_t entry_vaddr,
     }
     if (slot < 0) return 0;
 
+    /* Who pays for it: its spawner, with a task it may spawn and the room for what is
+     * made here. The first task pays nobody and is given everything. */
+    bool first = !spawner && !first_task;
+    if (!spawner && !first) {
+        spawner = first_task;
+        caps = KERNEL_TASK_CAPS;
+    }
+    struct task *parent = sched_get_task(spawner);
+    if (!first && (!parent || !parent->task_room)) return 0;
+
     if (next_tid == 0) return 0;
     exo_task_t id = next_tid++;
+    if (!exo_cap_account_open(id)) return 0;
+    if (!exo_cap_room_give(spawner, id, first ? exo_cap_room(0) : caps)) {
+        exo_cap_account_close(id, spawner);
+        return 0;
+    }
 
     uint64_t kstack_phys = pmm_alloc_frame();
-    if (!kstack_phys) return 0;
-    uint64_t kstack_top = (uint64_t)(uintptr_t)arch_phys_ptr(kstack_phys) + PAGE_SIZE;
-
-    uint64_t space = mmu_create_address_space(base_kernel_space);
-    if (!space) {
-        pmm_free_frame(kstack_phys);
-        return 0;
-    }
-
-    if (map_builtin_user_code && !map_in_image_user_code(space)) {
-        mmu_destroy_address_space(space, base_kernel_space);
-        pmm_free_frame(kstack_phys);
-        return 0;
-    }
-
-    cap_id_t stack_cap = exo_cap_mint(id, CAP_FRAME, 0, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
+    uint64_t space = kstack_phys ? mmu_create_address_space(base_kernel_space) : 0;
+    cap_id_t stack_cap = EXO_INVALID_CAP;
+    if (space && (!map_builtin_user_code || map_in_image_user_code(space)))
+        stack_cap = exo_cap_mint(id, CAP_FRAME, 0, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
     if (stack_cap == EXO_INVALID_CAP ||
         !exo_cap_bind_page(id, stack_cap, space, USER_STACK_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE)) {
         if (stack_cap != EXO_INVALID_CAP) exo_cap_revoke(0, stack_cap);
-        mmu_destroy_address_space(space, base_kernel_space);
-        pmm_free_frame(kstack_phys);
+        if (space) mmu_destroy_address_space(space, base_kernel_space);
+        if (kstack_phys) pmm_free_frame(kstack_phys);
+        exo_cap_account_close(id, spawner);
         return 0;
     }
+    uint64_t kstack_top = (uint64_t)(uintptr_t)arch_phys_ptr(kstack_phys) + PAGE_SIZE;
 
     uint64_t tf_addr = arch_init_user_context(kstack_top, entry_vaddr, USER_STACK_VADDR + PAGE_SIZE);
 
@@ -239,7 +259,11 @@ static exo_task_t alloc_task_internal(const char *name, uint64_t entry_vaddr,
         .affinity = TASK_NO_CPU,
 #endif
         .builtin_image = map_builtin_user_code,
+        .parent = spawner,
+        .task_room = first ? MAX_TASKS - 1 : 0,
     };
+    if (first) first_task = id;
+    else parent->task_room--;
     copy_task_name(tasks[slot].name, name);
     all_done_reported = false;
     if (initial_state == TASK_RUNNABLE) {
@@ -249,8 +273,35 @@ static exo_task_t alloc_task_internal(const char *name, uint64_t entry_vaddr,
     return id;
 }
 
-exo_task_t sched_create_user_task(const char *name, void (*entry)(void)) {
-    return alloc_task_internal(name, (uint64_t)(uintptr_t)entry, true, TASK_RUNNABLE);
+exo_task_t sched_create_user_task(const char *name, void (*entry)(void), exo_task_t spawner) {
+    /* Its stack is all that is made for it: the image is the kernel's own. */
+    return alloc_task_internal(name, (uint64_t)(uintptr_t)entry, true, TASK_RUNNABLE, spawner, 1);
+}
+
+bool sched_is_child(exo_task_t spawner, exo_task_t task) {
+    const struct task *child = sched_get_task(task);
+    return spawner && child && child->parent == spawner;
+}
+
+/* Is `ancestor` the task `task` descends from, at any remove? */
+static bool sched_descends_from(exo_task_t task, exo_task_t ancestor) {
+    /* A line of descent is no longer than the table. */
+    for (int depth = 0; depth < MAX_TASKS; depth++) {
+        const struct task *at = sched_get_task(task);
+        if (!at || !at->parent) return false;
+        if (at->parent == ancestor) return true;
+        task = at->parent;
+    }
+    return false;
+}
+
+bool sched_give_allowance(exo_task_t spawner, exo_task_t child, uint32_t caps, uint32_t tasks) {
+    struct task *giver = sched_get_task(spawner), *taker = sched_get_task(child);
+    if (!giver || !taker || taker->parent != spawner || giver->task_room < tasks ||
+        !exo_cap_room_give(spawner, child, caps)) return false;
+    giver->task_room -= tasks;
+    taker->task_room += tasks;
+    return true;
 }
 
 bool sched_builtin_entry(uint64_t entry) {
@@ -258,9 +309,9 @@ bool sched_builtin_entry(uint64_t entry) {
     return entry >= USER_CODE_BASE && entry - USER_CODE_BASE < size;
 }
 
-exo_task_t sched_create_elf_task(const char *name, uint64_t entry_vaddr,
-                                 uint64_t uid, uint64_t gid) {
-    exo_task_t tid = alloc_task_internal(name, entry_vaddr, false, TASK_LOADING);
+exo_task_t sched_create_elf_task(const char *name, uint64_t entry_vaddr, uint64_t uid, uint64_t gid,
+                                 exo_task_t spawner, uint32_t caps) {
+    exo_task_t tid = alloc_task_internal(name, entry_vaddr, false, TASK_LOADING, spawner, caps);
     if (tid != 0 && !sched_set_identity(tid, uid, gid)) {
         sched_abort_task(tid);
         return 0;
@@ -417,12 +468,13 @@ void sched_abort_task(exo_task_t id) {
 
     exo_sync_ipc_exit(&tasks[slot]);
     exo_cap_revoke_by_owner(id);
+    exo_cap_account_close(id, tasks[slot].parent);
     exo_syscall_clear_mailbox(slot);
     if (tasks[slot].space != 0) {
         mmu_destroy_address_space(tasks[slot].space, base_kernel_space);
     }
     free_kernel_stack(&tasks[slot]);
-    reset_slot(slot);
+    release_slot(slot);
 }
 
 bool sched_next_task_info(exo_task_t caller, bool privileged, int *slot, struct exo_task_info *out) {
@@ -436,6 +488,8 @@ bool sched_next_task_info(exo_task_t caller, bool privileged, int *slot, struct 
         slices_refresh();
         for (uint32_t place = 0; place < round_length; place++)
             out->slices += round[place].slot == *slot - 1;
+        out->cap_room  = exo_cap_room(task->id);
+        out->task_room = task->task_room;
         return true;
     }
     return false;
@@ -657,15 +711,26 @@ uint64_t sched_yield_to(uint64_t current_frame, exo_task_t target) {
     return run_task(cpu_idx, slot);
 }
 
+static void kill_slot(int slot);
+
 /* The task in `slot` will run no more: make it a zombie and let everything that was
- * waiting on it know. Its resources are reclaimed separately, once it is off every CPU. */
+ * waiting on it know. Its resources are reclaimed separately, once it is off every CPU.
+ * The tasks it spawned end with it. Each of them, and each that has ended and is not
+ * yet cleared away, gives what it had to the task this one would have given its own to:
+ * so whatever order they are cleared away in, nothing is given to a task that is gone
+ * and nothing is given twice. */
 static void end_task(int slot) {
-    exo_task_t id = tasks[slot].id;
+    exo_task_t id = tasks[slot].id, heir = tasks[slot].parent;
     exo_sync_ipc_exit(&tasks[slot]);
     tasks[slot].state = TASK_ZOMBIE;
     exo_block_async_task_exit(id);
     exo_notification_task_exit(id);
     arch_devices_task_exit(id);
+    for (int i = 0; i < MAX_TASKS; i++) {
+        if (tasks[i].state == TASK_UNUSED || tasks[i].parent != id) continue;
+        tasks[i].parent = heir;
+        if (tasks[i].state != TASK_ZOMBIE) kill_slot(i);
+    }
 }
 
 uint64_t sched_kill_current(const char *reason) {
@@ -688,37 +753,37 @@ uint64_t sched_kill_current(const char *reason) {
     return sched_schedule(0);
 }
 
-bool sched_kill_task(exo_task_t target_id) {
-    if (target_id <= 1) {
-        return false;
-    }
+/* End the task in `slot`, which is not this CPU's own. One that another CPU is running
+ * is cleared away when that CPU has left it. */
+static void kill_slot(int slot) {
+    exo_task_t id = tasks[slot].id;
+    uint32_t running_cpu = tasks[slot].running_cpu;
+    end_task(slot);
 
-    for (int i = 0; i < MAX_TASKS; i++) {
-        if (tasks[i].state != TASK_UNUSED && tasks[i].state != TASK_ZOMBIE &&
-            tasks[i].id == target_id) {
-            uint32_t running_cpu = tasks[i].running_cpu;
-            end_task(i);
-
-            if (running_cpu == TASK_NO_CPU) {
-                size_t reclaimed = sched_cleanup_task(i);
-                sched_reap_zombies();
-                kprint("[SCHED] Killed Task ");
-                kprint_hex(target_id);
-                kprint(" (reclaimed caps: ");
-                kprint_hex(reclaimed);
-                kprint(")\n");
-            } else {
-                arch_send_ipi(running_cpu, EXO_IPI_RESCHEDULE);
-                kprint("[SCHED] Requested termination of Task ");
-                kprint_hex(target_id);
-                kprint(" on CPU ");
-                kprint_hex(running_cpu);
-                kprint("\n");
-            }
-            return true;
-        }
+    if (running_cpu == TASK_NO_CPU) {
+        size_t reclaimed = sched_cleanup_task(slot);
+        kprint("[SCHED] Killed Task ");
+        kprint_hex(id);
+        kprint(" (reclaimed caps: ");
+        kprint_hex(reclaimed);
+        kprint(")\n");
+    } else {
+        arch_send_ipi(running_cpu, EXO_IPI_RESCHEDULE);
+        kprint("[SCHED] Requested termination of Task ");
+        kprint_hex(id);
+        kprint(" on CPU ");
+        kprint_hex(running_cpu);
+        kprint("\n");
     }
-    return false;
+}
+
+bool sched_kill_task(exo_task_t killer, exo_task_t target_id) {
+    int slot = target_id > 1 ? sched_get_task_slot(target_id) : -1;
+    if (slot < 0 || sched_descends_from(killer, target_id)) return false;
+    kill_slot(slot);
+    /* Only now: a task and those it spawned are cleared away once all of them have ended. */
+    sched_reap_zombies();
+    return true;
 }
 
 void sched_start(void) {

@@ -50,6 +50,7 @@ int main(void) {
     const uint64_t space = 0x1000, address = 0x71000000;
     uint64_t phys = 0;
     exo_cap_init();
+    assert(exo_cap_account_open(7) && exo_cap_room_give(0, 7, 8));
 
     cap_id_t frame_cap = exo_cap_mint(7, CAP_FRAME, 0, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
     assert(frame_cap && exo_cap_bind_page(7, frame_cap, space, address, CAP_RIGHT_READ));
@@ -90,10 +91,17 @@ int main(void) {
     frame_cap = exo_cap_mint(7, CAP_FRAME, 0, CAP_RIGHT_WRITE);
     assert(frame_cap && exo_cap_bind_page(7, frame_cap, space, address, CAP_RIGHT_WRITE));
     assert(!exo_cap_pin_dma_frame(7, space, address, 512, false, &phys));
-    while (exo_cap_mint(8, CAP_ENDPOINT, 8, 0)) {}
+    /* The table is full, which the kernel's own capabilities can make it: no pin, nothing
+     * written, and the task's room is not spent on what it did not get. */
+    static cap_id_t filler[EXO_MAX_CAPS];
+    unsigned filled = 0;
+    while ((filler[filled] = exo_cap_mint(0, CAP_DOORBELL, filled, CAP_RIGHT_WRITE))) filled++;
+    uint32_t room = exo_cap_room(7);
     phys = 123;
+    assert(filled == EXO_MAX_CAPS - 1);
     assert(!exo_cap_pin_dma_frame(7, space, address, 512, true, &phys) && phys == 123);
-    assert(exo_cap_revoke_by_owner(8) == EXO_MAX_CAPS - 1);
+    assert(exo_cap_room(7) == room);
+    while (filled) assert(exo_cap_revoke(0, filler[--filled]));
     assert(exo_cap_revoke(7, frame_cap));
     assert(!allocated && freed == 3);
 

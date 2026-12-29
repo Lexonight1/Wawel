@@ -88,6 +88,13 @@ static void share(exo_task_t task, cap_id_t frame, uint16_t rights) {
     }
 }
 
+/* A second capability of this task's own for the frame behind `frame`, to hand on. */
+static cap_id_t own_copy(cap_id_t frame) {
+    cap_id_t copy = sys_cap_dup(frame, sys_getpid(), CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
+    if (copy == EXO_INVALID_CAP) fatal("[init] FATAL: Could not copy a capability.\n");
+    return copy;
+}
+
 static cap_id_t new_frame(void) {
     cap_id_t frame = sys_cap_mint_frame(CAP_RIGHT_ALL);
     if (frame == EXO_INVALID_CAP) fatal("[init] FATAL: Out of memory.\n");
@@ -111,9 +118,11 @@ static void copy(void *to, const void *from, unsigned size) {
 
 /* Another task of the built-in image, with a time slice from the pool: without one it
  * would never run. */
-static exo_task_t start(cap_id_t time, void (*entry)(void), const char *name) {
+static exo_task_t start(cap_id_t time, void (*entry)(void), const char *name, uint32_t room) {
     exo_task_t task = sys_spawn_builtin(entry, name);
-    if (!task || !exo_give_time(time, task)) fatal("[init] FATAL: Could not start a task.\n");
+    /* Room for what it is handed and what it makes, and no task of its own to spawn. */
+    if (!task || sys_allowance_give(task, room, 0) != 0 || !exo_give_time(time, task))
+        fatal("[init] FATAL: Could not start a task.\n");
     return task;
 }
 
@@ -122,7 +131,8 @@ static exo_task_t start(cap_id_t time, void (*entry)(void), const char *name) {
  * other side (`shared`, with `rights`). */
 static exo_task_t start_driver(cap_id_t devices, cap_id_t time, const struct chosen *chosen,
                                cap_id_t shared, uint16_t rights) {
-    exo_task_t task = start(time, chosen->driver.entry, chosen->driver.name);
+    exo_task_t task = start(time, chosen->driver.entry, chosen->driver.name,
+                            chosen->driver.queue ? EXO_QUEUE_DRIVER_CAPS : EXO_BUILTIN_CAPS);
     give(task, sys_device_cap(devices, CAP_IRQ, chosen->device.irq_line, CAP_RIGHT_READ | CAP_RIGHT_GRANT),
          CAP_RIGHT_READ);
     if (chosen->access != EXO_INVALID_CAP)
@@ -255,7 +265,7 @@ void init_task(void) {
     if (!second_found) fatal("[QUEUE ATTACK TEST] FAIL: the machine has no second GPU\n");
     if (sys_device_cap(devices, CAP_MMIO, second_gpu.registers, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != EXO_INVALID_CAP)
         fatal("[QUEUE ATTACK TEST] FAIL: a virtio device's registers were handed out\n");
-    give(start(time, queue_attack_task, "queue_attack"),
+    give(start(time, queue_attack_task, "queue_attack", EXO_QUEUE_DRIVER_CAPS),
          sys_device_cap(devices, CAP_DEVICE_QUEUE, second_gpu.registers, CAP_RIGHT_WRITE | CAP_RIGHT_GRANT),
          CAP_RIGHT_WRITE);
 #endif
@@ -276,7 +286,7 @@ void init_task(void) {
                                     CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
 #endif
     if (cells_of_adapter != EXO_INVALID_CAP || cells != EXO_INVALID_CAP) {
-        exo_task_t console = start(time, console_task, "console");
+        exo_task_t console = start(time, console_task, "console", EXO_BUILTIN_CAPS);
         cap_id_t typed = new_frame(), written = new_frame();
         share(console, ring, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
         share(console, typed, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
@@ -296,22 +306,21 @@ void init_task(void) {
         sys_cap_revoke(log_right);
     }
 
-    /* 6. The shell loader: the disk, the ring, the display if there is one (its cells and
-     *    then its doorbell), the time slices nobody holds, which are whoever starts the
-     *    programs' to hand out from here on, and last the right to inspect tasks, which
-     *    ends its list. */
-    exo_task_t loader = start(time, shell_loader_task, "shell_loader");
-    give(loader, disk, CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
-    share(loader, ring, CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
-    if (cells != EXO_INVALID_CAP) {
-        share(loader, cells, CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
-        give(loader, bell, CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
-    }
+    /* 6. The shell, read from the disk and started by this task itself (shell_loader.h):
+     *    the disk, a copy of the ring's capability and of the cells' if there is a
+     *    display, with its doorbell, the time slices nobody holds, which are whoever
+     *    starts the programs' to hand out from here on, and the right to inspect tasks. */
+    struct shell_start with;
+    with.disk = disk;
+    with.ring = own_copy(ring);
+    with.cells = cells != EXO_INVALID_CAP ? own_copy(cells) : EXO_INVALID_CAP;
+    with.bell = bell;
+    with.time = time;
+    with.inspect = inspect;
 #ifdef EXO_AHCI_STAGING_TEST
-    give(loader, no_frame, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
+    with.no_frame = no_frame;
 #endif
-    give(loader, time, CAP_RIGHT_READ | CAP_RIGHT_GRANT);
-    give(loader, inspect, CAP_RIGHT_READ | CAP_RIGHT_GRANT);
+    shell_loader_run(&with);
 
     /* 7. The machine is set up. */
     park();

@@ -101,7 +101,8 @@ static bool run_child(exo_task_t ns, uint64_t role) {
 static bool spawn_child(exo_task_t ns, uint32_t size, uint64_t role) {
     uint64_t uid = role == 3 ? EXOFS_NOBODY_PRINCIPAL : 999 + role;
     exo_task_t child = sys_spawn_as((const void *)PRIVACY_BUFFER, size, uid, 0);
-    if (!child) return false;
+    /* Room for what it is handed and for its requests; it spawns nothing. */
+    if (!child || sys_allowance_give(child, 16, 0) != 0) return false;
     cap_id_t boot = sys_cap_mint_frame(CAP_RIGHT_ALL);
     if (boot == EXO_INVALID_CAP ||
         sys_cap_bind(boot, USER_SCRATCH_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0)

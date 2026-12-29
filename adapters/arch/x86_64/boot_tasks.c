@@ -22,7 +22,7 @@ const char *arch_boot_tasks_start(void) {
     if (error) return error;
 
 #ifdef EXO_AHCI_PROBE_TEST
-    exo_task_t probe_tid = sched_create_user_task("ahci_probe", ahci_probe_task);
+    exo_task_t probe_tid = sched_create_user_task("ahci_probe", ahci_probe_task, 0);
     cap_id_t pci_cap = exo_cap_mint(0, CAP_PCI_CONFIG, 0, CAP_RIGHT_READ | CAP_RIGHT_GRANT);
     if (!probe_tid || sched_slice_take(probe_tid) == EXO_INVALID_CAP ||
         !exo_delegate_cap(probe_tid, pci_cap, CAP_RIGHT_READ))

@@ -7,6 +7,7 @@
 
 #define ROUTER_MAX_JOBS (EXO_FS_POOL_SLOTS * EXOFS_MAX_SHARDS + 1U)
 #define ALL_SLOTS_MASK ((1U << EXO_FS_POOL_SLOTS) - 1U)
+#define ATTACH_TIMEOUT_MS 5000U
 
 struct router_job {
     cap_id_t client_cap;
@@ -143,6 +144,17 @@ static bool attach_wait(struct router_worker *worker, cap_id_t request_cap,
     }
 }
 
+/* Hand `cap` to the worker. A sender has one message in a mailbox at a time, so the next
+ * goes in once the worker has taken the last out, which it does as it attaches. */
+static bool hand_over(const struct router_worker *worker, cap_id_t cap, uint16_t rights) {
+    uint64_t deadline = exo_deadline_ms(ATTACH_TIMEOUT_MS);
+    while (sys_cap_transfer(worker->tid, cap, rights) != 0) {
+        if (exo_deadline_passed(deadline) || sys_task_alive(worker->tid) != 1) return false;
+        sys_yield();
+    }
+    return true;
+}
+
 static bool attach_ring(struct router_worker *worker, uint32_t shard) {
     cap_id_t shared_ring = EXO_INVALID_CAP;
     cap_id_t shared_resp = EXO_INVALID_CAP;
@@ -189,18 +201,15 @@ static bool attach_ring(struct router_worker *worker, uint32_t shard) {
     packet->ring_cap = shared_ring;
     packet->status = -1;
     if (sys_cap_unbind(request_cap) != 0 ||
-        sys_cap_transfer(worker->tid, request_cap,
-                         CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT) != 0)
+        !hand_over(worker, request_cap, CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT))
         goto done;
-    if (sys_cap_transfer(worker->tid, shared_ring, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0)
-        goto done;
+    if (!hand_over(worker, shared_ring, CAP_RIGHT_READ | CAP_RIGHT_WRITE)) goto done;
     shared_ring = EXO_INVALID_CAP;
-    if (sys_cap_transfer(worker->tid, shared_resp, CAP_RIGHT_WRITE) != 0) goto done;
+    if (!hand_over(worker, shared_resp, CAP_RIGHT_WRITE)) goto done;
     shared_resp = EXO_INVALID_CAP;
     if (!attach_wait(worker, request_cap, 0, false, &returned, &status)) goto done;
     for (uint32_t i = 0; i < EXO_FS_POOL_SLOTS; i++) {
-        if (sys_cap_transfer(worker->tid, shared_frames[i], CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0)
-            goto done;
+        if (!hand_over(worker, shared_frames[i], CAP_RIGHT_READ | CAP_RIGHT_WRITE)) goto done;
         shared_frames[i] = EXO_INVALID_CAP;
         if (!attach_wait(worker, request_cap, i + 1, false, &returned, &status)) goto done;
     }

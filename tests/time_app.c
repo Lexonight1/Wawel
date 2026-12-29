@@ -139,7 +139,9 @@ void _start(void) {
     exo_task_t worker[WORKERS];
     for (uint64_t i = 0; i < WORKERS; i++) {
         worker[i] = sys_spawn_elf((const void *)SELF_IMAGE_VADDR, size, "time-worker");
-        if (!worker[i] || exo_cap_share(worker[i], frame, CAP_RIGHT_READ | CAP_RIGHT_WRITE) == EXO_INVALID_CAP)
+        /* Room for the frame it is handed, out of this program's own. */
+        if (!worker[i] || sys_allowance_give(worker[i], 4, 0) != 0 ||
+            exo_cap_share(worker[i], frame, CAP_RIGHT_READ | CAP_RIGHT_WRITE) == EXO_INVALID_CAP)
             fail("could not start a worker");
         while (!__atomic_load_n(&shared->ready[i], __ATOMIC_ACQUIRE))
             if (!lend(worker[i])) fail("a worker never became ready");
@@ -179,8 +181,10 @@ void _start(void) {
     uint64_t first = counted[0] * 10 / counted[2], second = counted[1] * 10 / counted[2];
     if (first < 22 || first > 38 || second < 15 || second > 25) fail("the shares are not 3:2:1");
 
-    /* A task nobody gives time to: the kernel is to say so when the machine goes quiet. */
+    /* A task nobody gives time to: the kernel is to say so when the machine goes quiet.
+     * This program stays, asleep: a task's children end with it, and the suite ends this
+     * one to see that one go too. */
     if (!sys_spawn_elf((const void *)SELF_IMAGE_VADDR, size, "time-stranded")) fail("could not start the stranded task");
     sys_print("[TIME TEST] PASS\n");
-    sys_exit(0);
+    for (;;) sys_mailbox_wait(true);
 }

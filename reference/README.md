@@ -66,4 +66,4 @@ Fetched and kept in git, because their own terms allow copying:
 | `aarch64-port.md` | What are the rules of QEMU's 64-bit ARM machine that a port must not guess: entry, other CPUs, interrupts, page tables, the user-access window, randomness? With the probe it was measured by, in `aarch64-probe/`. |
 | `table-commit.md` | Is writing a new table over the copy that is not live a known design, and what does making it asynchronous rest on? |
 | `dma.md` | How is a task that drives a device kept from making the device read or write memory it was never given: what seL4, NOVA, Genode and MINIX 3 do, and which IOMMU the emulator offers on each machine and for which devices? |
-| `quotas.md` | How much may one task use up, and who decides: what seL4, EROS, Genode, the exokernel paper and Zircon do about memory, capabilities and a receiver's queue, and what this kernel counts today (nothing) |
+| `quotas.md` | How much may one task use up, and who decides: what seL4, EROS, Genode, the exokernel paper and Zircon do about memory, capabilities and a receiver's queue, what this kernel counted before (nothing), and what was built |

@@ -29,6 +29,42 @@ static uint64_t slot_gen[EXO_MAX_CAPS];
 static uint32_t alloc_cursor;
 static uint64_t time_slice_changes;
 
+/* Each task's room (cap.h), and what no task has been given yet. */
+static struct account {
+    exo_task_t task;
+    uint32_t   room;
+} accounts[EXO_CAP_ACCOUNTS];
+static uint32_t unassigned_room;
+
+static struct account *account_of(exo_task_t task) {
+    for (int i = 0; task && i < EXO_CAP_ACCOUNTS; i++)
+        if (accounts[i].task == task) return &accounts[i];
+    return 0;
+}
+
+/* The task whose count a capability is on; 0 for one that is on nobody's. */
+static exo_task_t payer(const struct exo_cap *cap) {
+    if (cap->type == CAP_REPLY) return (exo_task_t)cap->resource;
+    if (cap->type == CAP_DMA_PIN) return (exo_task_t)cap->bound_vaddr;
+    return cap->type == CAP_SYNC_REPLY ? 0 : cap->owner;
+}
+
+/* One more capability on `task`'s count: false if it has no room, or no count at all. */
+static bool charge(exo_task_t task) {
+    if (!task) return true;
+    struct account *account = account_of(task);
+    if (!account || !account->room) return false;
+    account->room--;
+    return true;
+}
+
+/* One fewer. A task whose count is closed has had its capabilities revoked and its pins
+ * passed on, so there is always a count to give the room back to. */
+static void credit(exo_task_t task) {
+    struct account *account = account_of(task);
+    if (account) account->room++;
+}
+
 static inline cap_id_t make_cap_id(uint32_t slot, uint64_t gen) {
     return (gen << CAP_SLOT_BITS) | slot;
 }
@@ -53,6 +89,46 @@ void exo_cap_init(void) {
     }
     alloc_cursor = 0;
     time_slice_changes = 0;
+    for (int i = 0; i < EXO_CAP_ACCOUNTS; i++) accounts[i] = (struct account){0};
+    unassigned_room = EXO_MAX_CAPS - EXO_KERNEL_CAPS;
+}
+
+bool exo_cap_account_open(exo_task_t task) {
+    if (!task || account_of(task)) return false;
+    for (int i = 0; i < EXO_CAP_ACCOUNTS; i++) {
+        if (!accounts[i].task) {
+            accounts[i] = (struct account){.task = task};
+            return true;
+        }
+    }
+    return false;
+}
+
+bool exo_cap_room_give(exo_task_t from, exo_task_t to, uint32_t count) {
+    struct account *giver = account_of(from), *taker = account_of(to);
+    uint32_t *source = from ? (giver ? &giver->room : 0) : &unassigned_room;
+    if (!source || !taker || giver == taker || *source < count) return false;
+    *source -= count;
+    taker->room += count;
+    return true;
+}
+
+uint32_t exo_cap_room(exo_task_t task) {
+    const struct account *account = account_of(task);
+    return task ? (account ? account->room : 0) : unassigned_room;
+}
+
+void exo_cap_account_close(exo_task_t task, exo_task_t heir) {
+    struct account *account = account_of(task), *next = account_of(heir);
+    if (!account) return;
+    if (next) next->room += account->room;
+    *account = (struct account){0};
+    /* What its requests still pin is its heir's from here on, and the room comes back
+     * to the heir when the device lets go. */
+    for (int i = 0; i < EXO_MAX_CAPS; i++) {
+        if (cap_table[i].type == CAP_DMA_PIN && cap_table[i].bound_vaddr == task)
+            cap_table[i].bound_vaddr = next ? heir : 0;
+    }
 }
 
 uint64_t exo_cap_time_slice_changes(void) {
@@ -64,10 +140,20 @@ cap_id_t exo_cap_mint(exo_task_t owner, enum cap_type type, uint64_t resource, u
         return EXO_INVALID_CAP;
     }
 
+    /* A frame of the kernel's choosing is taken once the count allows the capability:
+     * what is counted is the resource as the capability will have it. A reply
+     * capability of a task's own making names that task, so its count is known now. */
+    const struct exo_cap wanted = {.owner = owner, .type = (uint16_t)type, .resource = resource};
+    exo_task_t counted = payer(&wanted);
+    if (!charge(counted)) return EXO_INVALID_CAP;
+
     bool newly_allocated = false;
     if (type == CAP_FRAME && resource == 0) {
         resource = pmm_alloc_frame();
-        if (resource == 0) return EXO_INVALID_CAP;
+        if (resource == 0) {
+            credit(counted);
+            return EXO_INVALID_CAP;
+        }
         scrub_frame(resource);
         newly_allocated = true;
     }
@@ -93,6 +179,7 @@ cap_id_t exo_cap_mint(exo_task_t owner, enum cap_type type, uint64_t resource, u
     if (newly_allocated) {
         pmm_free_frame(resource);
     }
+    credit(counted);
     return EXO_INVALID_CAP;
 }
 
@@ -167,6 +254,16 @@ bool exo_cap_grant(exo_task_t caller, cap_id_t id, exo_task_t new_owner, uint16_
     if (!(cap->rights & CAP_RIGHT_GRANT)) return false;
     if (cap->bound_space != 0) return false;
 
+    /* It moves to the new owner's count, unless it is on someone else's wherever it is
+     * held (a reply capability): the new owner needs room for it. */
+    struct exo_cap moved = *cap;
+    moved.owner = new_owner;
+    exo_task_t from = payer(cap), to = payer(&moved);
+    if (from != to) {
+        if (!charge(to)) return false;
+        credit(from);
+    }
+
     cap->rights &= new_rights;
     cap->owner   = new_owner;
     if (cap->type == CAP_TIME_SLICE) time_slice_changes++;
@@ -198,8 +295,15 @@ cap_id_t exo_cap_pin_dma_frame(exo_task_t owner, uint64_t space, uint64_t vaddr,
             cap->bound_vaddr != vaddr - offset ||
             mmu_virt_to_phys(space, vaddr) != cap->resource + offset) continue;
         uint64_t phys = cap->resource + offset;
+        /* The pin is the kernel's, on the count of the task whose request it serves. */
+        if (!charge(owner)) return EXO_INVALID_CAP;
         cap_id_t pin = exo_cap_mint(0, CAP_DMA_PIN, cap->resource, CAP_RIGHT_READ);
-        if (pin != EXO_INVALID_CAP) *phys_addr = phys;
+        if (pin == EXO_INVALID_CAP) {
+            credit(owner);
+            return EXO_INVALID_CAP;
+        }
+        cap_table[cap_id_to_slot(pin)].bound_vaddr = owner;
+        *phys_addr = phys;
         return pin;
     }
     return EXO_INVALID_CAP;
@@ -283,6 +387,7 @@ bool exo_cap_revoke(exo_task_t caller, cap_id_t id) {
 
     uint64_t phys = cap->resource;
     uint16_t type = cap->type;
+    credit(payer(cap));
 
     if (cap->bound_space != 0) {
         mmu_unmap_page(cap->bound_space, cap->bound_vaddr);

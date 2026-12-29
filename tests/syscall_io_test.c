@@ -92,8 +92,9 @@ uint64_t pmm_alloc_contiguous(size_t count) {
  * buffer the image came from. The loader must be reading a copy that does not change. */
 static uint8_t user_elf[5000];
 exo_task_t exo_spawn_elf(const uint8_t *elf_data, size_t elf_size, const char *name,
-                         uint64_t uid, uint64_t gid) {
+                         uint64_t uid, uint64_t gid, exo_task_t spawner) {
     assert(elf_data == image && elf_size == sizeof(user_elf) && uid == 1000 && gid == 2000);
+    assert(spawner == task.id);   /* the task that asked is the one that pays for it */
     assert(strcmp(name, "prog.elf") == 0);
     for (size_t i = 0; i < elf_size; i++) assert(elf_data[i] == (uint8_t)(i * 7));
     memset(user_elf, 0xFF, sizeof(user_elf));
@@ -105,10 +106,10 @@ exo_task_t exo_spawn_elf(const uint8_t *elf_data, size_t elf_size, const char *n
 static void test_spawn_loads_a_kernel_copy(void) {
     for (size_t i = 0; i < sizeof(user_elf); i++) user_elf[i] = (uint8_t)(i * 7);
     image_available = false; /* no memory for the copy: nothing is loaded */
-    assert(spawn_from_user((uintptr_t)user_elf, sizeof(user_elf), "prog.elf", 1000, 2000) == 0 &&
+    assert(spawn_from_user(task.id, (uintptr_t)user_elf, sizeof(user_elf), "prog.elf", 1000, 2000) == 0 &&
            loads == 0);
     image_available = true;
-    assert(spawn_from_user((uintptr_t)user_elf, sizeof(user_elf), "prog.elf", 1000, 2000) == 9);
+    assert(spawn_from_user(task.id, (uintptr_t)user_elf, sizeof(user_elf), "prog.elf", 1000, 2000) == 9);
     assert(loads == 1 && image_freed == 2);
 }
 
@@ -254,7 +255,8 @@ bool sched_builtin_entry(uint64_t entry) {
 static uint64_t started_entry;
 static char started_name[TASK_NAME_SIZE];
 static unsigned started;
-exo_task_t sched_create_user_task(const char *name, void (*entry)(void)) {
+exo_task_t sched_create_user_task(const char *name, void (*entry)(void), exo_task_t spawner) {
+    assert(spawner == task.id);
     started_entry = (uint64_t)(uintptr_t)entry;
     memcpy(started_name, name, TASK_NAME_SIZE);
     started++;

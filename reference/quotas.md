@@ -139,7 +139,7 @@ receiver and no other sender's. The page also says why an error code was not cho
   search found job policies and found no such bound. Not followed up.
 * KeyKOS's own description of the space bank; the EROS paper was read in its place.
 
-## What holds in this kernel (read 2026-12-29)
+## What held in this kernel before (read 2026-12-29)
 
 * **Capabilities** are 1,024 slots of one table (`EXO_MAX_CAPS`, `core/cap/cap.h`), and
   `exo_cap_mint()` takes the next free one for whoever asks (`core/cap/cap.c`). A task
@@ -176,4 +176,29 @@ For the mailbox there are two models. With no queue (seL4) there is nothing to f
 With a queue (Zircon) the bound is for each sender's own channel and going over it is
 the sender's fault. A mailbox of four shared by all senders is neither.
 
-The design itself is not in this note.
+## What was built (2026-12-29)
+
+* **Two counts, and frames need none.** The kernel counts, for each task, the
+  capabilities it is counted for and the tasks it may still spawn. Every frame a task
+  can take is behind a capability or a task (its page tables are bounded by its gigabyte
+  of addresses), so memory is bounded by those two.
+* **An allowance from the spawner, out of its own**, as Genode's `caps=` and as this
+  kernel's time slices: the first task has everything, a task is spawned with room for
+  exactly what the kernel made for it, and its spawner gives it more
+  (`SYS_ALLOWANCE`). How much is policy outside the kernel (`exo_config.h`).
+* **Clients pay**, by one rule and no field: a reply capability is on the count of the
+  task it answers to, wherever it is held. A pin for a disk or device request is on the
+  count of the task that asked.
+* **Nobody's count is filled from outside.** A capability becomes another task's only
+  from its spawner, by a message, or by a reply. Without this a quota is itself a way
+  to attack: fill the victim's.
+* **What a task was given goes back when it ends, and its children end with it**, as
+  an EROS bank that is destroyed. A task that ends while a device still holds its
+  frames leaves the pins to the nearest spawner still there.
+* **A mailbox** stays a queue of four, as Zircon keeps queues, with the bound on each
+  sender: one slot at a time, and one of the four kept for a reply, which only a holder
+  of the task's own reply capability can send.
+
+Not built: what a server holds for a client is the server's to bound (the router's
+requests, the name server's names, the filesystem's files), and three tasks together
+can still hold the three open slots of a mailbox whose owner does not empty it.

@@ -265,6 +265,23 @@ static inline int64_t sys_ps(cap_id_t inspect_cap, struct exo_task_info *out, si
     return (int64_t)exo_syscall3(SYS_PS, inspect_cap, (uint64_t)(uintptr_t)out, max_entries);
 }
 
+/* Give a task the caller spawned part of what the caller may still hold in the capability
+ * table and of the tasks it may still spawn (core/sched/sched.h). A task is spawned with
+ * room for what the kernel made for it and nothing more: it can be handed nothing, a time
+ * slice included, until its spawner has given it room. 0, or -1 with nothing given. */
+static inline int64_t sys_allowance_give(exo_task_t child, uint32_t caps, uint32_t tasks) {
+    return (int64_t)exo_syscall3(SYS_ALLOWANCE, child, caps, tasks);
+}
+
+/* What the caller itself may still hold and spawn. False if the kernel will not say. */
+static inline bool exo_own_allowance(uint32_t *caps, uint32_t *tasks) {
+    struct exo_task_info self;
+    if (sys_ps(EXO_INVALID_CAP, &self, 1) != 1) return false;
+    *caps = self.cap_room;
+    *tasks = self.task_room;
+    return true;
+}
+
 /* The flight recorder, in a kernel built with -DEXO_TRACE; any other answers -1 to both.
  * A stamp of the caller's own among the kernel's events: a tag and a value. */
 static inline int64_t sys_trace(uint64_t tag, uint64_t value) {

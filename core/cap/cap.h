@@ -48,7 +48,7 @@ struct exo_cap {
     uint16_t   rights;
     uint64_t   resource;
     uint64_t   bound_space;
-    uint64_t   bound_vaddr;
+    uint64_t   bound_vaddr;   /* of a pin, which is bound nowhere: the task it was made for */
 };
 
 struct exo_cap_info {
@@ -61,7 +61,29 @@ struct exo_cap_info {
 };
 _Static_assert(sizeof(struct exo_cap_info) == 32, "copied to user programs: no padding");
 
+/* Room: how many more capabilities a task may come to hold. Every capability is on the
+ * count of one task, and a task's room is what its spawner gave it out of its own, so that
+ * the table cannot be used up by one task, or filled for another from outside. A
+ * capability is on its owner's count, with three exceptions: a reply capability is on
+ * the count of the task it answers to, wherever it is held, so that a client pays for
+ * its own requests; a pin is on the count of the task whose request pinned the frame;
+ * and what the kernel holds for itself, with a synchronous call's reply right (one for
+ * each task that waits in a call), is on nobody's and comes out of EXO_KERNEL_CAPS. */
+#define EXO_KERNEL_CAPS  128
+#define EXO_CAP_ACCOUNTS 16   /* one for each task there can be */
+
 void exo_cap_init(void);
+/* A count for `task`, with no room yet. False if it has one, or sixteen tasks do. */
+bool exo_cap_account_open(exo_task_t task);
+/* `count` of `from`'s room becomes `to`'s. From 0, it is taken from what no task has
+ * been given yet: everything but EXO_KERNEL_CAPS, at boot. False, and nothing moved, if
+ * `from` has less or either has no count. */
+bool exo_cap_room_give(exo_task_t from, exo_task_t to, uint32_t count);
+/* The room `task` has; of 0, what no task has been given. */
+uint32_t exo_cap_room(exo_task_t task);
+/* `task` is gone and its capabilities are revoked: its room, and the pins its requests
+ * still hold, pass to `heir` (to nobody's count if `heir` has none). */
+void exo_cap_account_close(exo_task_t task, exo_task_t heir);
 cap_id_t exo_cap_mint(exo_task_t owner, enum cap_type type, uint64_t resource, uint16_t rights);
 const struct exo_cap *exo_cap_lookup(exo_task_t caller, cap_id_t id, uint16_t req_rights);
 /* Who holds capability `id`, if it exists and is of `type`; 0 if not. For a resource that

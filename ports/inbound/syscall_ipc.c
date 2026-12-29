@@ -10,6 +10,7 @@ struct mailbox_entry {
     exo_task_t sender;
     uint64_t uid;
     uint64_t gid;
+    bool reply;   /* it came by a reply capability of the receiver's: the receiver asked for it */
 };
 
 static struct mailbox_entry task_mailbox[MAX_TASKS][MAILBOX_SLOTS];
@@ -40,14 +41,26 @@ bool exo_mailbox_send(exo_task_t caller, exo_task_t dest, cap_id_t id, uint16_t 
     int dest_slot = sched_get_task_slot(dest);
     if (dest_slot < 0) return false;
 
+    /* A mailbox is four slots for everyone who sends, so a sender is held to one of them
+     * at a time, and what nobody asked for leaves one free: a reply the task waits for is
+     * then never shut out by strangers, and no one task fills a server's mailbox. The
+     * task's spawner is not held to this, nor the kernel at boot: a spawner hands a task
+     * all it starts with, and could as well not have spawned it. */
     int free_slot = -1;
+    unsigned unasked = 0;
+    bool has_one = false;
     for (int s = 0; s < MAILBOX_SLOTS; s++) {
-        if (task_mailbox[dest_slot][s].cap == EXO_INVALID_CAP) {
-            free_slot = s;
-            break;
+        const struct mailbox_entry *entry = &task_mailbox[dest_slot][s];
+        if (entry->cap == EXO_INVALID_CAP) {
+            if (free_slot < 0) free_slot = s;
+        } else if (!entry->reply) {
+            unasked++;
+            if (entry->sender == caller) has_one = true;
         }
     }
     if (free_slot < 0) return false;
+    if (caller != 0 && sched_task_at_slot(dest_slot)->parent != caller &&
+        (has_one || unasked >= MAILBOX_SLOTS - 1)) return false;
 
     /* A task sends only what it owns: handed over with rights, or named without any. An
      * ID the receiver owns is not a message from anyone else. A server revokes what
@@ -58,7 +71,7 @@ bool exo_mailbox_send(exo_task_t caller, exo_task_t dest, cap_id_t id, uint16_t 
         return false;
     }
 
-    task_mailbox[dest_slot][free_slot] = (struct mailbox_entry){id, caller, uid, gid};
+    task_mailbox[dest_slot][free_slot] = (struct mailbox_entry){id, caller, uid, gid, false};
     exo_notification_mailbox_ready(dest, id);
     exo_trace(EXO_TRACE_MAILBOX_SEND, caller, dest, id);
     return true;
@@ -119,21 +132,29 @@ bool exo_dispatch_cap_syscall(exo_task_t caller, uint64_t caller_space, uint64_t
         return true;
     }
 
+    /* A capability becomes another task's without a message in two cases only: its
+     * spawner gives it, as it gives a task its time; or it is a reply capability, which
+     * stays on the count of the task it answers to and so fills nobody's room. Anything
+     * else goes by a message, which the receiver takes out, or by a reply it asked for:
+     * no task's room is filled for it from outside. */
     case SYS_CAP_GRANT: {
+        cap_id_t id = (cap_id_t)arch_syscall_arg(tf, 0);
         exo_task_t new_owner = (exo_task_t)arch_syscall_arg(tf, 1);
-        if (sched_get_task_slot(new_owner) < 0) {
+        const struct exo_cap *cap = exo_cap_lookup(caller, id, 0);
+        if (!cap || sched_get_task_slot(new_owner) < 0 ||
+            (new_owner != caller && cap->type != CAP_REPLY && !sched_is_child(caller, new_owner))) {
             arch_syscall_return(tf, (uint64_t)-1);
             return true;
         }
-        arch_syscall_return(tf, exo_cap_grant(caller, (cap_id_t)arch_syscall_arg(tf, 0), new_owner,
-                                              (uint16_t)arch_syscall_arg(tf, 2))
+        arch_syscall_return(tf, exo_cap_grant(caller, id, new_owner, (uint16_t)arch_syscall_arg(tf, 2))
                                 ? 0 : (uint64_t)-1);
         return true;
     }
 
+    /* A copy is the caller's own: one for another task is made here and then sent. */
     case SYS_CAP_DUP: {
         exo_task_t new_owner = (exo_task_t)arch_syscall_arg(tf, 1);
-        if (sched_get_task_slot(new_owner) < 0) {
+        if (new_owner != caller) {
             arch_syscall_return(tf, EXO_INVALID_CAP);
             return true;
         }
@@ -233,7 +254,7 @@ bool exo_dispatch_cap_syscall(exo_task_t caller, uint64_t caller_space, uint64_t
             arch_syscall_return(tf, (uint64_t)-1);
             return true;
         }
-        task_mailbox[dest_slot][free_slot] = (struct mailbox_entry){payload_id, caller, uid, gid};
+        task_mailbox[dest_slot][free_slot] = (struct mailbox_entry){payload_id, caller, uid, gid, true};
         exo_notification_mailbox_ready(dest, payload_id);
         exo_cap_revoke(caller, reply_id);
         arch_syscall_return(tf, 0);

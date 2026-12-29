@@ -54,5 +54,26 @@
 #define NS_MAX_NAME            20
 #define NS_MAX_ENTRIES         16
 
+/* What a spawner gives a task it starts, out of its own: room in the capability table
+ * for what the task is handed and makes, beyond what the kernel made for it, and tasks
+ * it may spawn in its turn (core/sched/sched.h). The kernel only counts; these numbers
+ * are the first task's and the shell's policy, from what each kind of task was measured
+ * to hold. */
+#define EXO_BUILTIN_CAPS          32   /* a driver, or the console task */
+/* A driver of a device whose queue the kernel keeps: every buffer the device holds is
+ * pinned on the driver's count, and a keyboard's holds one for each of 64 events. */
+#define EXO_QUEUE_DRIVER_CAPS     96
+#define EXO_INIT_KEEPS_CAPS       8    /* what the first task keeps when it starts the shell */
+#define EXO_NS_CAPS               16   /* the name server: a request's frame at a time */
+/* A filesystem worker: the 28 buffers and the ring it shares with the router, its
+ * completion queue, a pin for each request the disk holds, its own scratch frames. */
+#define EXO_FS_WORKER_CAPS        80
+/* The router, and more for each worker it serves: that worker's ring, buffers and
+ * doorbells, and a frame for each request a client has with it. */
+#define EXO_FS_ROUTER_CAPS        40
+#define EXO_FS_ROUTER_SHARD_CAPS  60
+#define EXO_PROGRAM_CAPS          64   /* a program the shell runs */
+#define EXO_PROGRAM_TASKS         4    /* at most: half of what the shell has left, if that is less */
+
 #endif /* !_EXO_CONFIG_H_ */
 

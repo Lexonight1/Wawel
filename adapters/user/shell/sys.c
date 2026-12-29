@@ -26,7 +26,7 @@ void cmd_ps(void) {
         return;
     }
 
-    shell_puts("ID   STATE      SLICES  NAME\n");
+    shell_puts("ID   STATE      SLICES  NAME             ROOM: CAPS  TASKS\n");
     for (int64_t i = 0; i < count; i++) {
         shell_print_uint(list[i].id);
         shell_puts("    ");
@@ -48,6 +48,11 @@ void cmd_ps(void) {
         shell_print_uint(list[i].slices);
         shell_puts("       ");
         shell_puts(list[i].name);
+        /* What it may still hold in the capability table, and the tasks it may still spawn. */
+        for (size_t pad = exo_strlen(list[i].name); pad < 23; pad++) shell_puts(" ");
+        shell_print_uint(list[i].cap_room);
+        shell_puts("   ");
+        shell_print_uint(list[i].task_room);
         shell_puts("\n");
     }
 }

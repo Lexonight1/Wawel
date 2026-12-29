@@ -316,7 +316,7 @@ static exo_task_t spawn_builtin(exo_task_t caller, uint64_t space, uint64_t entr
     char name[TASK_NAME_SIZE];
     if (!task || !task->builtin_image || !sched_builtin_entry(entry) ||
         !spawn_name(space, user_name, name_len, name)) return 0;
-    return sched_create_user_task(name, (void (*)(void))(uintptr_t)entry);
+    return sched_create_user_task(name, (void (*)(void))(uintptr_t)entry, caller);
 }
 
 /* Does `caller` hold `authority` as its right to the machine's devices? */
@@ -391,13 +391,13 @@ static cap_id_t time_slice(exo_task_t caller, cap_id_t authority) {
  * image's headers and then reads them again to load it, so it must be given bytes that
  * nobody can change in between: a kernel copy. A task sharing the caller's frame could
  * otherwise swap a header after the check and have the loader read kernel memory. */
-static exo_task_t spawn_from_user(uint64_t elf_buf, size_t elf_size, const char *name,
-                                  uint64_t uid, uint64_t gid) {
+static exo_task_t spawn_from_user(exo_task_t caller, uint64_t elf_buf, size_t elf_size,
+                                  const char *name, uint64_t uid, uint64_t gid) {
     size_t frames = (elf_size + PAGE_SIZE - 1) / PAGE_SIZE;
     uint64_t image = pmm_alloc_contiguous(frames);
     if (!image) return 0;
     exo_copy_from_user(arch_phys_ptr(image), elf_buf, elf_size);
-    exo_task_t tid = exo_spawn_elf(arch_phys_ptr(image), elf_size, name, uid, gid);
+    exo_task_t tid = exo_spawn_elf(arch_phys_ptr(image), elf_size, name, uid, gid, caller);
     for (size_t i = 0; i < frames; i++) pmm_free_frame(image + i * PAGE_SIZE);
     return tid;
 }
@@ -524,7 +524,7 @@ bool exo_dispatch_io_syscall(exo_task_t caller, uint64_t caller_space, uint64_t 
             arch_syscall_return(tf, 0);
             return true;
         }
-        arch_syscall_return(tf, (uint64_t)spawn_from_user(elf_buf, elf_size, name, uid, gid));
+        arch_syscall_return(tf, (uint64_t)spawn_from_user(caller, elf_buf, elf_size, name, uid, gid));
         return true;
     }
 
@@ -543,6 +543,15 @@ bool exo_dispatch_io_syscall(exo_task_t caller, uint64_t caller_space, uint64_t 
                                                      arch_syscall_arg(tf, 1), arch_syscall_arg(tf, 2),
                                                      arch_syscall_arg(tf, 3)));
         return true;
+
+    case SYS_ALLOWANCE: {
+        uint64_t caps = arch_syscall_arg(tf, 1), tasks = arch_syscall_arg(tf, 2);
+        arch_syscall_return(tf, caps <= EXO_MAX_CAPS && tasks <= MAX_TASKS &&
+                                sched_give_allowance(caller, (exo_task_t)arch_syscall_arg(tf, 0),
+                                                     (uint32_t)caps, (uint32_t)tasks)
+                                ? 0 : (uint64_t)-1);
+        return true;
+    }
 
     case SYS_TIME_SLICE:
         arch_syscall_return(tf, (uint64_t)time_slice(caller, (cap_id_t)arch_syscall_arg(tf, 0)));
@@ -666,7 +675,7 @@ bool exo_dispatch_io_syscall(exo_task_t caller, uint64_t caller_space, uint64_t 
             arch_syscall_return(tf, (uint64_t)-1);
             return true;
         }
-        arch_syscall_return(tf, sched_kill_task(target) ? 0 : (uint64_t)-1);
+        arch_syscall_return(tf, sched_kill_task(caller, target) ? 0 : (uint64_t)-1);
         return true;
     }
 

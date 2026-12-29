@@ -83,6 +83,8 @@ int main(void) {
     struct exo_dma_segment segments[FRAME_COUNT];
     size_t count = 0;
     exo_cap_init();
+    /* Room for the frames and for one pin more: three are needed below. */
+    assert(exo_cap_account_open(7) && exo_cap_room_give(0, 7, FRAME_COUNT + 1));
     for (unsigned i = 0; i < FRAME_COUNT; i++) {
         caps[i] = exo_cap_mint(7, CAP_FRAME, 0, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
         assert(caps[i]);
@@ -102,12 +104,10 @@ int main(void) {
                                  segments, 3, &count) == EXO_DMA_PIN_INVALID && !count);
     mappings[2].flags |= MMU_MAP_WRITE;
 
-    cap_id_t last = 0, tmp;
-    while ((tmp = exo_cap_mint(9, CAP_ENDPOINT, 9, 0)) != EXO_INVALID_CAP) last = tmp;
-    assert(last && exo_cap_revoke(9, last));
+    /* The second pin finds no room: the first is given back, and the room with it. */
     assert(exo_cap_pin_dma_range(7, space, base + 511, 2 * PAGE_SIZE + 2, false,
                                  segments, 3, &count) == EXO_DMA_PIN_INVALID && !count);
-    assert(exo_cap_revoke_by_owner(9) > 0);
+    assert(exo_cap_room(7) == 1 && exo_cap_room_give(0, 7, 8));
 
     assert(exo_cap_pin_dma_range(7, space, base + 511, 2 * PAGE_SIZE + 2, true,
                                  segments, 3, &count) == EXO_DMA_PIN_OK && count == 3);

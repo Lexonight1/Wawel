@@ -254,6 +254,7 @@ static void shell_main(void) {
 
     char line[128];
     for (;;) {
+        shell_tidy_mailbox();
         shell_puts("exo> ");
         int len = 0;
         for (;;) {

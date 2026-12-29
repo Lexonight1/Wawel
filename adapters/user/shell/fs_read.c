@@ -7,14 +7,24 @@ static bool router_stopped;
 static bool fs_bootstrapping;
 static uint32_t starting_shard;
 
+/* The disk capability a worker handed back has been taken out of the mailbox. */
+static void disk_came_back(void) {
+    disk_cap_handle  = pending_disk_cap;
+    pending_disk_cap = EXO_INVALID_CAP;
+    fs_tid_handle    = 0;
+    shell_puts("[shell] Reclaimed late-returned CAP_DISK capability.\n");
+}
+
 static void shell_reclaim_pending_disk(void) {
-    if (pending_disk_cap != EXO_INVALID_CAP) {
-        if (sys_cap_recv_id(pending_disk_cap) == pending_disk_cap) {
-            disk_cap_handle  = pending_disk_cap;
-            pending_disk_cap = EXO_INVALID_CAP;
-            fs_tid_handle    = 0;
-            shell_puts("[shell] Reclaimed late-returned CAP_DISK capability.\n");
-        }
+    if (pending_disk_cap != EXO_INVALID_CAP && sys_cap_recv_id(pending_disk_cap) == pending_disk_cap)
+        disk_came_back();
+}
+
+void shell_tidy_mailbox(void) {
+    cap_id_t cap;
+    while ((cap = sys_cap_recv()) != EXO_INVALID_CAP) {
+        if (cap == pending_disk_cap) disk_came_back();
+        else sys_cap_revoke(cap);   /* its own if it was handed over; nothing if only named */
     }
 }
 
@@ -292,7 +302,26 @@ static void spawn_from_exofs(const char *filename, bool wait_briefly) {
         shell_puts("ERROR: Invalid ELF64 executable!\n");
         return;
     }
-    /* The policy, all of it: every program gets one time slice, and so an equal turn. */
+    /* The policy, all of it. What a task may hold and spawn, by what it is: the servers
+     * what they were measured to need, a program the same as any other. Then one time
+     * slice each, and so an equal turn. */
+    uint32_t workers = fs_shard_count ? fs_shard_count : 1;
+    uint32_t room = is_ns_server ? EXO_NS_CAPS :
+                    is_fs_server ? EXO_FS_WORKER_CAPS :
+                    is_fs_router ? EXO_FS_ROUTER_CAPS + EXO_FS_ROUTER_SHARD_CAPS * workers :
+                    EXO_PROGRAM_CAPS;
+    /* Tasks are the scarce thing, sixteen in all: a program may spawn half of what the
+     * shell has left, EXO_PROGRAM_TASKS at most, so that the next program can still be
+     * started and still spawn. A server spawns nothing. */
+    uint32_t own_room = 0, own_tasks = 0;
+    exo_own_allowance(&own_room, &own_tasks);
+    uint32_t spawns = is_ns_server || is_fs_server || is_fs_router ? 0 :
+                      own_tasks / 2 < EXO_PROGRAM_TASKS ? own_tasks / 2 : EXO_PROGRAM_TASKS;
+    if (sys_allowance_give(tid, room, spawns) != 0) {
+        abort_spawned_child(tid, "ERROR: No room left for the program");
+        unmap_exofs_buf(caps);
+        return;
+    }
     if (!exo_give_time(time_pool_handle, tid)) {
         abort_spawned_child(tid, "ERROR: No time slice left for the program");
         unmap_exofs_buf(caps);

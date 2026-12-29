@@ -66,7 +66,7 @@ print-user-toolchain:
 $(BUILD):
 	mkdir -p $(BUILD)
 
-.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-virtio-task-queue test-riscv-mmu test-riscv-memory-map test-fdt test-elf-loader test-tsc test-acpi test-syscall-frame test-fs-ring test-console-ring test-console-log test-console-switch test-ring-races test-fs-router-pool test-fs-server-async test-fs-power-loss test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-elf-loader fuzz-exofs-mount dev-image run-dev
+.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-cap-account test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-virtio-task-queue test-riscv-mmu test-riscv-memory-map test-fdt test-elf-loader test-tsc test-acpi test-syscall-frame test-fs-ring test-console-ring test-console-log test-console-switch test-ring-races test-fs-router-pool test-fs-server-async test-fs-power-loss test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-sched-family test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-elf-loader fuzz-exofs-mount dev-image run-dev
 force_cflags:
 
 # Host tests: Linux programs built from the kernel's own sources.
@@ -119,6 +119,9 @@ test-boot-qemu: $(BUILD)/os.img
 
 test-cap-id: | $(BUILD)
 	$(call host_test,cap_id_test,-O2 tests/cap_id_test.c)
+
+test-cap-account: | $(BUILD)
+	$(call host_test,cap_account_test,tests/cap_account_test.c core/cap/cap.c)
 
 test-dma-pin: | $(BUILD)
 	$(call host_test,dma_pin_test,tests/dma_pin_test.c core/cap/cap.c)
@@ -245,6 +248,9 @@ test-console-switch: | $(BUILD)
 
 test-sched-slices: | $(BUILD)
 	$(call host_test,sched_slices_test,$(HOST_GC) tests/sched_slices_test.c core/cap/cap.c)
+
+test-sched-family: | $(BUILD)
+	$(call host_test,sched_family_test,$(HOST_GC) tests/sched_family_test.c core/cap/cap.c)
 
 test-syscall-io: | $(BUILD)
 	$(call host_test,syscall_io_test,$(HOST_GC) $(SYNC_STUBS) tests/syscall_io_test.c)

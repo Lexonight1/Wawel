@@ -24,6 +24,10 @@ void mmu_destroy_address_space(uint64_t root, uint64_t kernel) {
 }
 void pmm_free_frame(uint64_t phys) { (void)phys; freed++; }
 size_t exo_cap_revoke_by_owner(exo_task_t id) { (void)id; revoked++; return 0; }
+/* The tasks here are put in the table by hand and are counted for nothing
+ * (tests/sched_family_test.c has the counts). */
+void exo_cap_account_close(exo_task_t task, exo_task_t heir) { (void)task; (void)heir; }
+uint32_t exo_cap_room(exo_task_t task) { (void)task; return 0; }
 void exo_syscall_clear_mailbox(int slot) { (void)slot; }
 void exo_syscall_set_current_task(exo_task_t id) { (void)id; }
 void exo_sync_ipc_exit(struct task *task) { (void)task; }
@@ -148,7 +152,7 @@ int main(void) {
     assert(third != 0);
     assert(sched_schedule((uint64_t)(uintptr_t)&tf) == 0);
     sched_cpu_resumed();
-    assert(sched_kill_task(42));
+    assert(sched_kill_task(0, 42));
     /* A zombie is not a task any more: exo_syscall_enter() relies on this to refuse a
      * syscall from a task killed while it waited for the kernel lock. */
     assert(!sched_get_task(42) && sched_get_task_slot(42) < 0);

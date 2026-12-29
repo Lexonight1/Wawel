@@ -92,6 +92,10 @@ enum exo_syscall_num {
     SYS_QUEUE_TAKE = 60, /* arg1 = struct exo_queue_done * -> 1 and a request the device handed
                             back, or 0 if there is none */
     SYS_QUEUE_END = 61, /* reset the device and give back what the queue held -> 0 */
+    SYS_ALLOWANCE = 62, /* arg0 = a task the caller spawned, arg1 = capabilities, arg2 = tasks ->
+                           0 / -1. That much of what the caller may still hold, and of the
+                           tasks it may still spawn, becomes that task's (sched.h). A task is
+                           spawned with room for what the kernel makes for it and no more */
 #ifdef EXO_AHCI_PROBE_TEST
     SYS_PCI_CONFIG_READ = 40, /* arg0 = PCI cap, arg1 = BDF, arg2 = aligned offset */
     SYS_AHCI_PROBE_MMIO = 41, /* arg0 = PCI cap, arg1 = BDF -> read-only MMIO cap */

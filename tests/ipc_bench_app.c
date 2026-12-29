@@ -49,9 +49,15 @@ static cap_id_t receive_from_peer(void) {
     return cap;
 }
 
-/* A capability of the caller's own, copied for the other task and put in its mailbox. */
+/* A capability of the caller's own, copied for the other task and put in its mailbox. A
+ * sender has one message there at a time: the next goes in once the other task has taken
+ * the last one out. */
 static void hand_over(cap_id_t own) {
-    if (exo_cap_share(peer, own, CAP_RIGHT_WRITE) == EXO_INVALID_CAP) fail("capability hand-over");
+    uint64_t deadline = exo_deadline_ms(2000);
+    while (exo_cap_share(peer, own, CAP_RIGHT_WRITE) == EXO_INVALID_CAP) {
+        if (exo_deadline_passed(deadline)) fail("capability hand-over");
+        sys_yield();
+    }
 }
 
 static void await_ring(void) {

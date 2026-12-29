@@ -56,6 +56,8 @@ static void start(void) {
 
 /* A runnable task in `slot`; it holds no slice. */
 static void task(int slot, exo_task_t id) {
+    /* Room for the slices it is to hold: who is given how much is another test's. */
+    if (!exo_cap_room(id)) assert(exo_cap_account_open(id) && exo_cap_room_give(0, id, EXO_TIME_SLICES));
     tasks[slot] = (struct task){.id = id, .state = TASK_RUNNABLE, .space = 0x100 + id,
                                 .saved_frame = FRAME(id), .running_cpu = TASK_NO_CPU,
                                 .deferred_cpu = TASK_NO_CPU};
@@ -213,7 +215,7 @@ static void test_slices_follow_capabilities(void) {
     assert(exo_cap_holder(slice, CAP_TIME_SLICE) == 0);
 
     /* Left behind: a task that is killed frees what it held, once it is off its CPU. */
-    assert(sched_kill_task(11) && free_slices() == EXO_TIME_SLICES - 2);
+    assert(sched_kill_task(0, 11) && free_slices() == EXO_TIME_SLICES - 2);
     assert(turn(0) == 0 && free_slices() == EXO_TIME_SLICES);
 
     /* A capability that is gone names nobody, even when its place in the table holds
@@ -371,7 +373,7 @@ static void test_tick_spares_a_turn_begun_after_it(void) {
     this_cpu = 1;
     assert(sched_reschedule(FRAME(10)) == FRAME(12) && running(1) == 12);
     sched_cpu_resumed();
-    assert(sched_kill_task(12) && turn(1) == 10);
+    assert(sched_kill_task(0, 12) && turn(1) == 10);
 
     /* The tick; task 10 lends its turn on CPU 1 before the word arrives: task 11 keeps
      * it, and the next tick ends it. */
@@ -396,7 +398,7 @@ static void test_tick_spares_a_turn_begun_after_it(void) {
 
     /* But a task that was killed in between leaves at once, as does one that sleeps. */
     assert(yield_to(1, 11) == 11);
-    assert(sched_kill_task(11));
+    assert(sched_kill_task(0, 11));
     this_cpu = 1;
     assert(sched_reschedule(FRAME(11)) == FRAME(10) && running(1) == 10);
     sched_cpu_resumed();

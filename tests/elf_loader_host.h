@@ -10,19 +10,23 @@
 #include <string.h>
 #include "../core/elf/elf_loader.c"
 
-enum { TID = 9, SPACE = 0x5000, MAX_PAGES = 16 };
+enum { TID = 9, SPAWNER = 4, SPACE = 0x5000, MAX_PAGES = 16 };
 #define TASK_NAME "prog.elf"
 enum { TASK_UID = 1000, TASK_GID = 2000 };
 
 /* What the loader asked the rest of the kernel to do. */
 static struct { uint64_t vaddr; const uint8_t *frame; uint16_t rights; } bound[MAX_PAGES];
 static unsigned bound_count, created, activated, aborted, frames_left;
+static uint32_t created_caps;   /* the room the loader asked of the spawner for the task */
 static uint64_t created_entry;
 static void (*tamper)(void);   /* run once the image has been checked, before it is loaded */
 
-exo_task_t sched_create_elf_task(const char *name, uint64_t entry, uint64_t uid, uint64_t gid) {
+exo_task_t sched_create_elf_task(const char *name, uint64_t entry, uint64_t uid, uint64_t gid,
+                                 exo_task_t spawner, uint32_t caps) {
     assert(name && strcmp(name, TASK_NAME) == 0 && uid == TASK_UID && gid == TASK_GID);
+    assert(spawner == SPAWNER);
     created++;
+    created_caps = caps;
     created_entry = entry;
     if (tamper) tamper();
     return TID;
@@ -56,7 +60,7 @@ static exo_task_t spawn_image(const uint8_t *image, size_t size, unsigned frames
     for (unsigned i = 0; i < bound_count; i++) free((void *)(uintptr_t)bound[i].frame);
     bound_count = created = activated = aborted = 0;
     frames_left = frames;
-    return exo_spawn_elf(image, size, TASK_NAME, TASK_UID, TASK_GID);
+    return exo_spawn_elf(image, size, TASK_NAME, TASK_UID, TASK_GID, SPAWNER);
 }
 
 #endif

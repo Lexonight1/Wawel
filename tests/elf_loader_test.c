@@ -49,6 +49,7 @@ static exo_task_t spawn(void) {
 static void assert_loaded_as_built(void) {
     assert(created == 1 && activated == 1 && aborted == 0 && created_entry == CODE_VADDR + 16);
     assert(bound_count == 4); /* two pages of code, two of data and .bss */
+    assert(created_caps == 5); /* and room asked of the spawner for those and the stack */
     const uint16_t code = CAP_RIGHT_READ | CAP_RIGHT_EXEC, data = CAP_RIGHT_READ | CAP_RIGHT_WRITE;
     assert(bound[0].vaddr == CODE_VADDR && bound[0].rights == code);
     assert(bound[1].vaddr == CODE_VADDR + 0x1000 && bound[1].rights == code);
@@ -109,6 +110,14 @@ int main(void) {
     header()->e_phnum = 3 + ELF_MAX_SEGMENTS;        assert_refused("more segments than the loader keeps");
     assert(spawn_image(image, sizeof(struct elf64_ehdr) - 1, MAX_PAGES) == 0);
     assert(spawn_image(0, IMAGE_SIZE, MAX_PAGES) == 0);
+
+    /* An image of more pages than the capability table has slots is refused before any
+     * task is made for it; one page fewer is asked for, and left to the spawner's room. */
+    segment(2)->p_memsz = (uint64_t)(EXO_MAX_CAPS - 2) * 0x1000;
+    assert_refused("more pages than there are capabilities");
+    segment(2)->p_memsz = (uint64_t)(EXO_MAX_CAPS - 3) * 0x1000;
+    assert(spawn_with(0) == 0 && created == 1 && created_caps == EXO_MAX_CAPS && aborted == 1);
+    build_image();
 
     /* A frame that cannot be allocated abandons the half-built task. */
     assert(spawn_with(3) == 0 && aborted == 1 && activated == 0 && bound_count == 3);

@@ -4,8 +4,11 @@
 #include "test_frame_arch.h"
 #include "sched/sched.h"
 
-static uint64_t task_uid[4] = {0, 1000, 1001, 1002};
-static bool task_alive[4] = {false, true, true, true};
+/* Tasks 1 to 6. spawner_of[] says which of them spawned which; nobody, to begin with. */
+#define TASKS 6
+static uint64_t task_uid[TASKS + 1] = {0, 1000, 1001, 1002, 1003, 1004, 1005};
+static bool task_alive[TASKS + 1] = {false, true, true, true, true, true, true};
+static exo_task_t spawner_of[TASKS + 1];
 static struct task task_stub;
 
 void exo_notification_mailbox_ready(exo_task_t target, cap_id_t item) {
@@ -28,7 +31,17 @@ int exo_sync_ipc_cancel_reply(exo_task_t caller, cap_id_t reply) {
 }
 
 int sched_get_task_slot(exo_task_t id) {
-    return id >= 1 && id <= 3 && task_alive[id] ? (int)id - 1 : -1;
+    return id >= 1 && id <= TASKS && task_alive[id] ? (int)id - 1 : -1;
+}
+
+struct task *sched_task_at_slot(int slot) {
+    static struct task at;
+    at.parent = spawner_of[slot + 1];
+    return &at;
+}
+
+bool sched_is_child(exo_task_t spawner, exo_task_t task) {
+    return sched_get_task_slot(task) >= 0 && spawner_of[task] == spawner;
 }
 
 bool sched_get_identity(exo_task_t id, uint64_t *uid, uint64_t *gid) {
@@ -43,7 +56,7 @@ cap_id_t exo_cap_mint(exo_task_t owner, enum cap_type type, uint64_t resource, u
     return 1;
 }
 
-/* Capability 99 is a reply capability for task 1, whoever asks. Capabilities 61 to 63 are
+/* Capability 99 is a reply capability for task 1, whoever asks. Capabilities 61 to 66 are
  * frames, each owned by the task of its last digit and by nobody else. */
 const struct exo_cap *exo_cap_lookup(exo_task_t caller, cap_id_t id, uint16_t rights) {
     static const struct exo_cap reply = {
@@ -52,7 +65,7 @@ const struct exo_cap *exo_cap_lookup(exo_task_t caller, cap_id_t id, uint16_t ri
     static const struct exo_cap frame = {.type = CAP_FRAME, .rights = CAP_RIGHT_READ};
     (void)rights;
     if (id == 99) return &reply;
-    return id >= 61 && id <= 63 && caller == id - 60 ? &frame : NULL;
+    return id >= 61 && id <= 60 + TASKS && caller == id - 60 ? &frame : NULL;
 }
 
 bool exo_cap_bind_page(exo_task_t caller, cap_id_t id, uint64_t space,
@@ -94,16 +107,104 @@ static uint64_t extra(unsigned index) {
     return test_syscall_result_extra(&last, index);
 }
 
+static void take_all(exo_task_t task) {
+    while (call(task, SYS_CAP_RECV, EXO_INVALID_CAP, 0, 0) != EXO_INVALID_CAP) {}
+}
+
+/* Anyone else has one slot of a mailbox at a time, and what nobody asked for leaves one
+ * of the four free for a reply. */
+static void test_admission(void) {
+    /* One message from a sender waits: its next is refused until that one is taken out,
+     * handed over or only named, to another task or to itself. */
+    assert(call(2, SYS_CAP_SEND, 1, 70, CAP_RIGHT_READ) == 0);
+    assert((int64_t)call(2, SYS_CAP_SEND, 1, 71, CAP_RIGHT_READ) == -1);
+    assert((int64_t)call(2, SYS_CAP_SEND, 1, 62, 0) == -1);
+    assert(call(3, SYS_CAP_SEND, 1, 72, CAP_RIGHT_READ) == 0);
+    assert(call(1, SYS_CAP_RECV, 70, 0, 0) == 70);
+    assert(call(2, SYS_CAP_SEND, 1, 71, CAP_RIGHT_READ) == 0);
+    assert(call(1, SYS_CAP_SEND, 1, 61, 0) == 0);              /* its own, to itself */
+    assert((int64_t)call(1, SYS_CAP_SEND, 1, 61, 0) == -1);
+    take_all(1);
+
+    /* Three senders have a slot each: a fourth is refused with one slot free, and that
+     * slot takes the reply the task asked for. The mailbox is then full for everyone. */
+    assert(call(2, SYS_CAP_SEND, 1, 73, CAP_RIGHT_READ) == 0);
+    assert(call(3, SYS_CAP_SEND, 1, 74, CAP_RIGHT_READ) == 0);
+    assert(call(4, SYS_CAP_SEND, 1, 75, CAP_RIGHT_READ) == 0);
+    assert((int64_t)call(5, SYS_CAP_SEND, 1, 76, CAP_RIGHT_READ) == -1);
+    assert(call(5, SYS_CAP_REPLY, 99, 77, CAP_RIGHT_READ) == 0);
+    assert((int64_t)call(5, SYS_CAP_REPLY, 99, 78, CAP_RIGHT_READ) == -11);
+    assert(call(1, SYS_CAP_RECV_FROM, 77, 0, 0) == 77 && extra(1) == 5);
+
+    /* A reply is nobody's one message: the replier's own message still goes in, and so
+     * do replies while its message waits. */
+    take_all(1);
+    assert(call(5, SYS_CAP_REPLY, 99, 77, CAP_RIGHT_READ) == 0);
+    assert(call(5, SYS_CAP_SEND, 1, 76, CAP_RIGHT_READ) == 0);
+    assert(call(5, SYS_CAP_REPLY, 99, 78, CAP_RIGHT_READ) == 0);
+    assert(call(5, SYS_CAP_REPLY, 99, 79, CAP_RIGHT_READ) == 0);
+    /* Replies do not count against what nobody asked for: with three of them and one
+     * message, the mailbox is simply full. */
+    assert((int64_t)call(2, SYS_CAP_SEND, 1, 73, CAP_RIGHT_READ) == -1);
+    take_all(1);
+
+    /* The task's spawner is held to neither: it may send while three others wait, and
+     * more than one. The kernel, at boot, likewise. */
+    spawner_of[1] = 6;
+    assert(call(2, SYS_CAP_SEND, 1, 73, CAP_RIGHT_READ) == 0);
+    assert(call(3, SYS_CAP_SEND, 1, 74, CAP_RIGHT_READ) == 0);
+    assert(call(4, SYS_CAP_SEND, 1, 75, CAP_RIGHT_READ) == 0);
+    assert(call(6, SYS_CAP_SEND, 1, 80, CAP_RIGHT_READ) == 0);
+    take_all(1);
+    assert(call(6, SYS_CAP_SEND, 1, 80, CAP_RIGHT_READ) == 0);
+    assert(call(6, SYS_CAP_SEND, 1, 81, CAP_RIGHT_READ) == 0);
+    assert((int64_t)call(6, SYS_CAP_SEND, 2, 82, CAP_RIGHT_READ) == 0);   /* not task 2's spawner: */
+    assert((int64_t)call(6, SYS_CAP_SEND, 2, 83, CAP_RIGHT_READ) == -1);  /* one at a time there */
+    take_all(1);
+    take_all(2);
+    for (cap_id_t id = 84; id < 88; id++) assert(call(0, SYS_CAP_SEND, 1, id, 0) == 0);
+    take_all(1);
+    spawner_of[1] = 0;
+}
+
+/* A capability becomes another task's without a message only from its spawner, or if
+ * it is a reply capability; and a copy is made for the caller alone. */
+static void test_change_of_owner(void) {
+    assert((int64_t)call(2, SYS_CAP_GRANT, 62, 3, CAP_RIGHT_READ) == -1);   /* a stranger */
+    spawner_of[3] = 2;
+    assert(call(2, SYS_CAP_GRANT, 62, 3, CAP_RIGHT_READ) == 0);              /* its own child */
+    assert((int64_t)call(3, SYS_CAP_GRANT, 63, 2, CAP_RIGHT_READ) == -1);   /* not the other way */
+    assert((int64_t)call(2, SYS_CAP_GRANT, 62, 4, CAP_RIGHT_READ) == -1);
+    spawner_of[3] = 0;
+    assert(call(2, SYS_CAP_GRANT, 62, 2, CAP_RIGHT_READ) == 0);              /* to itself */
+    assert(call(2, SYS_CAP_GRANT, 99, 3, CAP_RIGHT_WRITE) == 0);             /* a reply capability */
+    assert((int64_t)call(2, SYS_CAP_GRANT, 63, 2, CAP_RIGHT_READ) == -1);   /* not its own */
+    task_alive[3] = false;
+    assert((int64_t)call(2, SYS_CAP_GRANT, 99, 3, CAP_RIGHT_WRITE) == -1);  /* to nobody */
+    task_alive[3] = true;
+
+    assert(call(2, SYS_CAP_DUP, 62, 2, CAP_RIGHT_READ) == 1);
+    assert(call(2, SYS_CAP_DUP, 62, 3, CAP_RIGHT_READ) == EXO_INVALID_CAP);
+    spawner_of[3] = 2;
+    assert(call(2, SYS_CAP_DUP, 62, 3, CAP_RIGHT_READ) == EXO_INVALID_CAP);
+    spawner_of[3] = 0;
+}
+
 int main(void) {
     for (int i = 0; i < MAX_TASKS; i++) exo_syscall_clear_mailbox(i);
 
+    /* A mailbox holds four, and the task that spawned its owner may fill it. */
+    spawner_of[1] = 2;
     for (cap_id_t id = 50; id < 54; id++)
         assert(call(2, SYS_CAP_SEND, 1, id, CAP_RIGHT_READ) == 0);
-    /* A mailbox holds four. */
     assert((int64_t)call(2, SYS_CAP_SEND, 1, 54, CAP_RIGHT_READ) == -1);
     assert((int64_t)call(2, SYS_CAP_REPLY, 99, 22, CAP_RIGHT_READ) == -11);
     assert(task_stub.mailbox_space_watch & 1U);
     exo_syscall_clear_mailbox(0);
+    spawner_of[1] = 0;
+
+    test_admission();
+    test_change_of_owner();
 
     assert(call(2, SYS_CAP_SEND, 1, 21, CAP_RIGHT_READ) == 0);
     assert(call(3, SYS_CAP_SEND, 1, 31, CAP_RIGHT_READ) == 0);

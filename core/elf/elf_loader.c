@@ -182,11 +182,18 @@ static bool load_segment(exo_task_t tid, uint64_t space, const uint8_t *elf_data
 }
 
 exo_task_t exo_spawn_elf(const uint8_t *elf_data, size_t elf_size, const char *name,
-                         uint64_t uid, uint64_t gid) {
+                         uint64_t uid, uint64_t gid, exo_task_t spawner) {
     struct elf_program program;
     if (!parse_image(elf_data, elf_size, &program)) return 0;
 
-    exo_task_t tid = sched_create_elf_task(name, program.entry, uid, gid);
+    /* What is made for the task comes out of its spawner's room: a capability for each
+     * page of its image, and one for its stack. */
+    uint64_t pages = 0;
+    for (uint16_t i = 0; i < program.count; i++)
+        pages += (segment_end(&program.segments[i]) - page_floor(program.segments[i].vaddr)) / PAGE_SIZE;
+    if (pages >= EXO_MAX_CAPS) return 0;
+
+    exo_task_t tid = sched_create_elf_task(name, program.entry, uid, gid, spawner, (uint32_t)pages + 1);
     if (tid == 0) return 0;
 
     uint64_t space = sched_get_task_space(tid);

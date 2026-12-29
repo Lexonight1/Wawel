@@ -42,6 +42,8 @@ def main():
     parser.add_argument("--user-fault-test", action="store_true")
     parser.add_argument("--server-attack-test", action="store_true",
                         help="a program tries to end the name server and the router with messages")
+    parser.add_argument("--exhaust-test", action="store_true",
+                        help="a program tries to use up tasks, capabilities and the shell's mailbox")
     parser.add_argument("--time-test", action="store_true")
     parser.add_argument("--trace-test", action="store_true")
     parser.add_argument("--console-log-test", action="store_true")
@@ -401,6 +403,61 @@ def main():
                 run_shell("run hello.elf", b"Spawned Task")
                 print(f"Servers outlive a hostile client ({args.cpus} CPU(s))")
                 return
+            if args.exhaust_test:
+                # exhaust.elf spawns, sends, gives away and makes until the kernel refuses,
+                # says what it got, and keeps it, asleep.
+                said = re.compile(r"\[EXHAUST\] spawned (\d+) tasks of (\d+) allowed; put (\d+) of 8 messages "
+                                  r"in the shell's mailbox; gave away (\d+) of 5 capabilities; made (\d+) "
+                                  r"capabilities with room for (\d+)")
+
+                def attempt():
+                    start = len(output)
+                    run_shell("run exhaust.elf", b"Spawned Task", routed=False)
+                    wait_for(b"[EXHAUST]", start, 120)
+                    at = output.index(b"[EXHAUST]", start)
+                    wait_for(b"\n", at)
+                    line = bytes(output[at:output.index(b"\n", at)]).decode().rstrip()
+                    print(line)
+                    match = said.fullmatch(line)
+                    task = re.search(rb"Spawned Task (\d+)", bytes(output[start:]))
+                    if not match or not task:
+                        raise RuntimeError("the program did not say what it got")
+                    return int(task.group(1)), [int(number) for number in match.groups()]
+
+                def end(task, copies):
+                    """End the program: the kernel is to end each copy it spawned with it."""
+                    start = len(output)
+                    run_shell(f"kill {task}", b"Terminated Task", routed=False)
+                    deadline = time.monotonic() + 30
+                    while bytes(output[start:]).count(b"[SCHED] Killed Task") < copies + 1:
+                        if time.monotonic() > deadline:
+                            raise RuntimeError("the program's copies did not end with it")
+                        wait_for(b"[SCHED] Killed Task", len(output), 30)
+
+                task, got = attempt()
+                spawned, allowed, delivered, given, made, room = got
+                if not (1 <= allowed <= 4 and spawned == allowed):
+                    raise RuntimeError("it spawned more or fewer tasks than it was allowed")
+                if delivered != 1:
+                    raise RuntimeError("it put more than one message in the shell's mailbox, or none")
+                if given != 0:
+                    raise RuntimeError("it made a capability another task's that had not asked for it")
+                if not (0 < made == room <= 64):
+                    raise RuntimeError("it made more or fewer capabilities than it had room for")
+                # It holds all of that, and its message sits in the shell's mailbox: everyone
+                # else is served as before.
+                run_shell("ls", b"ExoFS Files [via fs_server IPC]")
+                run_shell("cat readme.txt", b"Welcome to ExoFS!")
+                run_program("hello.elf", b"Hello")
+                end(task, spawned)
+                # Everything came back: a second run gets exactly what the first got.
+                task, again = attempt()
+                if again != got:
+                    raise RuntimeError("what the first run held did not all come back")
+                end(task, spawned)
+                run_shell("ls", b"ExoFS Files [via fs_server IPC]")
+                print(f"A program that takes all it can leaves the rest alone ({args.cpus} CPU(s))")
+                return
             if args.time_test:
                 # time.elf runs three copies of itself on turns it lends them, 3:2:1, and
                 # leaves a fourth that nobody lends anything.
@@ -416,11 +473,18 @@ def main():
                 task = int(stranded.group(1), 16)
                 # The shell lists itself with the one slice it was given (at its prompt it is
                 # an ordinary user and is shown no other task; time.elf's workers read their
-                # own entries, with no slice), and the stranded task can be ended like any.
+                # own entries, with no slice).
                 listing = run_shell("ps", b"shell.elf", routed=False)
                 if not re.search(rb"RUNNABLE\s+1\s+shell\.elf", listing):
                     raise RuntimeError("ps does not show the time slice the shell holds")
-                run_shell(f"kill {task}", b"Terminated Task", routed=False)
+                # time.elf is asleep and the stranded task is its child: the program is ended
+                # and the kernel is to end the task it spawned with it.
+                program = re.search(rb"Spawned Task (\d+)", bytes(output[start:]))
+                if not program:
+                    raise RuntimeError("the shell did not say which task time.elf is")
+                ended = len(output)
+                run_shell(f"kill {int(program.group(1))}", b"Terminated Task", routed=False)
+                wait_for(b"[SCHED] Killed Task 0x%016X" % task, ended)
                 run_shell("run hello.elf", b"Spawned Task")
                 shares = ":".join(group.decode() for group in counts.groups())
                 print(f"Time slices: lent turns counted {shares} for 3:2:1 ({args.cpus} CPU(s))")
