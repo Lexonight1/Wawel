@@ -1,8 +1,10 @@
-/* Host test of the virtio keyboard driver's device logic and of the virtqueue helper a
- * task's virtio driver is built on, against a model of the device: the memory-mapped
- * transport's registers, the input device's own, and its event queue. The model checks
- * each step of the handshake and every buffer it is offered, types keys by Linux's own
- * key codes, and can be told to misbehave. */
+/* Host test of the virtio keyboard driver's device logic, on top of the kernel's side of
+ * the device's queue (adapters/virtio/virtio_task_queue.c), against a model of the device:
+ * the memory-mapped transport's registers, the input device's own, and its event queue.
+ * The driver's calls on the queue are answered by the kernel's code itself, so what the
+ * model sees is what a real device would: it checks each step of the handshake and every
+ * buffer it is offered, types keys by Linux's own key codes, and can be told to
+ * misbehave. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -11,24 +13,42 @@
 #include <string.h>
 #include <linux/input-event-codes.h>
 
-#define VIRTIO_UNIT_TEST
-/* The task's clock: it moves when it is asked whether a time has passed. */
-static uint64_t now_ms;
-static unsigned yields;
-static uint64_t exo_deadline_ms(uint32_t ms) { return now_ms + ms; }
-static bool exo_deadline_passed(uint64_t deadline) { return now_ms++ >= deadline; }
-static void sys_yield(void) { yields++; }
+#include "virtio_task_queue_under_driver.h"
+
+/* The task: its one frame for the device's events, at the address it is mapped at, and
+ * how many of its buffers are pinned. A test can have the kernel refuse to pin. */
+static uint8_t *events_frame;
+static unsigned pins_out;
+static bool pin_refused;
+cap_id_t exo_cap_pin_dma_frame(exo_task_t owner, uint64_t space, uint64_t vaddr, size_t length,
+                               bool device_writes, uint64_t *phys_addr) {
+    uintptr_t start = (uintptr_t)vaddr, frame = (uintptr_t)events_frame;
+    assert(owner == OWNER && space == SPACE && device_writes);
+    if (pin_refused || start < frame || !length || start + length > frame + 4096) return EXO_INVALID_CAP;
+    pins_out++;
+    *phys_addr = vaddr;
+    return 1;
+}
+bool exo_cap_unpin_dma_range(struct exo_dma_segment *segments, size_t *count) {
+    (void)segments;
+    assert(pins_out >= *count);
+    pins_out -= (unsigned)*count;
+    *count = 0;
+    return true;
+}
+
 #include "../adapters/user/drivers/virtio_kbd.h"
-#include "virtio_transport_model.h"
 
 /* The device. */
 static struct virtio_device {
     VIRTIO_TRANSPORT_FIELDS
     bool is_tablet;                                         /* keys, and Enter not among them */
     bool has_no_keys;                                       /* asked for its keys, it answers nothing */
+    bool lacks_enter;                                       /* every key but Enter */
+    bool only_enter;                                        /* Enter and no other key */
     uint8_t select, subsel;
     uint16_t seen;                                          /* how far it has read the avail ring */
-    uint16_t held[VIRTIO_QUEUE_SIZE];                       /* buffers offered to it, oldest first */
+    uint16_t held[VIRTIO_KBD_BUFFERS];                      /* buffers offered to it, oldest first */
     unsigned held_count;
     unsigned dropped;
     bool newest_first;   /* it writes an event into the buffer it was offered last */
@@ -40,7 +60,6 @@ static void device_forgets(void) {
     device.seen = 0;
     device.held_count = 0;
 }
-static struct virtio_queue_frame *frame;
 
 /* The driver said the queue has something new: the device takes the buffers. */
 static void device_takes_queue(void) {
@@ -48,10 +67,10 @@ static void device_takes_queue(void) {
     const struct virtq_desc *desc = device_desc();
     while (device.seen != avail[1]) {
         uint16_t head = avail[2 + device.seen++ % device.queue_num];
-        /* One buffer for one event, the device's to write, inside the queue's frame and
-         * no other buffer's. Never more buffers than the queue has descriptors: a buffer
-         * offered twice would show here. */
-        uintptr_t start = (uintptr_t)frame->buffers, end = start + sizeof(frame->buffers);
+        /* One buffer for one event, the device's to write, inside the task's frame for
+         * them and no other buffer's. Never more buffers than the queue has descriptors:
+         * a buffer offered twice would show here. */
+        uintptr_t start = (uintptr_t)events_frame, end = start + 4096;
         assert(head < device.queue_num && device.held_count < device.queue_num);
         assert(desc[head].len == 8 && desc[head].flags == DESC_WRITE);
         assert(desc[head].addr >= start && desc[head].addr + 8 <= end && desc[head].addr % 8 == 0);
@@ -76,7 +95,7 @@ static void device_event(uint16_t type, uint16_t code, uint32_t value) {
 
     struct virtio_input_event event = {type, code, value};
     memcpy((void *)(uintptr_t)desc[head].addr, &event, sizeof(event));
-    device_returns_chain(device.behavior == WRONG_ID ? head + VIRTIO_QUEUE_SIZE : head,
+    device_returns_chain(device.behavior == WRONG_ID ? head + VIRTIO_KBD_BUFFERS : head,
                          device.behavior == SHORT_EVENT ? 4 : 8);
 }
 
@@ -96,35 +115,41 @@ uint8_t virtio_test_config_read(volatile uint32_t *registers, uint32_t offset) {
     assert(registers == &registers_stand_in && (device.status & STATUS_FEATURES_OK));
     bool asked_for_keys = device.select == 0x11 && device.subsel == EV_KEY;
     unsigned size = !asked_for_keys || device.has_no_keys ? 0 : device.is_tablet ? 36 : 16;
+    offset -= REG_CONFIG; /* the driver names its device's own registers from their start */
     if (offset == INPUT_CONFIG_SIZE) return (uint8_t)size;
     assert(offset >= INPUT_CONFIG_BITMAP && offset < INPUT_CONFIG_BITMAP + 128);
     unsigned byte = offset - INPUT_CONFIG_BITMAP;
     if (byte >= size) return 0xFF; /* beyond the answer: whatever was left there */
     if (device.is_tablet) return byte == BTN_LEFT / 8 ? 1U << (BTN_LEFT % 8) : 0;
-    return 0xFF; /* every key up to 127 */
+    uint8_t enter = byte == KEY_ENTER / 8 ? 1U << (KEY_ENTER % 8) : 0;
+    if (device.only_enter) return enter;
+    return 0xFF & ~(device.lacks_enter ? enter : 0); /* every key up to 127 */
 }
 
 void virtio_test_config_write(volatile uint32_t *registers, uint32_t offset, uint8_t value) {
     assert(registers == &registers_stand_in && (device.status & STATUS_FEATURES_OK));
-    if (offset == INPUT_CONFIG_SELECT) device.select = value;
-    else if (offset == INPUT_CONFIG_SUBSEL) device.subsel = value;
+    if (offset == REG_CONFIG + INPUT_CONFIG_SELECT) device.select = value;
+    else if (offset == REG_CONFIG + INPUT_CONFIG_SUBSEL) device.subsel = value;
     else abort();
 }
 
-/* A fresh keyboard whose queue takes up to `queue_max` descriptors, and a frame of
- * anything but zeroes for the driver to put its queue in. */
+/* A fresh keyboard whose queue takes up to `queue_max` descriptors, a kernel that drives
+ * nothing yet, and the task's frame for events full of anything but zeroes. */
 static void fresh_device(uint32_t queue_max) {
+    kernel_forgets();
+    pins_out = 0;
+    pin_refused = false;
     memset(&device, 0, sizeof(device));
     device.version = VIRTIO_VERSION;
     device.device_id = VIRTIO_DEVICE_INPUT;
     device.features[0] = 0xFFFFFFFF;
     device.features[1] = VIRTIO_F_VERSION_1 | 1U << 1;
     device.queue_max = queue_max;
-    memset(frame, 0xA5, sizeof(*frame));
+    memset(events_frame, 0xA5, 4096);
 }
 
 static bool start(struct virtio_kbd *kbd) {
-    return virtio_kbd_start(kbd, &registers_stand_in, frame, (uintptr_t)frame);
+    return virtio_kbd_start(kbd, QUEUE_CAP, (volatile struct virtio_input_event *)(void *)events_frame);
 }
 
 static struct console_ring ring;
@@ -148,12 +173,14 @@ static void test_start(void) {
     memset(&kbd, 0xFF, sizeof(kbd)); /* whatever was on the task's stack */
     assert(start(&kbd) && device.resets == 1 && device.status == all);
     assert(device.accepted[0] == 0 && device.accepted[1] == VIRTIO_F_VERSION_1);
-    assert(device.queue_num == 64 && kbd.events.size == 64 && device.held_count == 64);
+    assert(device.queue_num == 64 && kbd.size == 64 && device.held_count == 64 && pins_out == 64);
     assert(!kbd.left_shift && !kbd.right_shift);
+    /* The queue is the kernel's: no part of it is in the task's memory. */
+    assert(device.desc == (uintptr_t)kernel_frame && device.avail - device.desc < 4096 && device.used - device.desc < 4096);
 
-    /* The largest queue the device takes, up to the frame's: a power of two. */
+    /* The largest queue the device takes, up to the driver's buffers: a power of two. */
     fresh_device(1024);
-    assert(start(&kbd) && device.queue_num == VIRTIO_QUEUE_SIZE && device.held_count == VIRTIO_QUEUE_SIZE);
+    assert(start(&kbd) && device.queue_num == VIRTIO_KBD_BUFFERS && device.held_count == VIRTIO_KBD_BUFFERS);
     fresh_device(40);
     assert(start(&kbd) && device.queue_num == 32 && device.held_count == 32);
     fresh_device(1);
@@ -174,12 +201,27 @@ static void test_start(void) {
     fresh_device(64);
     device.refuses_features = true;
     assert(!start(&kbd) && (device.status & STATUS_FAILED) && !(device.status & STATUS_DRIVER_OK));
+    /* An input device that is no keyboard is given back as it should be left: reset,
+     * with nothing of the task's pinned and the kernel's frame returned. */
     fresh_device(64);
     device.is_tablet = true;                                 /* an input device without Enter */
-    assert(!start(&kbd) && (device.status & STATUS_FAILED) && !device.queue_ready);
+    assert(!start(&kbd) && device.status == 0 && !device.queue_ready && device.resets == 2);
+    assert(!pins_out && !kernel_frame && !device.held_count);
     fresh_device(64);
     device.has_no_keys = true;                               /* its answer is empty */
-    assert(!start(&kbd) && (device.status & STATUS_FAILED) && !device.queue_ready);
+    assert(!start(&kbd) && device.status == 0 && !device.queue_ready && device.resets == 2 && !kernel_frame);
+    /* What makes a keyboard is the Enter key and no other: every key but that one is
+     * none, and that one alone is one. */
+    fresh_device(64);
+    device.lacks_enter = true;
+    assert(!start(&kbd) && device.status == 0 && device.resets == 2);
+    fresh_device(64);
+    device.only_enter = true;
+    assert(start(&kbd) && device.held_count == 64);
+    /* The same if the kernel will not take a buffer: nothing is left half offered. */
+    fresh_device(64);
+    pin_refused = true;
+    assert(!start(&kbd) && device.status == 0 && device.resets == 2 && !pins_out && !kernel_frame);
     fresh_device(0);                                         /* it has no such queue */
     assert(!start(&kbd) && (device.status & STATUS_FAILED) && !device.queue_ready);
     fresh_device(64);
@@ -189,12 +231,11 @@ static void test_start(void) {
     device.queue_ready = 1;                                  /* a queue someone left in use */
     device.reset_hangs = true;
     device.status = STATUS_DRIVER_OK;
-    /* A device that does not come out of its reset is not driven; the wait ends by the
-     * task's clock. */
-    uint64_t before = now_ms;
-    yields = 0;
+    /* A device that does not come out of its reset is not driven; the wait is the
+     * kernel's, and ends by its clock. */
+    uint64_t before = clock_readings;
     assert(!start(&kbd) && device.status == STATUS_DRIVER_OK && device.resets == 1);
-    assert(now_ms - before > VIRTIO_RESET_TIMEOUT_MS && now_ms - before < 2 * VIRTIO_RESET_TIMEOUT_MS && yields);
+    assert(clock_readings - before > VIRTIO_TASK_QUEUE_RESET_US && clock_readings - before < 4 * VIRTIO_TASK_QUEUE_RESET_US);
 }
 
 static void test_typing(void) {
@@ -347,17 +388,17 @@ static void test_queue_goes_round(uint32_t queue_max) {
         assert(typed()[0] == "asdfghjkl"[i % 9]);
         device_event(EV_KEY, KEY_A + i % 9, 0);
         assert(virtio_kbd_serve(&kbd, &ring) == VIRTIO_KBD_NOTHING);
-        assert(device.held_count == kbd.events.size);
+        assert(device.held_count == kbd.size && pins_out == kbd.size);
     }
     assert(!device.dropped);
     device.newest_first = false;
 
     /* More events at once than there are buffers: the device loses the rest, and the
      * driver goes on. */
-    for (unsigned i = 0; i < 2 * VIRTIO_QUEUE_SIZE; i++) device_event(EV_KEY, KEY_Z, 1);
-    assert(device.dropped == 2 * VIRTIO_QUEUE_SIZE - kbd.events.size && !device.held_count);
-    assert(virtio_kbd_serve(&kbd, &ring) == VIRTIO_KBD_TYPED && strlen(typed()) == kbd.events.size);
-    assert(device.held_count == kbd.events.size);
+    for (unsigned i = 0; i < 2 * VIRTIO_KBD_BUFFERS; i++) device_event(EV_KEY, KEY_Z, 1);
+    assert(device.dropped == 2 * VIRTIO_KBD_BUFFERS - kbd.size && !device.held_count);
+    assert(virtio_kbd_serve(&kbd, &ring) == VIRTIO_KBD_TYPED && strlen(typed()) == kbd.size);
+    assert(device.held_count == kbd.size);
 }
 
 static void test_full_ring_and_broken_device(void) {
@@ -380,19 +421,30 @@ static void test_full_ring_and_broken_device(void) {
     device.behavior = WRONG_ID;
     device_key(KEY_A, 1);
     assert(virtio_kbd_serve(&kbd, &ring) == VIRTIO_KBD_BROKEN && !*typed());
-    /* The same from a queue smaller than the frame's: a number within the frame's
-     * descriptors and beyond the queue's. */
+    /* The same from a smaller queue: a number within the driver's buffers and beyond
+     * the queue's. */
     fresh_device(16);
     assert(start(&kbd));
-    frame->used.ring[0] = (struct virtq_used_elem){16, 8};
-    ((struct virtio_input_event *)frame->buffers)[16] = (struct virtio_input_event){EV_KEY, KEY_A, 1};
-    frame->used.idx = 1;
+    ((struct virtio_input_event *)(void *)events_frame)[16] = (struct virtio_input_event){EV_KEY, KEY_A, 1};
+    device_returns_chain(16, 8);
     assert(virtio_kbd_serve(&kbd, &ring) == VIRTIO_KBD_BROKEN && !*typed());
+
+    /* A buffer that cannot be offered again leaves the driver with a device it cannot
+     * serve: it says so, and does not go on with a buffer fewer. */
+    fresh_device(64);
+    assert(start(&kbd));
+    device_key(KEY_A, 1);
+    pin_refused = true;
+    assert(virtio_kbd_serve(&kbd, &ring) == VIRTIO_KBD_BROKEN);
+    /* And a queue that is gone, the kernel having ended it, is no queue to serve. */
+    fresh_device(64);
+    assert(start(&kbd) && sys_queue_end(QUEUE_CAP) == 0);
+    assert(virtio_kbd_serve(&kbd, &ring) == VIRTIO_KBD_BROKEN && !pins_out);
 }
 
 int main(void) {
-    frame = aligned_alloc(4096, sizeof(*frame));
-    assert(frame);
+    events_frame = aligned_alloc(4096, 4096);
+    assert(events_frame);
     test_start();
     test_typing();
     test_keymap();
@@ -401,7 +453,7 @@ int main(void) {
     test_queue_goes_round(16);
     test_queue_goes_round(1);
     test_full_ring_and_broken_device();
-    free(frame);
+    free(events_frame);
     puts("virtio keyboard driver tests passed");
     return 0;
 }

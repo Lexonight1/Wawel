@@ -22,3 +22,8 @@ bool arch_device_next(unsigned *cursor, struct exo_device *out) {
 bool arch_irq_line_open(uint32_t line) {
     return line == PC_KBD_IRQ_LINE;
 }
+
+/* A PC has no device whose queue the kernel keeps for a task. */
+void arch_devices_task_exit(exo_task_t task) {
+    (void)task;
+}

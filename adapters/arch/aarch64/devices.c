@@ -1,4 +1,5 @@
 #include "devices.h"
+#include "virtio/virtio_task_queue.h"
 #include "gic.h"
 #include "machine.h"
 
@@ -28,4 +29,10 @@ bool arch_device_next(unsigned *cursor, struct exo_device *out) {
 
 bool arch_irq_line_open(uint32_t line) {
     return aarch64_gic_enable(line);
+}
+
+/* A task that drove a virtio device is gone: the device is reset, and what it held is
+ * let go once it has stopped. */
+void arch_devices_task_exit(exo_task_t task) {
+    virtio_task_queue_task_exit(task);
 }

@@ -5,11 +5,10 @@
  * for RISC-V): a virtio keyboard types the console and a virtio GPU is the display
  * (init_virtio.h), and the serial port's receiver types the console where there is no
  * keyboard. */
-bool init_machine_driver(const struct exo_device *device, volatile uint32_t *registers,
-                         struct init_driver *driver) {
+bool init_machine_driver(const struct exo_device *device, struct init_driver *driver) {
     if (device->kind == EXO_DEVICE_SERIAL_16550) {
         init_driver_set(driver, uart_driver_task, "uart_driver", false, true, false);
         return true;
     }
-    return init_virtio_driver(device, registers, driver);
+    return init_virtio_driver(device, driver);
 }

@@ -1,10 +1,13 @@
 #include "machine_syscall.h"
 #include "inbound/syscall.h"
 #include "gic.h"
+#include "virtio/virtio_task_queue.h"
 
-/* This machine's one syscall of its own, the one RISC-V's has: a line that has
- * interrupted is held back until the task that drives its device has served it. */
+/* This machine's syscalls of its own, the ones RISC-V's has: those for a virtio device
+ * that a task drives through the kernel, and one by which a line that has interrupted,
+ * and is held back until then, is let through again by the task that served its device. */
 bool arch_dispatch_machine_syscall(exo_task_t caller, uint64_t number, struct trapframe *tf) {
+    if (virtio_task_queue_syscall(caller, number, tf)) return true;
     if (number != SYS_IRQ_DONE) return false;
     /* The holder of a line has served its device: the line may interrupt again. */
     const struct exo_cap *cap = exo_cap_lookup(caller, (cap_id_t)arch_syscall_arg(tf, 0),

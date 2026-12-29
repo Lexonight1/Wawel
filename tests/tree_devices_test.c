@@ -29,6 +29,7 @@ static const struct transport machine[] = {
     {PAGE + 0xA00, VIRTIO_DEVICE_BLOCK, 0x35},
     {USER_CODE_BASE, VIRTIO_DEVICE_INPUT, 0x36}, /* registers the kernel has not mapped */
     {PAGE + 0xC02, VIRTIO_DEVICE_INPUT, 0x37},   /* registers no 32-bit word starts at */
+    {PAGE + 0xE00, 1, 0x38},                     /* a network card: a kind the list has no name for */
 };
 static const struct transport *transports;
 static unsigned transport_count;
@@ -135,7 +136,7 @@ static void discover(const struct transport *list, unsigned count) {
  * could not ask makes the search incomplete, which stops the boot. */
 static void test_disks(void) {
     discover(machine, sizeof(machine) / sizeof(machine[0]));
-    assert(probes == 6);                 /* all but the two whose registers it cannot read */
+    assert(probes == 7);                 /* all but the two whose registers it cannot read */
     assert(candidates == 1 && ((struct virtio_blk *)candidate_ctx[0])->registers ==
            (volatile uint32_t *)(uintptr_t)(PAGE + 0xA00));  /* which does not start a page */
     assert(incomplete == 2 && unexamined_said == 2 && uninspectable == 0);
@@ -180,13 +181,17 @@ static void test_devices_for_tasks(void) {
     struct exo_device device;
     unsigned looked_at = 0;
     assert(machine_virtio_device_next(&looked_at, &device));
-    assert(device.kind == EXO_DEVICE_VIRTIO_MMIO && device.registers == PAGE + 0x200 && device.irq_line == 0x31);
+    assert(device.kind == EXO_DEVICE_VIRTIO_GPU && device.registers == PAGE + 0x200 && device.irq_line == 0x31);
     assert(looked_at == 2);
     assert(machine_virtio_device_next(&looked_at, &device));
-    assert(device.kind == EXO_DEVICE_VIRTIO_MMIO && device.registers == PAGE + 0x400 && device.irq_line == 0x32);
+    assert(device.kind == EXO_DEVICE_VIRTIO_INPUT && device.registers == PAGE + 0x400 && device.irq_line == 0x32);
     /* Not the device without a line, not what is no virtio transport, not the disk, not
-     * the two whose registers the kernel cannot read: every transport has been looked at. */
-    assert(!machine_virtio_device_next(&looked_at, &device) && looked_at == 8);
+     * the two whose registers the kernel cannot read. The last is a virtio device of no
+     * kind the list names, and is listed as that. Then every transport has been looked at. */
+    assert(machine_virtio_device_next(&looked_at, &device));
+    assert(device.kind == EXO_DEVICE_VIRTIO_MMIO && device.registers == PAGE + 0xE00 && device.irq_line == 0x38);
+    assert(looked_at == 9);
+    assert(!machine_virtio_device_next(&looked_at, &device) && looked_at == 9);
     assert(!machine_virtio_device_next(&looked_at, &device));
 
     /* Asked again from the start, the same two; from the middle, the second alone. */

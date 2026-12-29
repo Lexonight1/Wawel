@@ -188,6 +188,7 @@ Disk read/write calls return 0 on success, -1 for invalid requests, and `EXO_DIS
 | `38` | `SYS_CAP_REPLY_VALIDATE` | `rdi = reply_cap, rsi = target_tid` | Check reply authority and expected recipient |
 | `42` | `SYS_BLOCK_BIND_CQ` | `rdi = disk, rsi = cq_page, rdx = doorbell` | Register the caller's block completion queue and doorbell |
 | `43` | `SYS_BLOCK_SUBMIT` | `rdi = disk, rsi = user_block_req` | Queue an asynchronous block request |
+| `56`–`61` | `SYS_QUEUE_BEGIN`, `_CONFIG`, `_GO`, `_SUBMIT`, `_TAKE`, `_END` | `rdi = queue_cap`, then the call's own | Drive a device through its queue, which the kernel keeps (`CAP_DEVICE_QUEUE`; RISC-V and ARM): begin, the device's own registers, go, put a request in, take one back, end. The registers in this table are the PC's; the PC has no such device and answers `-1` |
 | `55` | `SYS_CONSOLE_READ` | `rdi = inspect_cap, rsi = position_ptr, rdx = buf, r10 = max` | Read console text back out of the kernel's console log (UID 0 with `CAP_INSPECT` only) |
 
 IDs `39` (`SYS_SET_AFFINITY`, `EXO_BENCH` builds) and `40`–`41` (`SYS_PCI_CONFIG_READ`,
@@ -233,8 +234,8 @@ It needs `riscv64-linux-gnu-gcc` with its binutils and `qemu-system-riscv64`, wh
 | Syscall | `int 0x80` | `ecall` |
 | Disk | ATA PIO or AHCI, in the kernel | a virtio block device, in the kernel: interrupt-driven, up to 32 reads at the device |
 | Kernel console | COM1 | the machine's 16550, written by the kernel itself |
-| Keyboard | PS/2, a Ring-3 driver | a virtio keyboard, a Ring-3 driver; without one, the serial port's receiver |
-| Display | VGA text memory, written by the console task | a virtio GPU: a Ring-3 driver draws 80×25 text cells, which the console task writes, with an 8×16 font |
+| Keyboard | PS/2, a Ring-3 driver | a virtio keyboard, a Ring-3 driver that reaches its device through a queue the kernel keeps; without one, the serial port's receiver |
+| Display | VGA text memory, written by the console task | a virtio GPU: a Ring-3 driver draws 80×25 text cells, which the console task writes, with an 8×16 font, through a queue the kernel keeps |
 | Interrupt controller | PIC and local APICs | PLIC, and the firmware for timer and cross-CPU interrupts |
 
 `make ARCH=riscv64 run` starts the machine with a disk and a serial console only. A keyboard and a display are devices to add (`-device virtio-keyboard-device -device virtio-gpu-device`), as the tests do: `tests/riscv_boot_qemu.py` boots the machine 56 times in about a minute, and the PC's test suites run on it unchanged with `ARCH=riscv64` in the environment, for example `ARCH=riscv64 python3 tests/fs_router_qemu.py --cpus 4 --normal-build`. `TESTING.md` lists them.
@@ -262,7 +263,7 @@ It needs `aarch64-linux-gnu-gcc` with its binutils and `qemu-system-aarch64`. Wh
 | Interrupt controller | PLIC, and the firmware | GICv2, and the CPU's own timer |
 | Other CPUs | started and interrupted through the firmware (SBI) | started through the firmware (PSCI), interrupted through the GIC |
 
-**One thing is weaker here than on RISC-V, and deliberately accepted.** A driver task is handed its device's registers as the 4 KiB page they are in. On this machine eight virtio devices share such a page, so the keyboard's and the display's drivers also have the disk's registers mapped. Those drivers are built into the kernel's image and run in user mode to contain their mistakes, not their intentions; here a stray write inside a driver's own page can reach another device, which it cannot on RISC-V. A driver that is not trusted would need the registers kept in the kernel, or a capability that names less than a page.
+**Eight virtio devices share a page of registers on this machine, and no task maps it.** A virtio device reads and writes whatever address a request names, so its registers and its queue are kept by the kernel on both machines: a driver holds a capability for its device's queue, names each buffer by where it lies in its own memory, and the kernel pins that frame and writes the address the device is told. The disk's registers, which lie in the same page as the keyboard's and the display's here, are reachable by neither driver.
 
 ---
 

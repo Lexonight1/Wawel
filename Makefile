@@ -66,7 +66,7 @@ print-user-toolchain:
 $(BUILD):
 	mkdir -p $(BUILD)
 
-.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-riscv-mmu test-riscv-memory-map test-fdt test-elf-loader test-tsc test-acpi test-syscall-frame test-fs-ring test-console-ring test-console-log test-console-switch test-ring-races test-fs-router-pool test-fs-server-async test-fs-power-loss test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-elf-loader fuzz-exofs-mount dev-image run-dev
+.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-virtio-task-queue test-riscv-mmu test-riscv-memory-map test-fdt test-elf-loader test-tsc test-acpi test-syscall-frame test-fs-ring test-console-ring test-console-log test-console-switch test-ring-races test-fs-router-pool test-fs-server-async test-fs-power-loss test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-elf-loader fuzz-exofs-mount dev-image run-dev
 force_cflags:
 
 # Host tests: Linux programs built from the kernel's own sources.
@@ -143,6 +143,12 @@ test-entropy: | $(BUILD)
 # The virtio block driver against a model of the device.
 test-virtio-blk: | $(BUILD)
 	$(call host_test,virtio_blk_test,-fno-pie -no-pie tests/virtio_blk_test.c)
+
+# The kernel's side of a virtio device that a task drives, against a model of the device
+# and of the task's memory.
+test-virtio-task-queue: | $(BUILD)
+	$(call host_test,virtio_task_queue_test,tests/virtio_task_queue_test.c)
+	$(call host_test,virtio_task_queue_syscall_test,$(SYNC_STUBS) tests/virtio_task_queue_syscall_test.c)
 
 # The virtio keyboard driver's device logic, and the virtqueue helper under it, against
 # a model of the device.

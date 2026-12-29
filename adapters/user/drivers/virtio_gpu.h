@@ -1,9 +1,16 @@
 #ifndef _ADAPTERS_USER_DRIVERS_VIRTIO_GPU_H_
 #define _ADAPTERS_USER_DRIVERS_VIRTIO_GPU_H_
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include "font_8x16.h"
 #include "text_cells.h"
-#include "virtio_queue.h"
+#include "device_queue.h"
+#include "virtio/virtio_mmio.h"
+#ifndef VIRTIO_UNIT_TEST
+#include "user/sdk/exo_user.h" /* the calls on the device's queue; a host test brings its own */
+#endif
 
 /* A virtio GPU (VIRTIO 1.2, 5.7) showing a display of text cells: what its driver does
  * with the device, apart from being a task.
@@ -17,8 +24,15 @@
  * its first pixel lies; rows of pixels are a picture's width apart). So the display costs
  * ten frames and not 250, and one changed row costs one row's drawing.
  *
- * One command is with the device at a time, on the control queue: a chain of the request
- * and the answer's header. */
+ * One command is with the device at a time, on the control queue: a request of the
+ * command and room for the answer's header.
+ *
+ * The device's registers and its queue are the kernel's (ports/outbound/device_queue.h):
+ * the driver holds the capability for the queue. A command is built in memory of the
+ * driver's and copied by the kernel as it goes in, so that the device reads what the
+ * kernel has looked at. The one command that tells the device where memory is (attach
+ * backing) names the driver's frames by where they are mapped; the kernel writes their
+ * addresses into its copy, and no address of the driver's choosing reaches the device. */
 
 #define DISPLAY_WIDTH  (TEXT_COLUMNS * FONT_WIDTH)
 #define DISPLAY_HEIGHT (TEXT_ROWS * FONT_HEIGHT)
@@ -54,19 +68,22 @@ struct gpu_transfer_to_host_2d {
 };
 struct gpu_resource_flush { struct gpu_header header; struct gpu_rect rect; uint32_t resource_id, padding; };
 
-/* Where a command and its answer lie among the queue frame's buffers. */
+/* Where a command and its answer lie in the driver's frame for them: both where a
+ * structure of 8-byte alignment may. */
 enum { GPU_REQUEST_OFFSET = 0, GPU_RESPONSE_OFFSET = 256 };
 _Static_assert(sizeof(struct gpu_attach_backing) <= GPU_RESPONSE_OFFSET, "the longest request fits");
-_Static_assert(GPU_RESPONSE_OFFSET + sizeof(struct gpu_header) <= VIRTIO_QUEUE_BUFFER_BYTES, "and its answer");
-VIRTIO_BUFFER_ALIGNED(struct gpu_attach_backing, GPU_REQUEST_OFFSET); /* the request of the strictest alignment */
-VIRTIO_BUFFER_ALIGNED(struct gpu_header, GPU_REQUEST_OFFSET);
-VIRTIO_BUFFER_ALIGNED(struct gpu_header, GPU_RESPONSE_OFFSET);
+_Static_assert(sizeof(struct gpu_attach_backing) <= EXO_QUEUE_COPY_MAX, "and is one the kernel copies");
+_Static_assert(GPU_BAND_FRAMES <= EXO_QUEUE_ADDRESSES_MAX, "with an address for every frame of the backing");
+_Static_assert(GPU_RESPONSE_OFFSET % 8 == 0 && GPU_RESPONSE_OFFSET + sizeof(struct gpu_header) <= 4096,
+               "and its answer is in the same frame");
 
 struct virtio_gpu {
-    struct virtio_queue control;
+    cap_id_t queue;                        /* the capability for the device's control queue */
+    uint8_t *commands;                     /* a frame for a command as it is built, and its answer */
     uint32_t *band;                        /* the backing: one row of text in pixels */
-    uint64_t band_phys[GPU_BAND_FRAMES];   /* where each of its frames is */
     uint16_t *shown;                       /* the cells as they were last drawn */
+    uint32_t pending;                      /* the number of the request that is with the device */
+    uint32_t request_size;                 /* how long the command being built is */
     enum { GPU_CREATE, GPU_ATTACH, GPU_SET_SCANOUT, GPU_DRAWING } stage;
     bool busy;                             /* a command is with the device */
     uint32_t undrawn;                      /* a bit for each row that has never been drawn */
@@ -80,6 +97,7 @@ enum virtio_gpu_step {
     GPU_IDLE,    /* the screen shows the cells: nothing to do until they change */
     GPU_SENT,    /* a command went to the device */
     GPU_WAITING, /* a command is still with it */
+    GPU_UNSENT,  /* the kernel did not take the command: the queue is not to be used further */
 };
 
 enum virtio_gpu_result {
@@ -89,31 +107,29 @@ enum virtio_gpu_result {
     GPU_BROKEN,  /* it handed back something it was never given */
 };
 
-/* Start the GPU behind `registers`: `frame` is for its control queue, `band` (whose
- * frames are at band_phys) for a row of pixels, `shown` for a copy of the cells. Nothing
- * is on the screen yet: virtio_gpu_step() goes on from here. False if the device is not
- * a GPU this driver can drive. */
-static inline bool virtio_gpu_start(struct virtio_gpu *gpu, volatile uint32_t *registers,
-                                    struct virtio_queue_frame *frame, uint64_t frame_phys,
-                                    uint32_t *band, const uint64_t *band_phys, uint16_t *shown) {
-    if (!virtio_device_begin(registers, VIRTIO_DEVICE_GPU)) return false;
-    if (!virtio_queue_setup(&gpu->control, registers, GPU_CONTROL_QUEUE, frame, frame_phys) ||
-        gpu->control.size < 2) {
-        virtio_device_fail(registers);
+/* Start the GPU behind the queue `queue` names: `commands` is a frame for a command and
+ * its answer, `band` (GPU_BAND_FRAMES frames, one after the other) for a row of pixels,
+ * `shown` for a copy of the cells. Nothing is on the screen yet: virtio_gpu_step() goes
+ * on from here. False if the device is not a GPU this driver can drive; it is then left
+ * reset. */
+static inline bool virtio_gpu_start(struct virtio_gpu *gpu, cap_id_t queue, uint8_t *commands,
+                                    uint32_t *band, uint16_t *shown) {
+    int64_t size = sys_queue_begin(queue, VIRTIO_DEVICE_GPU, GPU_CONTROL_QUEUE);
+    if (size <= 0) return false;
+    /* A command and its answer are two buffers. */
+    if (size < 2 || sys_queue_go(queue) != 0) {
+        sys_queue_end(queue);
         return false;
     }
-    uint64_t buffers = frame_phys + offsetof(struct virtio_queue_frame, buffers);
-    frame->desc[0] = (struct virtq_desc){buffers + GPU_REQUEST_OFFSET, 0, DESC_NEXT, 1};
-    frame->desc[1] = (struct virtq_desc){buffers + GPU_RESPONSE_OFFSET, sizeof(struct gpu_header),
-                                         DESC_WRITE, 0};
+    gpu->queue = queue;
+    gpu->commands = commands;
     gpu->band = band;
-    for (uint32_t i = 0; i < GPU_BAND_FRAMES; i++) gpu->band_phys[i] = band_phys[i];
     gpu->shown = shown;
     gpu->stage = GPU_CREATE;
     gpu->busy = false;
+    gpu->pending = gpu->request_size = 0;
     gpu->undrawn = (1U << TEXT_ROWS) - 1;
     gpu->next_row = gpu->unflushed_top = gpu->unflushed_end = gpu->transfers = 0;
-    virtio_device_go(registers);
     return true;
 }
 
@@ -161,12 +177,14 @@ static inline uint32_t gpu_changed_row(struct virtio_gpu *gpu, const volatile ui
     return TEXT_ROWS;
 }
 
-/* A request of `size` bytes and kind `type`, cleared, in the queue frame. */
+/* A request of `size` bytes and kind `type`, cleared, in the driver's frame for it. The
+ * frame is aligned for any command: it is a page. */
 static inline void *gpu_request(struct virtio_gpu *gpu, uint32_t type, uint32_t size) {
-    struct gpu_header *request = virtio_queue_buffer(gpu->control.frame, GPU_REQUEST_OFFSET);
-    for (uint32_t i = 0; i < size; i++) ((uint8_t *)request)[i] = 0;
+    void *place = gpu->commands + GPU_REQUEST_OFFSET;
+    struct gpu_header *request = place;
+    for (uint32_t i = 0; i < size; i++) gpu->commands[GPU_REQUEST_OFFSET + i] = 0;
     request->type = type;
-    gpu->control.frame->desc[0].len = size;
+    gpu->request_size = size;
     return request;
 }
 
@@ -198,10 +216,8 @@ static inline enum virtio_gpu_step virtio_gpu_step(struct virtio_gpu *gpu,
             gpu_request(gpu, GPU_CMD_RESOURCE_ATTACH_BACKING, sizeof(*attach));
         attach->resource_id = GPU_RESOURCE;
         attach->entry_count = GPU_BAND_FRAMES;
-        for (uint32_t i = 0; i < GPU_BAND_FRAMES; i++) {
-            attach->entries[i].address = gpu->band_phys[i];
-            attach->entries[i].length = 4096;
-        }
+        /* Where each frame is, the kernel writes: it is named below by where it is mapped. */
+        for (uint32_t i = 0; i < GPU_BAND_FRAMES; i++) attach->entries[i].length = 4096;
     } else if (gpu->stage == GPU_SET_SCANOUT) {
         struct gpu_set_scanout *scanout = gpu_request(gpu, GPU_CMD_SET_SCANOUT, sizeof(*scanout));
         gpu_rows(&scanout->rect, 0, DISPLAY_HEIGHT);
@@ -236,30 +252,51 @@ static inline enum virtio_gpu_step virtio_gpu_step(struct virtio_gpu *gpu,
         }
     }
     /* An answer the device does not write is not an answer. */
-    struct gpu_header *answer = virtio_queue_buffer(gpu->control.frame, GPU_RESPONSE_OFFSET);
+    void *answer_place = gpu->commands + GPU_RESPONSE_OFFSET;
+    struct gpu_header *answer = answer_place;
     answer->type = 0;
+
+    /* The command, which the kernel copies, and room for the answer, which the device
+     * writes; for attach backing, the frames whose addresses the kernel is to write in. */
+    struct exo_queue_request request;
+    request.buffer_count = 2;
+    request.buffers[0].vaddr = (uint64_t)(uintptr_t)(gpu->commands + GPU_REQUEST_OFFSET);
+    request.buffers[0].length = gpu->request_size;
+    request.buffers[0].flags = EXO_QUEUE_COPIED;
+    request.buffers[1].vaddr = (uint64_t)(uintptr_t)answer;
+    request.buffers[1].length = sizeof(*answer);
+    request.buffers[1].flags = EXO_QUEUE_DEVICE_WRITES;
+    request.address_count = gpu->stage == GPU_ATTACH ? GPU_BAND_FRAMES : 0;
+    for (uint32_t i = 0; i < request.address_count; i++) {
+        request.addresses[i].vaddr = (uint64_t)(uintptr_t)gpu->band + i * 4096U;
+        request.addresses[i].offset = (uint32_t)(offsetof(struct gpu_attach_backing, entries) +
+                                                 i * sizeof(((struct gpu_attach_backing *)0)->entries[0]));
+        request.addresses[i].reserved = 0;
+    }
+    int64_t number = sys_queue_submit(gpu->queue, &request);
+    if (number < 0) return GPU_UNSENT;
+    gpu->pending = (uint32_t)number;
     gpu->busy = true;
-    virtio_queue_offer(&gpu->control, 0);
-    virtio_queue_notify(&gpu->control);
     return GPU_SENT;
 }
 
 /* The device interrupted: see whether the command came back, and how. */
 static inline enum virtio_gpu_result virtio_gpu_interrupt(struct virtio_gpu *gpu) {
-    struct virtq_used_elem done;
+    struct exo_queue_done done;
     enum virtio_gpu_result result = GPU_NOTHING;
-    virtio_acknowledge_interrupt(gpu->control.registers);
-    while (virtio_queue_take(&gpu->control, &done)) {
-        /* The one chain there is, and only while it is with the device. */
-        if (!gpu->busy || done.id != 0) return GPU_BROKEN;
+    for (;;) {
+        int64_t taken = sys_queue_take(gpu->queue, &done);
+        if (taken == 0) return result;
+        /* The one request there is, and only while it is with the device; anything else,
+         * or the kernel's word that the device handed back what it was never given. */
+        if (taken != 1 || !gpu->busy || done.request != gpu->pending) return GPU_BROKEN;
         gpu->busy = false;
-        const volatile struct gpu_header *answer =
-            virtio_queue_buffer(gpu->control.frame, GPU_RESPONSE_OFFSET);
-        if (done.len < sizeof(*answer) || answer->type != GPU_RESP_OK_NODATA) return GPU_REFUSED;
+        const void *answer_place = gpu->commands + GPU_RESPONSE_OFFSET;
+        const volatile struct gpu_header *answer = answer_place;
+        if (done.written < sizeof(*answer) || answer->type != GPU_RESP_OK_NODATA) return GPU_REFUSED;
         if (gpu->stage != GPU_DRAWING) gpu->stage++;
         result = GPU_DONE;
     }
-    return result;
 }
 
 #endif /* !_ADAPTERS_USER_DRIVERS_VIRTIO_GPU_H_ */

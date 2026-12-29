@@ -2,6 +2,9 @@
 #include "init_task.h"
 #include "console_task.h"
 #include "shell_loader.h"
+#ifdef EXO_QUEUE_ATTACK_TEST
+#include "virtio_gpu_driver.h"
+#endif
 #include "user/sdk/exo_user.h"
 #include "exo_config.h"
 
@@ -25,10 +28,11 @@
  *   the time slices and the right to inspect tasks, in that order, which it passes on to
  *   the shell.
  *
- * Then it sleeps, for good. It must not end: the frames it lends to drivers whose devices
- * write into memory are its own, and a device goes on writing until it is reset, whatever
- * becomes of its driver. */
-#define PROBE_VADDR  USER_SCRATCH_VADDR /* where a device's registers are looked at */
+ * Then it sleeps, for good: it has nothing more to do. No device's memory depends on it:
+ * a device that is told where to read and write has its queue in the kernel, which stops
+ * the device when its driver is gone (ports/outbound/device_queue.h). Until 2026-12-29
+ * init lent each such driver a frame of its own for the queue and could never end for
+ * that reason. */
 #define MAX_DEVICES  16
 /* The most capabilities this task holds: what it is handed, its frames, a doorbell on
  * its way from the task that made it to the task that rings it. */
@@ -44,8 +48,9 @@ static __attribute__((noreturn)) void park(void) {
     }
 }
 
-/* Something this task cannot do without failed: say what, and stay. It does not exit,
- * because a frame it has lent would be freed under a device that still writes into it. */
+/* Something this task cannot do without failed: say what, and stay. It does not exit:
+ * what it had set up by then stays as it is, and its line is the last word on why the
+ * machine came no further. */
 static __attribute__((noreturn)) void fatal(const char *why) {
     sys_print(why);
     park();
@@ -91,12 +96,13 @@ static cap_id_t new_frame(void) {
     return frame;
 }
 
-/* A device init has chosen, with its driver and the capability for its registers. */
+/* A device init has chosen, with its driver and the capability the driver reaches the
+ * device through: for its registers, or for its queue where the kernel keeps that. */
 struct chosen {
     bool found;
     struct exo_device device;
     struct init_driver driver;
-    cap_id_t registers;
+    cap_id_t access;
 };
 
 /* A structure is copied byte by byte here: a built-in driver has no memcpy(), and the
@@ -113,18 +119,17 @@ static exo_task_t start(cap_id_t time, void (*entry)(void), const char *name) {
     return task;
 }
 
-/* Start the chosen device's driver and hand it what it drives with, in the order every
- * driver expects: the interrupt line, the registers, the frame it shares with the shell
- * (`shared`, with `rights`), and the frame for its device's memory. */
+/* Start the chosen device's driver and hand it what it drives with: the interrupt line,
+ * the device's registers or its queue, and the frame it shares with the task on its
+ * other side (`shared`, with `rights`). */
 static exo_task_t start_driver(cap_id_t devices, cap_id_t time, const struct chosen *chosen,
                                cap_id_t shared, uint16_t rights) {
     exo_task_t task = start(time, chosen->driver.entry, chosen->driver.name);
     give(task, sys_device_cap(devices, CAP_IRQ, chosen->device.irq_line, CAP_RIGHT_READ | CAP_RIGHT_GRANT),
          CAP_RIGHT_READ);
-    if (chosen->driver.registers) give(task, chosen->registers, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
+    if (chosen->access != EXO_INVALID_CAP)
+        give(task, chosen->access, chosen->driver.queue ? CAP_RIGHT_WRITE : CAP_RIGHT_READ | CAP_RIGHT_WRITE);
     share(task, shared, rights);
-    /* Lent: this task keeps the frame, so it is never anyone else's while the device runs. */
-    if (chosen->driver.device_memory) share(task, new_frame(), CAP_RIGHT_READ | CAP_RIGHT_WRITE);
     return task;
 }
 
@@ -180,12 +185,17 @@ void init_task(void) {
     }
 
     /* 2. The machine's devices: the console's input, a keyboard before a serial port, and
-     *    the display. A device that says itself what it is, is asked. */
+     *    the display. The list says what each device is. */
     struct exo_device list[MAX_DEVICES];
     int64_t count = sys_devices(devices, list, MAX_DEVICES);
     if (count < 0) fatal("[init] FATAL: Could not list the machine's devices.\n");
     struct chosen input, drawn;
     input.found = drawn.found = false;
+#ifdef EXO_QUEUE_ATTACK_TEST
+    /* The test's machine has a second GPU, which no driver gets. */
+    struct exo_device second_gpu;
+    bool second_found = false;
+#endif
     cap_id_t cells_of_adapter = EXO_INVALID_CAP; /* a display that is its adapter's own memory */
     for (int64_t i = 0; i < count; i++) {
         const struct exo_device *device = &list[i];
@@ -197,30 +207,30 @@ void init_task(void) {
         }
         struct chosen candidate;
         candidate.found = true;
-        candidate.registers = EXO_INVALID_CAP;
+        candidate.access = EXO_INVALID_CAP;
         copy(&candidate.device, device, sizeof(*device));
-        bool asked = device->kind == EXO_DEVICE_VIRTIO_MMIO;
-        if (device->registers) {
-            candidate.registers = sys_device_cap(devices, CAP_MMIO, device->registers,
-                                                 CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
-            if (candidate.registers == EXO_INVALID_CAP ||
-                (asked && sys_cap_bind(candidate.registers, PROBE_VADDR, CAP_RIGHT_READ) != 0))
-                fatal("[init] FATAL: Could not look at a device.\n");
-        }
-        bool driven = init_machine_driver(device,
-                                          asked ? exo_registers_at(PROBE_VADDR, device->registers) : 0,
-                                          &candidate.driver);
-        if (asked && sys_cap_unbind(candidate.registers) != 0)
-            fatal("[init] FATAL: Could not let go of a device.\n");
+        bool driven = init_machine_driver(device, &candidate.driver);
         struct chosen *place = candidate.driver.draws ? &drawn : &input;
         bool better = driven && (!place->found ||
                                  (place == &input && serial_port(place->device.kind) &&
                                   !serial_port(device->kind)));
-        if (!better) {
-            if (candidate.registers != EXO_INVALID_CAP) sys_cap_revoke(candidate.registers);
-            continue;
+#ifdef EXO_QUEUE_ATTACK_TEST
+        if (driven && !better && candidate.driver.draws && !second_found) {
+            copy(&second_gpu, device, sizeof(*device));
+            second_found = true;
         }
-        if (place->found && place->registers != EXO_INVALID_CAP) sys_cap_revoke(place->registers);
+#endif
+        if (!better) continue;
+        /* What its driver reaches it through: its queue, where the kernel keeps that, or
+         * the page of its registers. A PC's keyboard has neither: its ports go with its
+         * line. */
+        if (candidate.driver.queue || candidate.driver.registers) {
+            candidate.access = sys_device_cap(devices, candidate.driver.queue ? CAP_DEVICE_QUEUE : CAP_MMIO,
+                                              device->registers,
+                                              CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
+            if (candidate.access == EXO_INVALID_CAP) fatal("[init] FATAL: Could not get hold of a device.\n");
+        }
+        if (place->found && place->access != EXO_INVALID_CAP) sys_cap_revoke(place->access);
         copy(place, &candidate, sizeof(candidate));
     }
     if (!input.found) fatal("[init] FATAL: The machine has no device to type the console on.\n");
@@ -240,6 +250,17 @@ void init_task(void) {
         bell = doorbell_from(start_driver(devices, time, &drawn, cells, CAP_RIGHT_READ));
         say("[init] Display: ", drawn.driver.name);
     }
+
+#ifdef EXO_QUEUE_ATTACK_TEST
+    /* The second GPU's registers are given to nobody, init included; its queue goes to
+     * a task that tries to misuse it. */
+    if (!second_found) fatal("[QUEUE ATTACK TEST] FAIL: the machine has no second GPU\n");
+    if (sys_device_cap(devices, CAP_MMIO, second_gpu.registers, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != EXO_INVALID_CAP)
+        fatal("[QUEUE ATTACK TEST] FAIL: a virtio device's registers were handed out\n");
+    give(start(time, queue_attack_task, "queue_attack"),
+         sys_device_cap(devices, CAP_DEVICE_QUEUE, second_gpu.registers, CAP_RIGHT_WRITE | CAP_RIGHT_GRANT),
+         CAP_RIGHT_WRITE);
+#endif
 
     /* 5. With a display, the console task between the two drivers and the shell. It is
      *    handed, in the order it expects: the input driver's ring, a ring of its own to

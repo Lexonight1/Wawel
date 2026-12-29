@@ -1,8 +1,10 @@
-/* Host test of the virtio GPU driver's device logic against a model of the device: the
+/* Host test of the virtio GPU driver's device logic, on top of the kernel's side of the
+ * device's queue (adapters/virtio/virtio_task_queue.c), against a model of the device: the
  * transport's registers, the control queue, and the picture the device holds and shows.
- * The model checks every command's shape and the order they come in, and does what each
- * asks the way QEMU's device does; the test then compares the screen, pixel by pixel,
- * with its own drawing of the text cells. */
+ * The driver's calls on the queue are answered by the kernel's code itself, so what the
+ * model sees is what a real device would. It checks every command's shape and the order
+ * they come in, and does what each asks the way QEMU's device does; the test then
+ * compares the screen, pixel by pixel, with its own drawing of the text cells. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -10,14 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define VIRTIO_UNIT_TEST
-/* The task's clock: it moves when it is asked whether a time has passed. */
-static uint64_t now_ms;
-static uint64_t exo_deadline_ms(uint32_t ms) { return now_ms + ms; }
-static bool exo_deadline_passed(uint64_t deadline) { return now_ms++ >= deadline; }
-static void sys_yield(void) {}
+#include "virtio_task_queue_under_driver.h"
 #include "../adapters/user/drivers/virtio_gpu.h"
-#include "virtio_transport_model.h"
 
 enum { PIXELS = DISPLAY_WIDTH * DISPLAY_HEIGHT, STRIDE = DISPLAY_WIDTH * 4 };
 enum { GPU_ERROR_UNSPECIFIED = 0x1200 };
@@ -38,10 +34,40 @@ static struct virtio_device {
 static uint32_t picture[PIXELS]; /* the resource: what transfers have brought in */
 static uint32_t screen[PIXELS];  /* what has been flushed */
 
-static struct virtio_queue_frame *frame;
+static uint8_t *commands; /* the driver's frame for a command and its answer */
 static uint32_t *band;
 static uint16_t *shown;
 static uint16_t cells[TEXT_COLUMNS * TEXT_ROWS];
+
+/* The task's memory, as far as the kernel may pin it for the device: the answer's place
+ * in the frame for commands, and the frames of the band, each whole and for the device
+ * to write as well as read. A test can have the kernel refuse. */
+static unsigned answer_pins, band_pins;
+static bool pin_refused;
+cap_id_t exo_cap_pin_dma_frame(exo_task_t owner, uint64_t space, uint64_t vaddr, size_t length,
+                               bool device_writes, uint64_t *phys_addr) {
+    uintptr_t start = (uintptr_t)vaddr, first = (uintptr_t)band;
+    assert(owner == OWNER && space == SPACE && device_writes);
+    if (pin_refused) return EXO_INVALID_CAP;
+    *phys_addr = vaddr;
+    if (start == (uintptr_t)commands + GPU_RESPONSE_OFFSET && length == sizeof(struct gpu_header)) {
+        answer_pins++;
+        return 1;
+    }
+    if (start >= first && start < first + GPU_BAND_BYTES && (start - first) % 4096 == 0 && length == 4096) {
+        band_pins++;
+        return 2;
+    }
+    return EXO_INVALID_CAP;
+}
+bool exo_cap_unpin_dma_range(struct exo_dma_segment *segments, size_t *count) {
+    for (; *count; (*count)--) {
+        unsigned *pins = segments[*count - 1].pin == 1 ? &answer_pins : &band_pins;
+        assert(*pins);
+        (*pins)--;
+    }
+    return true;
+}
 
 static void device_forgets(void) {
     device.seen = 0;
@@ -134,13 +160,14 @@ static void device_answers(void) {
     const struct virtq_desc *desc = device_desc();
     assert(device.holding);
     device.holding = false;
-    /* A chain of two: the request, the driver's to write, and room for the answer's
-     * header, the device's. Both among the queue frame's buffers, apart. */
-    uintptr_t start = (uintptr_t)frame->buffers, end = start + sizeof(frame->buffers);
+    /* A chain of two: the request, which is the kernel's copy of the command and lies
+     * in the kernel's frame, and room for the answer's header, which the device writes
+     * into the driver's own. */
+    uintptr_t start = (uintptr_t)kernel_frame, end = start + 4096;
     assert(desc[0].flags == DESC_NEXT && desc[0].next == 1 && desc[1].flags == DESC_WRITE);
     assert(desc[1].len == sizeof(struct gpu_header));
-    assert(desc[0].addr >= start && desc[0].addr + desc[0].len <= desc[1].addr &&
-           desc[1].addr + desc[1].len <= end && desc[0].addr % 8 == 0 && desc[1].addr % 8 == 0);
+    assert(desc[0].addr >= start && desc[0].addr + desc[0].len <= end && desc[0].addr % 8 == 0);
+    assert(desc[1].addr == (uintptr_t)commands + GPU_RESPONSE_OFFSET && answer_pins == 1);
     struct gpu_header *answer = (struct gpu_header *)(uintptr_t)desc[1].addr;
 
     uint32_t type = device.behavior == REFUSES
@@ -163,6 +190,16 @@ static void device_takes_queue(void) {
 
 #define VIRTIO_TRANSPORT_MODEL_BODY
 #include "virtio_transport_model.h"
+
+/* This driver asks nothing of the device's own registers. */
+uint8_t virtio_test_config_read(volatile uint32_t *registers, uint32_t offset) {
+    (void)registers; (void)offset;
+    abort();
+}
+void virtio_test_config_write(volatile uint32_t *registers, uint32_t offset, uint8_t value) {
+    (void)registers; (void)offset; (void)value;
+    abort();
+}
 
 /* The test's own drawing of the cells, to hold the screen against. */
 static uint32_t expected_pixel(const uint16_t *text, unsigned x, unsigned y) {
@@ -191,13 +228,16 @@ static void assert_screen_shows(const uint16_t *text) {
  * copy of the cells is all zeroes, as the cells are and as a new frame is, so that only
  * the driver's own account of what it has drawn tells it to draw them. */
 static void fresh_device(uint32_t queue_max) {
+    kernel_forgets();
+    answer_pins = band_pins = 0;
+    pin_refused = false;
     memset(&device, 0, sizeof(device));
     device.version = VIRTIO_VERSION;
     device.device_id = VIRTIO_DEVICE_GPU;
     device.features[0] = 0xFFFFFFFF;
     device.features[1] = VIRTIO_F_VERSION_1 | 1U << 1;
     device.queue_max = queue_max;
-    memset(frame, 0xA5, sizeof(*frame));
+    memset(commands, 0xA5, 4096);
     memset(band, 0x5A, GPU_BAND_BYTES);
     memset(shown, 0, sizeof(cells));
     memset(screen, 0x77, sizeof(screen));
@@ -205,9 +245,7 @@ static void fresh_device(uint32_t queue_max) {
 }
 
 static bool start(struct virtio_gpu *gpu) {
-    uint64_t band_phys[GPU_BAND_FRAMES];
-    for (unsigned i = 0; i < GPU_BAND_FRAMES; i++) band_phys[i] = (uintptr_t)band + i * 4096U;
-    return virtio_gpu_start(gpu, &registers_stand_in, frame, (uintptr_t)frame, band, band_phys, shown);
+    return virtio_gpu_start(gpu, QUEUE_CAP, commands, band, shown);
 }
 
 /* Step and take interrupts until the driver has nothing left to do; how many commands
@@ -248,10 +286,11 @@ static void test_start(void) {
     fresh_device(64);
     device.device_id = VIRTIO_DEVICE_INPUT;
     assert(!start(&gpu) && device.resets == 0 && device.status == 0);
-    /* A queue too small for a chain of two, a queue still in use, a device that
-     * refuses the features: told, and not started. */
+    /* A queue too small for a command and its answer: the device is left reset, and the
+     * kernel's frame for the queue is given back. */
     fresh_device(1);
-    assert(!start(&gpu) && (device.status & STATUS_FAILED) && !(device.status & STATUS_DRIVER_OK));
+    assert(!start(&gpu) && device.status == 0 && device.resets == 2 && !kernel_frame);
+    /* A queue still in use, a device that refuses the features: told, and not started. */
     fresh_device(64);
     device.queue_stays_ready = true;
     assert(!start(&gpu) && (device.status & STATUS_FAILED) && !(device.status & STATUS_DRIVER_OK));
@@ -271,6 +310,9 @@ static void test_drawing(void) {
     write_text(24, 75, "exo> ", 0x0F);
     assert(run(&gpu) == 3 + TEXT_ROWS + 1);
     assert(device.created && device.attached && device.scanned_out);
+    /* The frames of the band are the device's to read from now on: pinned, each once.
+     * The answer's place is pinned only while a command is out. */
+    assert(band_pins == GPU_BAND_FRAMES && answer_pins == 0);
     assert(device.transfers == TEXT_ROWS && device.flushes == 1);
     assert(device.last_flush.y == 0 && device.last_flush.height == DISPLAY_HEIGHT &&
            device.last_flush.x == 0 && device.last_flush.width == DISPLAY_WIDTH);
@@ -356,7 +398,7 @@ static void test_held_command(void) {
     /* While a command is with the device nothing else is sent, however the cells change. */
     device.holds = true;
     write_text(2, 0, "first", 0x0F);
-    assert(virtio_gpu_step(&gpu, cells) == GPU_SENT && device.holding);
+    assert(virtio_gpu_step(&gpu, cells) == GPU_SENT && device.holding && answer_pins == 1);
     write_text(2, 0, "FIRST", 0x0F);
     write_text(8, 0, "second", 0x0F);
     unsigned commands = device.commands;
@@ -415,20 +457,36 @@ static void test_device_faults(void) {
     assert(virtio_gpu_step(&gpu, cells) == GPU_SENT);
     device_returns_chain(0, sizeof(struct gpu_header));
     assert(virtio_gpu_interrupt(&gpu) == GPU_BROKEN);
+
+    /* The kernel does not take a command (it will not pin the answer's place): the
+     * driver is told, and no command is counted as being with the device. */
+    gpu = ready_gpu();
+    pin_refused = true;
+    unsigned commands_before = device.commands;
+    assert(virtio_gpu_step(&gpu, cells) == GPU_UNSENT && !gpu.busy && device.commands == commands_before);
+    /* A queue that is gone, the kernel having ended it, is no queue to use. */
+    gpu = ready_gpu();
+    assert(sys_queue_end(QUEUE_CAP) == 0 && !band_pins && !answer_pins && !kernel_frame);
+    assert(virtio_gpu_step(&gpu, cells) == GPU_UNSENT && virtio_gpu_interrupt(&gpu) == GPU_BROKEN);
+    /* The frames of the band cannot be pinned: the picture is never set up. */
+    fresh_device(64);
+    assert(start(&gpu) && virtio_gpu_step(&gpu, cells) == GPU_SENT && virtio_gpu_interrupt(&gpu) == GPU_DONE);
+    pin_refused = true;
+    assert(gpu.stage == GPU_ATTACH && virtio_gpu_step(&gpu, cells) == GPU_UNSENT && !band_pins && !device.attached);
 }
 
 int main(void) {
-    frame = aligned_alloc(4096, sizeof(*frame));
+    commands = aligned_alloc(4096, 4096);
     band = aligned_alloc(4096, GPU_BAND_BYTES);
     shown = aligned_alloc(4096, 4096);
-    assert(frame && band && shown);
+    assert(commands && band && shown);
     test_start();
     test_drawing();
     test_cells_that_keep_changing();
     test_rows_take_turns();
     test_held_command();
     test_device_faults();
-    free(frame);
+    free(commands);
     free(band);
     free(shown);
     puts("virtio GPU driver tests passed");

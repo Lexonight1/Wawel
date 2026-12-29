@@ -29,6 +29,7 @@ enum cap_type {
     CAP_DEVICES,     /* The machine's devices: listing them, and a capability for any of them */
     CAP_TIME_SLICE,  /* One slice of the machine's CPU time: its holder's turn in the scheduler's round */
     CAP_TIME_POOL,   /* The time slices nobody holds: the right to take one */
+    CAP_DEVICE_QUEUE, /* A device's queue, held by the kernel: the right to drive the device through it */
 #ifdef EXO_AHCI_PROBE_TEST
     CAP_PCI_CONFIG,  /* Experimental read-only PCI configuration access */
 #endif

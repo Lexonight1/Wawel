@@ -8,6 +8,7 @@
 #include "sched/sched.h"
 #include "block_cq.h"
 #include "devices.h"
+#include "device_queue.h"
 #include "trace/trace.h"
 /* The architecture's syscall instruction and cycle counter: exo_syscall0() to
  * exo_syscall4(), exo_syscall1_extra(), exo_arch_cycles(). */
@@ -310,9 +311,7 @@ static inline const struct exo_cap_info *exo_own_cap(cap_id_t cap, struct exo_ca
 
 /* Where a device's registers are once the page they are in is bound at `page_vaddr`.
  * `registers` is their physical address, as the device list and the capability for them
- * give it. On most machines a device's registers start a page; on QEMU's ARM machine
- * eight virtio transports share one, and a task that is handed that page for its own
- * device has the others' registers mapped too: it touches only what this returns. */
+ * give it: a device's registers need not start a page. */
 static inline volatile uint32_t *exo_registers_at(uint64_t page_vaddr, uint64_t registers) {
     return (volatile uint32_t *)(uintptr_t)(page_vaddr + registers % ARCH_PAGE_SIZE);
 }
@@ -366,6 +365,44 @@ static inline int64_t sys_devices(cap_id_t devices, struct exo_device *out, size
 static inline cap_id_t sys_device_cap(cap_id_t devices, enum cap_type type, uint64_t resource,
                                       uint16_t rights) {
     return (cap_id_t)exo_syscall4(SYS_DEVICE_CAP, devices, type, resource, rights);
+}
+
+/* A device whose queue the kernel keeps (device_queue.h), for the task that holds the
+ * capability for it: each call answers a count or 0, or an EXO_QUEUE_E... value. Begin
+ * resets the device, which must be of `kind` (its virtio ID), and sets up its queue
+ * number `queue_index`; the answer is the queue's size. */
+static inline int64_t sys_queue_begin(cap_id_t queue, uint32_t kind, uint32_t queue_index) {
+    return (int64_t)exo_syscall3(SYS_QUEUE_BEGIN, queue, kind, queue_index);
+}
+
+/* A byte of the device's own registers, `offset` bytes into them. */
+static inline int64_t sys_queue_config_read(cap_id_t queue, uint32_t offset) {
+    return (int64_t)exo_syscall4(SYS_QUEUE_CONFIG, queue, offset, 0, 0);
+}
+
+static inline int64_t sys_queue_config_write(cap_id_t queue, uint32_t offset, uint8_t value) {
+    return (int64_t)exo_syscall4(SYS_QUEUE_CONFIG, queue, offset, 1, value);
+}
+
+/* The device may use its queue from now on. */
+static inline int64_t sys_queue_go(cap_id_t queue) {
+    return (int64_t)exo_syscall1(SYS_QUEUE_GO, queue);
+}
+
+/* Put a request in: its number, which sys_queue_take() gives back when the device has
+ * handed the request back. */
+static inline int64_t sys_queue_submit(cap_id_t queue, const struct exo_queue_request *request) {
+    return (int64_t)exo_syscall2(SYS_QUEUE_SUBMIT, queue, (uint64_t)(uintptr_t)request);
+}
+
+/* 1 and the oldest request the device has handed back, or 0 if there is none. */
+static inline int64_t sys_queue_take(cap_id_t queue, struct exo_queue_done *done) {
+    return (int64_t)exo_syscall2(SYS_QUEUE_TAKE, queue, (uint64_t)(uintptr_t)done);
+}
+
+/* Reset the device and give back everything its queue held. */
+static inline int64_t sys_queue_end(cap_id_t queue) {
+    return (int64_t)exo_syscall1(SYS_QUEUE_END, queue);
 }
 
 /* For a task of the kernel's built-in user image: start another one at `entry`, a

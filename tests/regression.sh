@@ -133,6 +133,9 @@ rv rv_privacy_4      python3 tests/ipc_sender_qemu.py --privacy --cpus 4
 rv_build -DEXO_TRACE
 rv rv_trace_1        python3 tests/trace_qemu.py --cpus 1
 rv rv_trace_4        python3 tests/trace_qemu.py --cpus 4
+rv_build -DEXO_QUEUE_ATTACK_TEST
+rv rv_queue_attack_1 python3 tests/queue_attack_qemu.py --cpus 1
+rv rv_queue_attack_4 python3 tests/queue_attack_qemu.py --cpus 4
 rv_build -DEXO_CONSOLE_LOG_TEST
 rv rv_console_log_1  python3 tests/console_log_qemu.py --cpus 1
 rv rv_console_log_4  python3 tests/console_log_qemu.py --cpus 4
@@ -246,6 +249,9 @@ arm arm_privacy_4    python3 tests/ipc_sender_qemu.py --privacy --cpus 4
 arm_build -DEXO_TRACE
 arm arm_trace_1      python3 tests/trace_qemu.py --cpus 1
 arm arm_trace_4      python3 tests/trace_qemu.py --cpus 4
+arm_build -DEXO_QUEUE_ATTACK_TEST
+arm arm_queue_attack_1 python3 tests/queue_attack_qemu.py --cpus 1
+arm arm_queue_attack_4 python3 tests/queue_attack_qemu.py --cpus 4
 arm_build -DEXO_CONSOLE_LOG_TEST
 arm arm_console_log_1 python3 tests/console_log_qemu.py --cpus 1
 arm arm_console_log_4 python3 tests/console_log_qemu.py --cpus 4

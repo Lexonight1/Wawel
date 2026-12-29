@@ -339,18 +339,42 @@ static int64_t list_devices(exo_task_t caller, uint64_t space, cap_id_t authorit
     return (int64_t)count;
 }
 
-/* SYS_DEVICE_CAP: a capability of the caller's own for the registers or the interrupt
- * line of a device in the machine's list, and of nothing else: the authority is over the
- * machine's devices, not over its memory. */
+/* Is this a device whose queue the kernel keeps for the task that drives it
+ * (device_queue.h)? Such a device is told addresses to read and write. */
+static bool has_kernel_queue(uint32_t kind) {
+    return kind == EXO_DEVICE_VIRTIO_INPUT || kind == EXO_DEVICE_VIRTIO_GPU;
+}
+
+/* Is `address` in a page that holds the registers of a virtio device, of whatever kind?
+ * Whoever maps such a page can tell the device where to read and write, so no task is
+ * given one: not for the device itself, and not for another device whose registers
+ * happen to lie in the same page. */
+static bool in_virtio_page(uint64_t address) {
+    struct exo_device device;
+    unsigned cursor = 0;
+    while (arch_device_next(&cursor, &device)) {
+        bool virtio = device.kind == EXO_DEVICE_VIRTIO_MMIO || has_kernel_queue(device.kind);
+        if (virtio && device.registers / PAGE_SIZE == address / PAGE_SIZE) return true;
+    }
+    return false;
+}
+
+/* SYS_DEVICE_CAP: a capability of the caller's own for the registers, the interrupt line
+ * or the queue of a device in the machine's list, and of nothing else: the authority is
+ * over the machine's devices, not over its memory. A device's queue is named by where
+ * its registers are, and only a device that has one in the kernel has one to give. The
+ * registers of a virtio device are given to nobody. */
 static cap_id_t device_cap(exo_task_t caller, cap_id_t authority, uint64_t type, uint64_t resource,
                            uint64_t rights) {
     struct exo_device device;
     unsigned cursor = 0;
     if (!holds_devices(caller, authority) || !resource || !rights || (rights & ~(uint64_t)CAP_RIGHT_ALL) ||
-        (type != CAP_MMIO && type != CAP_IRQ)) return EXO_INVALID_CAP;
+        (type != CAP_MMIO && type != CAP_IRQ && type != CAP_DEVICE_QUEUE) ||
+        (type == CAP_MMIO && in_virtio_page(resource))) return EXO_INVALID_CAP;
     while (arch_device_next(&cursor, &device)) {
-        if ((type == CAP_MMIO ? device.registers : (uint64_t)device.irq_line) == resource)
-            return exo_cap_mint(caller, (enum cap_type)type, resource, (uint16_t)rights);
+        if ((type == CAP_IRQ ? (uint64_t)device.irq_line : device.registers) != resource) continue;
+        if (type == CAP_DEVICE_QUEUE && !has_kernel_queue(device.kind)) continue;
+        return exo_cap_mint(caller, (enum cap_type)type, resource, (uint16_t)rights);
     }
     return EXO_INVALID_CAP;
 }

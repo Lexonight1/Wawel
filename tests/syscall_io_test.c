@@ -237,6 +237,9 @@ static const struct exo_device machine[] = {
     {EXO_DEVICE_VIRTIO_MMIO, 7, 0x10007000},
     {EXO_DEVICE_PS2_KEYBOARD, 1, 0},
     {EXO_DEVICE_VGA_TEXT, 0, 0xB8000},
+    {EXO_DEVICE_VIRTIO_INPUT, 12, 0x10009000},
+    {EXO_DEVICE_VIRTIO_GPU, 13, 0x10009200}, /* in the page of the device before it */
+    {EXO_DEVICE_SERIAL_PL011, 14, 0x10009400}, /* a port whose registers lie in a virtio device's page */
 };
 bool arch_device_next(unsigned *cursor, struct exo_device *out) {
     if (*cursor >= sizeof(machine) / sizeof(machine[0])) return false;
@@ -369,8 +372,8 @@ static void test_machine_handed_to_init(void) {
 
     /* The list, to the holder of the right to the machine's devices and to nobody else. */
     memset(list, 0xEE, sizeof(list));
-    assert(list_devices(7, 1, DEVICES_CAP, (uintptr_t)list, 8) == 4);
-    assert(memcmp(list, machine, sizeof(machine)) == 0 && list[4].kind == 0xEEEEEEEE);
+    assert(list_devices(7, 1, DEVICES_CAP, (uintptr_t)list, 8) == 7);
+    assert(memcmp(list, machine, sizeof(machine)) == 0 && list[7].kind == 0xEEEEEEEE);
     assert(list_devices(7, 1, DEVICES_CAP, (uintptr_t)list, 0) == 0);
     memset(list, 0xEE, sizeof(list));
     assert(list_devices(7, 1, DEVICES_CAP, (uintptr_t)list, 2) == 2 && list[2].kind == 0xEEEEEEEE);
@@ -384,19 +387,26 @@ static void test_machine_handed_to_init(void) {
 
     /* A capability for a listed device's registers or line, the caller's, as asked. */
     const uint16_t all = CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT;
-    assert(device_cap(7, DEVICES_CAP, CAP_MMIO, 0x10007000, all) == FIRST_DEVICE_CAP);
-    assert(device_mint.owner == 7 && device_mint.type == CAP_MMIO && device_mint.resource == 0x10007000 &&
+    assert(device_cap(7, DEVICES_CAP, CAP_MMIO, 0x10000000, all) == FIRST_DEVICE_CAP);
+    assert(device_mint.owner == 7 && device_mint.type == CAP_MMIO && device_mint.resource == 0x10000000 &&
            device_mint.rights == all);
     assert(device_cap(7, DEVICES_CAP, CAP_IRQ, 10, CAP_RIGHT_READ) == FIRST_DEVICE_CAP + 1);
     assert(device_mint.type == CAP_IRQ && device_mint.resource == 10 && device_mint.rights == CAP_RIGHT_READ);
     assert(device_cap(7, DEVICES_CAP, CAP_IRQ, 1, CAP_RIGHT_READ) == FIRST_DEVICE_CAP + 2);
     assert(device_cap(7, DEVICES_CAP, CAP_MMIO, 0xB8000, all) == FIRST_DEVICE_CAP + 3);
+    /* A device that is told addresses has its queue in the kernel, and a capability for
+     * that queue: named by where the device's registers are. */
+    assert(device_cap(7, DEVICES_CAP, CAP_DEVICE_QUEUE, 0x10009000, CAP_RIGHT_WRITE) == FIRST_DEVICE_CAP + 4);
+    assert(device_mint.owner == 7 && device_mint.type == CAP_DEVICE_QUEUE && device_mint.resource == 0x10009000 &&
+           device_mint.rights == CAP_RIGHT_WRITE);
+    assert(device_cap(7, DEVICES_CAP, CAP_DEVICE_QUEUE, 0x10009200, all) == FIRST_DEVICE_CAP + 5);
+    assert(device_mint.type == CAP_DEVICE_QUEUE && device_mint.resource == 0x10009200);
 
     /* And for nothing else: memory that is no listed device's, a line that is none's, a
      * line taken for an address or an address for a line, the "none" of a device without
      * registers or without a line, any other kind of capability, no rights or unknown
      * ones, and anyone without the authority. */
-#define REFUSED(...) assert(device_cap(__VA_ARGS__) == EXO_INVALID_CAP && next_device_cap == FIRST_DEVICE_CAP + 4)
+#define REFUSED(...) assert(device_cap(__VA_ARGS__) == EXO_INVALID_CAP && next_device_cap == FIRST_DEVICE_CAP + 6)
     REFUSED(7, DEVICES_CAP, CAP_MMIO, 0x80200000, all);
     REFUSED(7, DEVICES_CAP, CAP_MMIO, 0x10007000 + 0x1000, all);
     REFUSED(7, DEVICES_CAP, CAP_IRQ, 8, CAP_RIGHT_READ);
@@ -407,12 +417,31 @@ static void test_machine_handed_to_init(void) {
     REFUSED(7, DEVICES_CAP, CAP_FRAME, 0x10007000, all);
     REFUSED(7, DEVICES_CAP, CAP_DISK, 10, all);
     REFUSED(7, DEVICES_CAP, CAP_DEVICES, 10, all);
-    REFUSED(7, DEVICES_CAP, CAP_MMIO, 0x10007000, 0);
-    REFUSED(7, DEVICES_CAP, CAP_MMIO, 0x10007000, CAP_RIGHT_ALL + 1);
-    REFUSED(7, DEVICES_CAP, CAP_MMIO, 0x10007000, 1ULL << 16 | CAP_RIGHT_READ);
-    REFUSED(7, IRQ_CAP, CAP_MMIO, 0x10007000, all);
-    REFUSED(7, WEAK_DEVICES_CAP, CAP_MMIO, 0x10007000, all);
-    REFUSED(8, DEVICES_CAP, CAP_MMIO, 0x10007000, all);
+    REFUSED(7, DEVICES_CAP, CAP_MMIO, 0x10000000, 0);
+    REFUSED(7, DEVICES_CAP, CAP_MMIO, 0x10000000, CAP_RIGHT_ALL + 1);
+    REFUSED(7, DEVICES_CAP, CAP_MMIO, 0x10000000, 1ULL << 16 | CAP_RIGHT_READ);
+    REFUSED(7, IRQ_CAP, CAP_MMIO, 0x10000000, all);
+    REFUSED(7, WEAK_DEVICES_CAP, CAP_MMIO, 0x10000000, all);
+    REFUSED(8, DEVICES_CAP, CAP_MMIO, 0x10000000, all);
+    /* The registers of a virtio device are given to nobody: not of one the kernel keeps
+     * a queue for, not of one of a kind the list has no name for, and not those of
+     * another device that lies in a virtio device's page. */
+    REFUSED(7, DEVICES_CAP, CAP_MMIO, 0x10009000, all);
+    REFUSED(7, DEVICES_CAP, CAP_MMIO, 0x10009200, all);
+    REFUSED(7, DEVICES_CAP, CAP_MMIO, 0x10007000, all);
+    REFUSED(7, DEVICES_CAP, CAP_MMIO, 0x10009400, all);
+    /* A queue: only of a device that has one in the kernel. Not of a serial port, a
+     * display's cells, a virtio device of a kind the list has no name for, a device's
+     * line, or an address in a device's page that is not the device's own. */
+    REFUSED(7, DEVICES_CAP, CAP_DEVICE_QUEUE, 0x10000000, all);
+    REFUSED(7, DEVICES_CAP, CAP_DEVICE_QUEUE, 0xB8000, all);
+    REFUSED(7, DEVICES_CAP, CAP_DEVICE_QUEUE, 0x10007000, all);
+    REFUSED(7, DEVICES_CAP, CAP_DEVICE_QUEUE, 12, all);
+    REFUSED(7, DEVICES_CAP, CAP_DEVICE_QUEUE, 0x10009400, all);
+    REFUSED(7, DEVICES_CAP, CAP_DEVICE_QUEUE, 0, all);
+    REFUSED(7, DEVICES_CAP, CAP_DEVICE_QUEUE, 0x10009000, 0);
+    REFUSED(7, WEAK_DEVICES_CAP, CAP_DEVICE_QUEUE, 0x10009000, all);
+    REFUSED(8, DEVICES_CAP, CAP_DEVICE_QUEUE, 0x10009000, all);
 #undef REFUSED
 
     /* A time slice, the caller's own, for the holder of the pool of them and nobody

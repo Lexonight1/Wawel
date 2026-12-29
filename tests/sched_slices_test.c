@@ -35,6 +35,7 @@ void exo_sync_ipc_exit(struct task *task) { (void)task; }
 void exo_sync_ipc_complete(struct task *task, struct trapframe *tf) { (void)task; (void)tf; }
 void exo_notification_task_exit(exo_task_t id) { (void)id; }
 void exo_block_async_task_exit(exo_task_t id) { (void)id; }
+void arch_devices_task_exit(exo_task_t id) { (void)id; }
 void exo_syscall_io_cleanup(exo_task_t id) { (void)id; }
 void exo_syscall_io_finished(struct trapframe *tf, int status) { (void)tf; (void)status; }
 void exo_syscall_io_resume(struct task *task, struct trapframe *tf) { (void)task; (void)tf; }

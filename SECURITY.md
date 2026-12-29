@@ -32,7 +32,7 @@ maintainer and no release schedule; there is no bounty. A report will be read an
 answered, and a confirmed hole fixed in the repository with a test that fails without
 the fix.
 
-Some limits are known, and are not vulnerabilities to report: a built-in driver for a
-virtio device is trusted with all of memory; on the ARM machine such a driver has its
-neighbours' registers mapped beside its own (`README.md` says why); and a test build with
-`-DEXO_TRACE` shows every task's syscalls to whoever may inspect tasks.
+Some limits are known, and are not vulnerabilities to report: the disk's drivers run in
+the kernel, not as tasks; a task can use up the system's capabilities and memory, since
+there is no limit for a task on either; and a test build with `-DEXO_TRACE` shows every
+task's syscalls to whoever may inspect tasks.

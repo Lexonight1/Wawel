@@ -17,25 +17,23 @@ struct init_driver {
     const char *name;
     bool draws;         /* the display's driver; otherwise the console input's */
     bool registers;     /* it is handed the page of its device's registers */
-    bool device_memory; /* its device is given memory to write: a frame that outlives the driver */
+    bool queue;         /* it is handed its device's queue, which the kernel keeps, instead */
 };
 
 /* Fill `driver` in, a field at a time: a built-in driver has no memcpy() to copy a
  * structure with, and the compiler would call one. */
 static inline void init_driver_set(struct init_driver *driver, void (*entry)(void), const char *name,
-                                   bool draws, bool registers, bool device_memory) {
+                                   bool draws, bool registers, bool queue) {
     driver->entry = entry;
     driver->name = name;
     driver->draws = draws;
     driver->registers = registers;
-    driver->device_memory = device_memory;
+    driver->queue = queue;
 }
 
 /* The machine's part of init, one file a kind of machine (init_pc.c, init_virt.c): the
- * built-in driver for `device`, if this machine has one. `registers` is the device's page
- * of registers, mapped to read, for a device that has to be asked what it is; null for
- * any other. */
-bool init_machine_driver(const struct exo_device *device, volatile uint32_t *registers,
-                         struct init_driver *driver);
+ * built-in driver for `device`, if this machine has one. The device list says what a
+ * device is; init maps nothing to find out. */
+bool init_machine_driver(const struct exo_device *device, struct init_driver *driver);
 
 #endif /* !_ADAPTERS_USER_DRIVERS_INIT_TASK_H_ */

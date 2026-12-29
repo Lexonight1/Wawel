@@ -23,7 +23,7 @@ ARCH_KERNEL_DIRS  = adapters/devicetree adapters/virtio
 
 ARCH_TASK_OBJS    = mmu context
 ARCH_MACHINE_OBJS = cpu pl011_console clock tick gic tree_entropy tree_memory_map tree_boot_volume tree_storage \
-                    tree_devices devices trap boot_tasks machine_syscall fdt virtio_blk compiler_support
+                    tree_devices devices trap boot_tasks machine_syscall fdt virtio_blk compiler_support virtio_task_queue virtio_task_queue_syscall
 ARCH_ASM_OBJS     = entry trap_entry
 # The built-in user-mode drivers this machine boots with, from adapters/user/drivers.
 ARCH_DRIVER_OBJS  = init_task init_arm_virt pl011_driver virtio_kbd_driver virtio_gpu_driver shell_loader console_task

@@ -8,6 +8,7 @@
 #include "task_hooks.h"
 #include "smp.h"
 #include "clock.h"
+#include "devices.h"
 
 #define TASK_NO_CPU UINT32_MAX
 
@@ -664,6 +665,7 @@ static void end_task(int slot) {
     tasks[slot].state = TASK_ZOMBIE;
     exo_block_async_task_exit(id);
     exo_notification_task_exit(id);
+    arch_devices_task_exit(id);
 }
 
 uint64_t sched_kill_current(const char *reason) {

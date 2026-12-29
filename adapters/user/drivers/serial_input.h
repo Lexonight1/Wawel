@@ -40,14 +40,19 @@ static inline char serial_from_terminal(uint8_t byte) {
 
 static inline __attribute__((noreturn)) void serial_input_run(const struct serial_receiver *port) {
     cap_id_t irq_cap = EXO_INVALID_CAP, ring_cap = EXO_INVALID_CAP, port_cap = EXO_INVALID_CAP;
+    uint64_t port_phys = 0;
     while (irq_cap == EXO_INVALID_CAP || ring_cap == EXO_INVALID_CAP || port_cap == EXO_INVALID_CAP) {
         struct exo_cap_info own[8];
         cap_id_t cap;
         while ((cap = sys_cap_recv()) == EXO_INVALID_CAP) sys_yield();
-        switch (exo_own_cap_type(cap, own, sizeof(own) / sizeof(own[0]))) {
+        const struct exo_cap_info *info = exo_own_cap(cap, own, sizeof(own) / sizeof(own[0]));
+        switch (info ? (enum cap_type)info->type : CAP_NONE) {
         case CAP_IRQ:   irq_cap = cap; break;
         case CAP_FRAME: ring_cap = cap; break;
-        case CAP_MMIO:  port_cap = cap; break;
+        case CAP_MMIO:
+            port_cap = cap;
+            port_phys = info->resource; /* where the registers are: not always a page's start */
+            break;
         default:
             sys_print(port->unidentified);
             sys_exit(1);
@@ -56,7 +61,7 @@ static inline __attribute__((noreturn)) void serial_input_run(const struct seria
     if (sys_cap_bind(ring_cap, USER_CONSOLE_RING_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0 ||
         sys_cap_bind(port_cap, SERIAL_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0) sys_exit(1);
     struct console_ring *ring = (struct console_ring *)USER_CONSOLE_RING_VADDR;
-    volatile void *registers = (volatile void *)SERIAL_VADDR;
+    volatile void *registers = exo_registers_at(SERIAL_VADDR, port_phys);
 
     /* Sleep until the line fires or the consumer sends something: no polling. */
     cap_id_t irq_bell = sys_mailbox_create_doorbell();

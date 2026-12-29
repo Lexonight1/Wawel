@@ -13,6 +13,7 @@ static const char *cap_type_name(uint32_t type) {
     case CAP_SYNC_REPLY: return "SYNCREP";
     case CAP_TIME_SLICE: return "SLICE  ";
     case CAP_TIME_POOL:  return "SLICES ";
+    case CAP_DEVICE_QUEUE: return "QUEUE  ";
     default:          return "UNKNOWN";
     }
 }

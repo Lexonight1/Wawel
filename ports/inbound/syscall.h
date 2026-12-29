@@ -78,6 +78,19 @@ enum exo_syscall_num {
                               root only. Text of the console log (core/console/console_log.h)
                               from *position on; *position is moved past what was written, and
                               first up to the oldest text still kept or down to the end */
+    /* A device's queue, held by the kernel for the task that drives the device
+     * (ports/outbound/device_queue.h), on a machine that has such devices; any other
+     * answers -1. arg0 is the capability for the queue (CAP_DEVICE_QUEUE, with the right
+     * to write) in each. They answer a count or 0, or an EXO_QUEUE_E... value. */
+    SYS_QUEUE_BEGIN = 56, /* arg1 = the kind of device expected (its virtio ID), arg2 = which of
+                             its queues -> the queue's size. The device is reset first */
+    SYS_QUEUE_CONFIG = 57, /* arg1 = offset in the device's own registers, arg2 = 0 to read, 1 to
+                              write, arg3 = the byte to write -> the byte read, or 0 */
+    SYS_QUEUE_GO = 58, /* the device may use its queue from now on -> 0 */
+    SYS_QUEUE_SUBMIT = 59, /* arg1 = const struct exo_queue_request * -> the request's number */
+    SYS_QUEUE_TAKE = 60, /* arg1 = struct exo_queue_done * -> 1 and a request the device handed
+                            back, or 0 if there is none */
+    SYS_QUEUE_END = 61, /* reset the device and give back what the queue held -> 0 */
 #ifdef EXO_AHCI_PROBE_TEST
     SYS_PCI_CONFIG_READ = 40, /* arg0 = PCI cap, arg1 = BDF, arg2 = aligned offset */
     SYS_AHCI_PROBE_MMIO = 41, /* arg0 = PCI cap, arg1 = BDF -> read-only MMIO cap */
