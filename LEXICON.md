@@ -140,7 +140,7 @@ Shared names for this project. Use these terms in code, commits and discussion.
 | **Doorbell** | `CAP_DOORBELL`: a coalescing wake-up token for a task's mailbox, separate from the mailbox slots. |
 | **Peer-exit bit** | Doorbell-word bit telling a waiter that a peer task exited. |
 | **Core mailbox** | Experimental per-CPU message slot delivered by IPI (`core/smp/mailbox`). Not task IPC. Compiled only with `-DEXO_MAILBOX_TEST`: nothing else uses it yet. |
-| **Name service (ns)** | `ns.elf`: maps service names to task IDs. |
+| **Name service (ns)** | `ns.elf`: maps service names to task IDs, 16 of them. A name is its task's while the task runs; the name of a task that is gone is not handed out and is free for anyone, unless root held it: a name root has held is root's alone to take again, which is how a system service that is started again gets its name back and why no program can take it meanwhile. A task holds two names at most, and the last four free entries are root's. |
 
 ## Storage
 

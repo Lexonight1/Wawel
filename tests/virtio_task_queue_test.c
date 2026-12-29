@@ -15,7 +15,7 @@
 #include <string.h>
 
 #define VIRTIO_UNIT_TEST
-#define VIRTIO_TASK_QUEUE_RESET_US 4ULL /* a wait of four clock readings: the clock ticks when read */
+#define VIRTIO_RESET_US 4ULL /* a wait of four clock readings: the clock ticks when read */
 #include "../adapters/virtio/virtio_task_queue.c"
 #include "virtio_transport_model.h"
 
@@ -175,6 +175,7 @@ static void fresh(uint32_t queue_max) {
     unpin_fails = out_of_memory = false;
     device.version = VIRTIO_VERSION;
     device.device_id = device_kind;
+    device.features[0] = 0xFFFFFFFF;      /* every feature of its own kind, of which none is to be taken */
     device.features[1] = VIRTIO_F_VERSION_1;
     device.queue_max = queue_max;
     device.status = 0xFF; /* whatever it was doing before */

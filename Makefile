@@ -66,7 +66,7 @@ print-user-toolchain:
 $(BUILD):
 	mkdir -p $(BUILD)
 
-.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-cap-account test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-virtio-task-queue test-riscv-mmu test-riscv-memory-map test-fdt test-elf-loader test-tsc test-acpi test-syscall-frame test-fs-ring test-console-ring test-console-log test-console-switch test-ring-races test-fs-router-pool test-fs-server-async test-fs-power-loss test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-sched-family test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-elf-loader fuzz-exofs-mount dev-image run-dev
+.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-cap-account test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-virtio-task-queue test-riscv-mmu test-riscv-memory-map test-fdt test-elf-loader test-tsc test-acpi test-syscall-frame test-fs-ring test-console-ring test-console-log test-console-switch test-ring-races test-fs-router-pool test-fs-server-async test-fs-power-loss test-ns test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-sched-family test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-elf-loader fuzz-exofs-mount dev-image run-dev
 force_cflags:
 
 # Host tests: Linux programs built from the kernel's own sources.
@@ -223,6 +223,9 @@ test-syscall-frame: | $(BUILD)
 
 test-fs-router-pool: | $(BUILD)
 	$(call host_test,fs_router_pool_test,tests/fs_router_pool_test.c)
+
+test-ns: | $(BUILD)
+	$(call host_test,ns_test,tests/ns_test.c)
 
 test-ipc-sender: | $(BUILD)
 	$(call host_test,ipc_sender_test,tests/ipc_sender_test.c ports/inbound/syscall_ipc.c)

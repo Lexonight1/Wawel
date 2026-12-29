@@ -1,5 +1,5 @@
 #include "virtio_task_queue.h"
-#include "virtio_mmio.h"
+#include "virtio_transport.h"
 #include "mm/pmm.h"
 #include "memory_map.h"
 #include "clock.h"
@@ -24,9 +24,6 @@
 #define TASK_QUEUES 4U   /* devices that tasks drive at once */
 #define QUEUE_SIZE  64U  /* descriptors, at most */
 #define COPY_SLOTS  4U   /* copied buffers with the device at once */
-#ifndef VIRTIO_TASK_QUEUE_RESET_US
-#define VIRTIO_TASK_QUEUE_RESET_US 1000000ULL /* what the kernel's disk driver gives a reset */
-#endif
 
 struct queue_frame {
     struct virtq_desc desc[QUEUE_SIZE];
@@ -149,19 +146,6 @@ static struct task_queue *queue_of(exo_task_t owner, uint64_t transport) {
     return 0;
 }
 
-/* Once a device's status reads 0 after a reset it touches no memory it was given
- * (VIRTIO 1.2, 2.4). False if that does not happen in the time allowed. */
-static bool reset(volatile uint32_t *registers) {
-    reg_write(registers, REG_STATUS, 0);
-    uint64_t deadline = exo_clock_deadline_us(VIRTIO_TASK_QUEUE_RESET_US);
-    for (;;) {
-        bool expired = exo_clock_passed(deadline);
-        if (!reg_read(registers, REG_STATUS)) return true;
-        if (expired) return false;
-        arch_cpu_pause();
-    }
-}
-
 static void unpin(struct exo_dma_segment *pins, size_t *count) {
     if (!exo_cap_unpin_dma_range(pins, count))
         kprint("[VIRTIO] A task's device: a pinned frame could not be released.\n");
@@ -181,7 +165,7 @@ static void release(struct task_queue *queue) {
  * go on reading and writing what it was given: all of it stays pinned, for good, and the
  * device is nobody's from then on. */
 static int end(struct task_queue *queue) {
-    if (reset(queue->registers)) {
+    if (virtio_reset(queue->registers)) {
         release(queue);
         return 0;
     }
@@ -207,35 +191,17 @@ int virtio_task_queue_begin(exo_task_t owner, uint64_t transport, uint32_t devic
     volatile uint32_t *registers = arch_phys_ptr(transport);
     if (reg_read(registers, REG_MAGIC) != VIRTIO_MAGIC || reg_read(registers, REG_VERSION) != VIRTIO_VERSION ||
         reg_read(registers, REG_DEVICE_ID) != device_id) return EXO_QUEUE_EINVAL;
-    if (!reset(registers)) return EXO_QUEUE_EIO;
+    if (!virtio_reset(registers)) return EXO_QUEUE_EIO;
 
-    /* The handshake as far as the features (VIRTIO 1.2, 3.1.1, steps 1 to 6). Of what the
-     * device offers only "VIRTIO 1" is accepted: with any feature that changes what an
-     * address means, the checks here would be checks of something else. */
-    reg_write(registers, REG_STATUS, STATUS_ACKNOWLEDGE);
-    reg_write(registers, REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
-    reg_write(registers, REG_DEVICE_FEATURES_SEL, 1);
-    bool version_1 = reg_read(registers, REG_DEVICE_FEATURES) & VIRTIO_F_VERSION_1;
-    reg_write(registers, REG_DRIVER_FEATURES_SEL, 0);
-    reg_write(registers, REG_DRIVER_FEATURES, 0);
-    reg_write(registers, REG_DRIVER_FEATURES_SEL, 1);
-    reg_write(registers, REG_DRIVER_FEATURES, VIRTIO_F_VERSION_1);
-    reg_write(registers, REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK);
-    bool accepted = version_1 && (reg_read(registers, REG_STATUS) & STATUS_FEATURES_OK);
-
-    /* The queue: the largest size the device takes, up to QUEUE_SIZE, and not one the
-     * device says is in use. Its frame is the kernel's. */
-    uint32_t size = QUEUE_SIZE;
-    bool usable = false;
-    if (accepted) {
-        reg_write(registers, REG_QUEUE_SEL, queue_index);
-        uint32_t size_max = reg_read(registers, REG_QUEUE_NUM_MAX);
-        while (size > size_max) size /= 2;
-        usable = size && !reg_read(registers, REG_QUEUE_READY);
-    }
+    /* The handshake as far as the features, with none of the device's own taken, and the
+     * queue: the largest size the device takes, up to QUEUE_SIZE, and not one the device
+     * says is in use. Its frame is the kernel's. */
+    uint32_t none;
+    uint32_t size = virtio_begin(registers, 0, &none) ? virtio_queue_size(registers, queue_index, QUEUE_SIZE) : 0;
+    bool usable = size != 0;
     uint64_t frame_phys = usable ? pmm_alloc_frame() : 0;
     if (!frame_phys) {
-        reg_write(registers, REG_STATUS, reg_read(registers, REG_STATUS) | STATUS_FAILED);
+        virtio_give_up(registers);
         return usable ? EXO_QUEUE_EAGAIN : EXO_QUEUE_EINVAL;
     }
 
@@ -248,11 +214,9 @@ int virtio_task_queue_begin(exo_task_t owner, uint64_t transport, uint32_t devic
         .free_descriptors = size == 64 ? ~0ULL : (1ULL << size) - 1,
         .free_copies = (1U << COPY_SLOTS) - 1,
     };
-    reg_write(registers, REG_QUEUE_NUM, size);
-    reg_write64(registers, REG_QUEUE_DESC, frame_phys + offsetof(struct queue_frame, desc));
-    reg_write64(registers, REG_QUEUE_DRIVER, frame_phys + offsetof(struct queue_frame, avail));
-    reg_write64(registers, REG_QUEUE_DEVICE, frame_phys + offsetof(struct queue_frame, used));
-    reg_write(registers, REG_QUEUE_READY, 1);
+    virtio_queue_place(registers, size, frame_phys + offsetof(struct queue_frame, desc),
+                       frame_phys + offsetof(struct queue_frame, avail),
+                       frame_phys + offsetof(struct queue_frame, used));
     return (int)size;
 }
 
@@ -267,8 +231,7 @@ int virtio_task_queue_config(exo_task_t owner, uint64_t transport, uint32_t offs
 int virtio_task_queue_go(exo_task_t owner, uint64_t transport) {
     struct task_queue *queue = queue_of(owner, transport);
     if (!queue || queue->going) return EXO_QUEUE_EINVAL;
-    reg_write(queue->registers, REG_STATUS,
-              STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK);
+    virtio_go(queue->registers);
     queue->going = true;
     /* Requests put in before this are the device's to look at now. */
     if (queue->frame->avail.idx) reg_write(queue->registers, REG_QUEUE_NOTIFY, queue->index);
@@ -385,9 +348,7 @@ int virtio_task_queue_submit(exo_task_t owner, uint64_t space, uint64_t transpor
     }
     entry->descriptor_count = (uint8_t)request->buffer_count;
     queue->free_descriptors = free_descriptors;
-    queue->frame->avail.ring[queue->frame->avail.idx % queue->size] = descriptors[0];
-    /* The device reads the ring entry only after it sees the index move. */
-    __atomic_store_n(&queue->frame->avail.idx, (uint16_t)(queue->frame->avail.idx + 1), __ATOMIC_RELEASE);
+    virtq_offer(queue->frame->avail.ring, &queue->frame->avail.idx, queue->size, descriptors[0]);
     if (queue->going) reg_write(queue->registers, REG_QUEUE_NOTIFY, queue->index);
     return descriptors[0];
 }
@@ -398,8 +359,9 @@ int virtio_task_queue_take(exo_task_t owner, uint64_t transport, struct exo_queu
     /* Before the used ring is read, so that a request handed back afterwards raises the
      * interrupt again. */
     virtio_acknowledge_interrupt(queue->registers);
-    if (__atomic_load_n(&queue->frame->used.idx, __ATOMIC_ACQUIRE) == queue->last_used) return 0;
-    struct virtq_used_elem element = queue->frame->used.ring[queue->last_used++ % queue->size];
+    struct virtq_used_elem element;
+    if (!virtq_handed_back(queue->frame->used.ring, &queue->frame->used.idx, queue->size,
+                           &queue->last_used, &element)) return 0;
     /* The device's word: a number that is no request's with it is a device gone wrong. */
     if (element.id >= queue->size || !queue->requests[element.id].descriptor_count) return EXO_QUEUE_EIO;
 

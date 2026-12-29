@@ -235,7 +235,7 @@ static void test_start(void) {
      * kernel's, and ends by its clock. */
     uint64_t before = clock_readings;
     assert(!start(&kbd) && device.status == STATUS_DRIVER_OK && device.resets == 1);
-    assert(clock_readings - before > VIRTIO_TASK_QUEUE_RESET_US && clock_readings - before < 4 * VIRTIO_TASK_QUEUE_RESET_US);
+    assert(clock_readings - before > VIRTIO_RESET_US && clock_readings - before < 4 * VIRTIO_RESET_US);
 }
 
 static void test_typing(void) {

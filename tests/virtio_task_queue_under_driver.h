@@ -10,7 +10,7 @@
 #define VIRTIO_TASK_QUEUE_UNDER_DRIVER_H
 
 #define VIRTIO_UNIT_TEST
-#define VIRTIO_TASK_QUEUE_RESET_US 4ULL /* a wait of four clock readings: the clock ticks when read */
+#define VIRTIO_RESET_US 4ULL /* a wait of four clock readings: the clock ticks when read */
 #include "../adapters/virtio/virtio_task_queue.c"
 #include "virtio_transport_model.h"
 

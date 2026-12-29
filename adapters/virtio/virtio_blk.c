@@ -1,5 +1,5 @@
 #include "virtio_blk.h"
-#include "virtio_mmio.h"
+#include "virtio_transport.h"
 #include "clock.h"
 #include "console.h"
 #include "exo_config.h"
@@ -27,9 +27,6 @@ _Static_assert(MIN_QUEUE_SIZE - 2 * SLOTS_IN(MIN_QUEUE_SIZE) >= BLOCK_IRQ_MAX_SE
 #ifndef VIRTIO_BLK_TIMEOUT_US
 #define VIRTIO_BLK_TIMEOUT_US 30000000ULL /* what every other polled disk wait is given */
 #endif
-#ifndef VIRTIO_BLK_RESET_TIMEOUT_US
-#define VIRTIO_BLK_RESET_TIMEOUT_US 1000000ULL /* what the PC's AHCI engine gets to stop */
-#endif
 /* The same 30 s for a request waited for by interrupt, counted by the tick as the PC's
  * AHCI_TIMEOUT_TICKS is. */
 #define VIRTIO_BLK_TIMEOUT_TICKS 3000U
@@ -52,19 +49,6 @@ struct virtio_blk_queue {
 };
 _Static_assert(sizeof(struct virtio_blk_queue) <= QUEUE_FRAMES * ARCH_PAGE_SIZE,
                "the queue fits its frames");
-
-/* Reset the device. Once its status reads 0 it no longer touches the queue or any buffer
- * it was given (2.4.1, 2.4.2). False if that does not happen within the time allowed. */
-static bool reset_device(volatile uint32_t *registers) {
-    reg_write(registers, REG_STATUS, 0);
-    uint64_t deadline = exo_clock_deadline_us(VIRTIO_BLK_RESET_TIMEOUT_US);
-    for (;;) {
-        bool expired = exo_clock_passed(deadline);
-        if (!reg_read(registers, REG_STATUS)) return true;
-        if (expired) return false;
-        arch_cpu_pause();
-    }
-}
 
 static void acknowledge_interrupt(struct virtio_blk *dev) {
     virtio_acknowledge_interrupt(dev->registers);
@@ -103,18 +87,14 @@ static void issue(struct virtio_blk *dev, uint32_t slot, uint32_t type, uint64_t
     state->expected = (type == BLK_T_IN ? bytes : 0) + 1;
     dev->busy_mask |= 1U << slot;
 
-    queue->avail.ring[queue->avail.idx % dev->queue_size] = (uint16_t)slot;
-    /* The device reads the ring entry only after it sees the index move. */
-    __atomic_store_n(&queue->avail.idx, (uint16_t)(queue->avail.idx + 1), __ATOMIC_RELEASE);
+    virtq_offer(queue->avail.ring, &queue->avail.idx, dev->queue_size, (uint16_t)slot);
     reg_write(dev->registers, REG_QUEUE_NOTIFY, 0);
 }
 
 /* The next chain the device has handed back, if there is one. */
 static bool next_used(struct virtio_blk *dev, struct virtq_used_elem *done) {
-    struct virtio_blk_queue *queue = dev->queue;
-    if (__atomic_load_n(&queue->used.idx, __ATOMIC_ACQUIRE) == dev->last_used) return false;
-    *done = queue->used.ring[dev->last_used++ % dev->queue_size];
-    return true;
+    return virtq_handed_back(dev->queue->used.ring, &dev->queue->used.idx, dev->queue_size,
+                             &dev->last_used, done);
 }
 
 /* Slot `slot`'s chain is back, the device having written `written` bytes into it: its
@@ -159,7 +139,7 @@ static void fail_outstanding(struct virtio_blk *dev) {
  * the requests that were waiting never reached it and fail now. */
 static void device_failure(struct virtio_blk *dev) {
     dev->failed = true;
-    dev->stopped = reset_device(dev->registers);
+    dev->stopped = virtio_reset(dev->registers);
     kprint(dev->stopped ? "[VIRTIO] Disk failed and was reset.\n"
                         : "[VIRTIO] Disk failed and did not reset; its requests' buffers are retained.\n");
     if (dev->stopped) fail_outstanding(dev);
@@ -363,7 +343,7 @@ static bool virtio_blk_irq_busy(void *ctx) {
 
 /* The device's side of the handshake failed: tell it so, as the specification asks. */
 static enum virtio_blk_probe give_up(volatile uint32_t *registers) {
-    reg_write(registers, REG_STATUS, reg_read(registers, REG_STATUS) | STATUS_FAILED);
+    virtio_give_up(registers);
     return VIRTIO_BLK_UNUSABLE;
 }
 
@@ -373,45 +353,29 @@ enum virtio_blk_probe virtio_blk_probe(struct virtio_blk *dev, volatile uint32_t
     /* A disk behind the legacy transport: a different queue layout, not driven here. */
     if (reg_read(registers, REG_VERSION) != VIRTIO_VERSION) return VIRTIO_BLK_UNUSABLE;
 
-    /* Device initialization, in the order of VIRTIO 1.2, 3.1.1. */
-    if (!reset_device(registers)) return VIRTIO_BLK_UNUSABLE;
-    reg_write(registers, REG_STATUS, STATUS_ACKNOWLEDGE);
-    reg_write(registers, REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
+    /* Initialization as far as the features. Taken of the disk's own: that it is
+     * read-only, as it is, and its cache flush. Nothing else is used. */
+    uint32_t taken;
+    if (!virtio_reset(registers)) return VIRTIO_BLK_UNUSABLE;
+    if (!virtio_begin(registers, BLK_F_RO | BLK_F_FLUSH, &taken)) return give_up(registers);
 
-    reg_write(registers, REG_DEVICE_FEATURES_SEL, 0);
-    uint32_t offered = reg_read(registers, REG_DEVICE_FEATURES);
-    reg_write(registers, REG_DEVICE_FEATURES_SEL, 1);
-    if (!(reg_read(registers, REG_DEVICE_FEATURES) & VIRTIO_F_VERSION_1)) return give_up(registers);
-    /* Accepted: a read-only disk as it is, and its cache flush. Nothing else is used. */
-    reg_write(registers, REG_DRIVER_FEATURES_SEL, 0);
-    reg_write(registers, REG_DRIVER_FEATURES, offered & (BLK_F_RO | BLK_F_FLUSH));
-    reg_write(registers, REG_DRIVER_FEATURES_SEL, 1);
-    reg_write(registers, REG_DRIVER_FEATURES, VIRTIO_F_VERSION_1);
-    reg_write(registers, REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK);
-    if (!(reg_read(registers, REG_STATUS) & STATUS_FEATURES_OK)) return give_up(registers);
-
-    /* The largest queue the device takes, up to ours; a queue's size is a power of two. */
-    reg_write(registers, REG_QUEUE_SEL, 0);
-    uint32_t queue_max = reg_read(registers, REG_QUEUE_NUM_MAX), queue_size = QUEUE_SIZE;
-    while (queue_size > queue_max) queue_size /= 2;
-    if (reg_read(registers, REG_QUEUE_READY) || queue_size < MIN_QUEUE_SIZE) return give_up(registers);
+    /* The largest queue the device takes, up to ours. */
+    uint32_t queue_size = virtio_queue_size(registers, 0, QUEUE_SIZE);
+    if (queue_size < MIN_QUEUE_SIZE) return give_up(registers);
     uint64_t frames = pmm_alloc_contiguous(QUEUE_FRAMES);
     if (!frames) return give_up(registers);
     struct virtio_blk_queue *queue = arch_phys_ptr(frames);
     for (size_t i = 0; i < QUEUE_FRAMES * ARCH_PAGE_SIZE; i++) ((volatile uint8_t *)queue)[i] = 0;
-    reg_write(registers, REG_QUEUE_NUM, queue_size);
-    reg_write64(registers, REG_QUEUE_DESC, frames + offsetof(struct virtio_blk_queue, desc));
-    reg_write64(registers, REG_QUEUE_DRIVER, frames + offsetof(struct virtio_blk_queue, avail));
-    reg_write64(registers, REG_QUEUE_DEVICE, frames + offsetof(struct virtio_blk_queue, used));
-    reg_write(registers, REG_QUEUE_READY, 1);
-    reg_write(registers, REG_STATUS,
-              STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK);
+    virtio_queue_place(registers, queue_size, frames + offsetof(struct virtio_blk_queue, desc),
+                       frames + offsetof(struct virtio_blk_queue, avail),
+                       frames + offsetof(struct virtio_blk_queue, used));
+    virtio_go(registers);
 
     uint64_t sectors = reg_read(registers, REG_CONFIG_CAPACITY) |
                        (uint64_t)reg_read(registers, REG_CONFIG_CAPACITY + 4) << 32;
     if (!sectors || (reg_read(registers, REG_STATUS) & (STATUS_NEEDS_RESET | STATUS_FAILED))) {
         /* Reset: the device lets go of the queue's frames. One that does not keeps them. */
-        if (reset_device(registers))
+        if (virtio_reset(registers))
             for (uint32_t i = 0; i < QUEUE_FRAMES; i++) pmm_free_frame(frames + i * ARCH_PAGE_SIZE);
         return VIRTIO_BLK_UNUSABLE;
     }
@@ -428,7 +392,7 @@ enum virtio_blk_probe virtio_blk_probe(struct virtio_blk *dev, volatile uint32_t
     dev->queue_phys = frames;
     dev->queue_size = (uint16_t)queue_size;
     dev->slot_count = (uint16_t)SLOTS_IN(queue_size);
-    dev->flush = offered & BLK_F_FLUSH;
+    dev->flush = taken & BLK_F_FLUSH;
     for (uint32_t slot = 0; slot < dev->slot_count; slot++) {
         queue->desc[slot] = (struct virtq_desc){
             frames + offsetof(struct virtio_blk_queue, header) + slot * sizeof(queue->header[0]),

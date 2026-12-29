@@ -10,7 +10,7 @@
 #define VIRTIO_UNIT_TEST
 /* Waits of four clock readings: the clock below ticks when read. */
 #define VIRTIO_BLK_TIMEOUT_US 4ULL
-#define VIRTIO_BLK_RESET_TIMEOUT_US 4ULL
+#define VIRTIO_RESET_US 4ULL
 #include "../adapters/virtio/virtio_blk.c"
 
 enum { DISK_SECTORS = EXOFS_END_LBA + 16 };
