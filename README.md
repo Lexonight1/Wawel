@@ -27,7 +27,7 @@ Type `help` at the `exo>` prompt. On a machine with a display, F11 shows the sig
 
 Wawel is source-available for noncommercial use, not open source: see [Licence](#licence). It runs under QEMU only and is not in production use. Bug reports are welcome; patches are not accepted for now ([CONTRIBUTING.md](CONTRIBUTING.md)), and a security hole is reported privately ([SECURITY.md](SECURITY.md)).
 
-The rest of this file is reference: how the source is laid out, the design's main points, the memory and disk layout, the system calls, the ports, the shell's commands and the AHCI driver.
+The rest of this file is reference: how the source is laid out, the design's main points, the memory and disk layout, the system calls, the ports, the shell's commands and the AHCI driver. The rules the code is built to, each with its reason, its date and the test that holds it, and what is known not to work yet, are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ---
 
