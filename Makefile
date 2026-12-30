@@ -66,7 +66,7 @@ print-user-toolchain:
 $(BUILD):
 	mkdir -p $(BUILD)
 
-.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-cap-account test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-virtio-task-queue test-riscv-mmu test-riscv-memory-map test-fdt test-elf-loader test-tsc test-acpi test-syscall-frame test-fs-ring test-console-ring test-console-log test-console-switch test-ring-races test-fs-router-pool test-fs-server-async test-fs-power-loss test-ns test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-sched-family test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-elf-loader fuzz-exofs-mount dev-image run-dev
+.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-cap-account test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-virtio-task-queue test-riscv-mmu test-riscv-memory-map test-fdt test-elf-loader test-tsc test-acpi test-syscall-frame test-fs-ring test-console-ring test-console-log test-console-text test-console-switch test-ring-races test-fs-router-pool test-fs-server-async test-fs-power-loss test-pbkdf2 test-sign-in test-ns test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-sched-family test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-elf-loader fuzz-exofs-mount dev-image run-dev
 force_cflags:
 
 # Host tests: Linux programs built from the kernel's own sources.
@@ -224,6 +224,15 @@ test-syscall-frame: | $(BUILD)
 test-fs-router-pool: | $(BUILD)
 	$(call host_test,fs_router_pool_test,tests/fs_router_pool_test.c)
 
+test-pbkdf2: | $(BUILD)
+	$(call host_test,pbkdf2_test,-O2 tests/pbkdf2_test.c)
+
+# The two images are the image tool's own: what it writes is what the test reads.
+test-sign-in: | $(BUILD)
+	python3 tools/mkfs_exo.py --root-password wawel --root-salt 000102030405060708090a0b0c0d0e0f $(BUILD)/sign_in_account.img ports/outbound/exo_config.h adapters/user/readme.txt > /dev/null
+	python3 tools/mkfs_exo.py $(BUILD)/sign_in_none.img ports/outbound/exo_config.h adapters/user/readme.txt > /dev/null
+	$(call host_test,sign_in_test,-O2 tests/sign_in_test.c,$(BUILD)/sign_in_account.img $(BUILD)/sign_in_none.img)
+
 test-ns: | $(BUILD)
 	$(call host_test,ns_test,tests/ns_test.c)
 
@@ -245,6 +254,9 @@ test-trace: | $(BUILD)
 
 test-console-log: | $(BUILD)
 	$(call host_test,console_log_test,tests/console_log_test.c)
+
+test-console-text: | $(BUILD)
+	$(call host_test,console_text_test,tests/console_text_test.c)
 
 test-console-switch: | $(BUILD)
 	$(call host_test,console_switch_test,tests/console_switch_test.c)
@@ -408,11 +420,16 @@ $(BUILD)/user_%.o: adapters/user/apps/%.c | $(BUILD)
 $(BUILD)/%.elf: $(BUILD)/user_%.o $(ARCH_USER_LIBS) adapters/user/user.ld
 	$(LD) -s --gc-sections -z noexecstack -T adapters/user/user.ld $< $(ARCH_USER_LIBS) -o $@
 
+# The password of the image's operator account, which the sign-in console (F11) asks for.
+# This one is for images that are tried out; an image of your own is built with another:
+# make ROOT_PASSWORD='...'. The image holds what the password is checked against, not it.
+ROOT_PASSWORD ?= wawel
+
 $(BUILD)/fs.img: tools/mkfs_exo.py ports/outbound/exo_config.h adapters/user/readme.txt $(USER_ELFS)
-	python3 tools/mkfs_exo.py --volume-id random $@ ports/outbound/exo_config.h adapters/user/readme.txt $(USER_ELFS)
+	python3 tools/mkfs_exo.py --volume-id random --root-password '$(ROOT_PASSWORD)' $@ ports/outbound/exo_config.h adapters/user/readme.txt $(USER_ELFS)
 
 $(BUILD)/fs-sharded.img: tools/mkfs_exo.py ports/outbound/exo_config.h adapters/user/readme.txt $(USER_ELFS)
-	python3 tools/mkfs_exo.py --volume-id random --shards 2 $@ ports/outbound/exo_config.h adapters/user/readme.txt $(USER_ELFS)
+	python3 tools/mkfs_exo.py --volume-id random --root-password '$(ROOT_PASSWORD)' --shards 2 $@ ports/outbound/exo_config.h adapters/user/readme.txt $(USER_ELFS)
 
 $(BUILD)/sharded-os.img: $(ARCH_BOOT_PARTS) $(BUILD)/kernel.bin $(BUILD)/shell_disk.bin $(BUILD)/fs-sharded.img $(ARCH_IMAGE_TOOL)
 	$(call arch_boot_image,$@,$(BUILD)/fs-sharded.img)
@@ -427,7 +444,7 @@ dev-os.img: | $(ARCH_BOOT_PARTS) $(BUILD)/kernel.bin $(BUILD)/shell_disk.bin $(U
 	@set -eu; \
 	tmp=$$(mktemp -d ./.dev-image.XXXXXX); \
 	trap 'rm -f "$$tmp/fs.img" "$$tmp/os.img"; rmdir "$$tmp"' EXIT; \
-	python3 tools/mkfs_exo.py --volume-id random "$$tmp/fs.img" ports/outbound/exo_config.h adapters/user/readme.txt $(USER_ELFS); \
+	python3 tools/mkfs_exo.py --volume-id random --root-password '$(ROOT_PASSWORD)' "$$tmp/fs.img" ports/outbound/exo_config.h adapters/user/readme.txt $(USER_ELFS); \
 	$(call arch_boot_image,"$$tmp/os.img","$$tmp/fs.img"); \
 	ln "$$tmp/os.img" $@; \
 	echo "Created $@ with a fresh filesystem."

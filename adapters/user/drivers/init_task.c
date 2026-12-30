@@ -6,6 +6,7 @@
 #include "virtio_gpu_driver.h"
 #endif
 #include "user/sdk/exo_user.h"
+#include "user/sdk/exo_account.h"
 #include "exo_config.h"
 
 /* The first task. The kernel starts it alone, with one time slice to run on, and hands it
@@ -98,6 +99,30 @@ static cap_id_t own_copy(cap_id_t frame) {
 static cap_id_t new_frame(void) {
     cap_id_t frame = sys_cap_mint_frame(CAP_RIGHT_ALL);
     if (frame == EXO_INVALID_CAP) fatal("[init] FATAL: Out of memory.\n");
+    return frame;
+}
+
+/* The operator's account, in a frame for the task that signs in: read out of the
+ * filesystem's superblock, which is at one place on every disk of this system, while the
+ * disk is still this task's. It needs no filesystem server. A disk that cannot be read
+ * or has no account gives an empty one, with which nobody signs in. The sector itself
+ * is cleared out of the frame again: only the account is handed on. */
+#define ACCOUNT_VADDR USER_SCRATCH_VADDR
+#define ACCOUNT_SECTOR_AT 2048U
+static cap_id_t account_frame(cap_id_t disk) {
+    cap_id_t frame = new_frame();
+    if (sys_cap_bind(frame, ACCOUNT_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0)
+        fatal("[init] FATAL: Could not map a frame for the account.\n");
+    struct exo_account *account = (struct exo_account *)ACCOUNT_VADDR;
+    struct exofs_superblock *sector = (struct exofs_superblock *)(ACCOUNT_VADDR + ACCOUNT_SECTOR_AT);
+    /* A frame is all zero when it is made, which is the empty account. */
+    bool read = sys_disk_read(disk, EXOFS_BASE_LBA, 1, sector) == 0;
+    if (read) exo_account_from_superblock(sector, account);
+    for (unsigned i = 0; i < SECTOR_SIZE; i++) ((volatile uint8_t *)sector)[i] = 0;
+    bool present = exo_account_present(account);
+    if (sys_cap_unbind(frame) != 0) fatal("[init] FATAL: Could not unmap the account's frame.\n");
+    say("[init] Sign-in: ", present ? "the disk's account" :
+                            read ? "no account on this disk" : "the disk's superblock could not be read");
     return frame;
 }
 
@@ -271,7 +296,8 @@ void init_task(void) {
 #endif
 
     /* 5. With a display, the console task between the two drivers and the shell. It is
-     *    handed, in the order it expects: the input driver's ring, a ring of its own to
+     *    handed, in the order it expects: the operator's account, read from the disk here
+     *    and now; the input driver's ring, a ring of its own to
      *    fill for the shell, a frame of cells the shell is to write, the display (the
      *    adapter's memory, or the driver's cells and then its doorbell), and last its
      *    own right to inspect tasks, to read only, with which it may read the console
@@ -288,6 +314,7 @@ void init_task(void) {
     if (cells_of_adapter != EXO_INVALID_CAP || cells != EXO_INVALID_CAP) {
         exo_task_t console = start(time, console_task, "console", EXO_BUILTIN_CAPS);
         cap_id_t typed = new_frame(), written = new_frame();
+        give(console, account_frame(disk), CAP_RIGHT_READ);
         share(console, ring, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
         share(console, typed, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
         share(console, written, CAP_RIGHT_READ);

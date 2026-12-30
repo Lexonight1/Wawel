@@ -113,13 +113,19 @@ static void test_spawn_loads_a_kernel_copy(void) {
     assert(loads == 1 && image_freed == 2);
 }
 
-/* What the console was given, for the SYS_PRINT and SYS_WRITE tests. */
+/* What the console was given, for the SYS_PRINT and SYS_WRITE tests. A task's text goes
+ * to the console as a task's, never as the kernel's own. */
 static char printed[600];
 static size_t printed_len;
-void kprint_n(const char *text, size_t len) {
+static bool printed_as_kernel;
+void kprint_task_n(const char *text, size_t len) {
     assert(printed_len + len <= sizeof(printed));
     memcpy(printed + printed_len, text, len);
     printed_len += len;
+}
+void kprint_n(const char *text, size_t len) {
+    (void)text; (void)len;
+    printed_as_kernel = true;
 }
 
 static void test_print_user(void) {
@@ -143,6 +149,7 @@ static void test_print_user(void) {
     text[70] = '\0';
     print_user((uintptr_t)text, 150, true);
     assert(printed_len == 70 && memcmp(printed, text, 70) == 0);
+    assert(!printed_as_kernel);
 }
 int block_submit_irq(struct block_irq_req *req) {
     submitted = req;

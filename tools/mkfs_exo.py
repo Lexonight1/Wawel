@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import hashlib
 import os
 import re
 import struct
@@ -14,6 +15,19 @@ TABLE_COPIES = 2
 TABLE_MAGIC = b"EXOTBL03"
 VOLUME_ID_OFFSET = 72  # struct exofs_superblock.volume_id (core/exofs/exofs.h)
 VOLUME_ID_SIZE = 16
+# The operator's account (struct exofs_superblock.account_..., adapters/user/sdk/exo_account.h):
+# 16 bytes of salt, the iterations, and PBKDF2-HMAC-SHA-256 of the password with them.
+ACCOUNT_OFFSET = 88
+ACCOUNT_SALT_SIZE = 16
+ACCOUNT_MIN_ITERATIONS = 10000
+ACCOUNT_MAX_ITERATIONS = 1000000
+
+
+def account_bytes(password, salt, iterations):
+    """The 52 bytes of an account, as they lie in the superblock."""
+    verifier = hashlib.pbkdf2_hmac("sha256", password.encode("ascii"), salt, iterations, 32)
+    return salt + struct.pack("<I", iterations) + verifier
+
 
 def parse_layout(header_path):
     vals = {}
@@ -47,6 +61,16 @@ def main():
                         help="give the filesystem an identity (EXOFS003 only): 32 hex digits, "
                              "or 'random'. Without it the image has none and the same "
                              "inputs always give the same bytes")
+    parser.add_argument("--root-password", metavar="TEXT",
+                        help="give the image the operator's account (EXOFS003 only): what this "
+                             "password is checked against at the sign-in console. Printable "
+                             "ASCII, 1 to 63 characters. Without it nobody signs in")
+    parser.add_argument("--root-salt", metavar="HEX|random", default="random",
+                        help="the account's 16 bytes of salt, as 32 hex digits; 'random' "
+                             "(default) draws them, and the image is then not reproducible")
+    parser.add_argument("--root-iterations", type=int, default=ACCOUNT_MIN_ITERATIONS,
+                        help="how many iterations of PBKDF2 a guess costs (default and least: "
+                             "%(default)s)")
     parser.add_argument("out_path")
     parser.add_argument("config")
     parser.add_argument("inputs", nargs="+")
@@ -62,6 +86,21 @@ def main():
             parser.error("--volume-id must be 32 hex digits or 'random'")
         if len(volume_id) != VOLUME_ID_SIZE or not any(volume_id):
             parser.error("--volume-id must be 16 bytes and not all zero")
+    account = b""
+    if args.root_password is not None:
+        if args.format != 3:
+            parser.error("--root-password needs EXOFS003: older formats have no field for it")
+        if not 1 <= len(args.root_password) <= 63 or any(not 0x20 <= ord(c) <= 0x7E for c in args.root_password):
+            parser.error("--root-password must be 1 to 63 printable ASCII characters")
+        if not ACCOUNT_MIN_ITERATIONS <= args.root_iterations <= ACCOUNT_MAX_ITERATIONS:
+            parser.error(f"--root-iterations must be {ACCOUNT_MIN_ITERATIONS} to {ACCOUNT_MAX_ITERATIONS}")
+        try:
+            salt = os.urandom(ACCOUNT_SALT_SIZE) if args.root_salt == "random" else bytes.fromhex(args.root_salt)
+        except ValueError:
+            parser.error("--root-salt must be 32 hex digits or 'random'")
+        if len(salt) != ACCOUNT_SALT_SIZE:
+            parser.error("--root-salt must be 16 bytes")
+        account = account_bytes(args.root_password, salt, args.root_iterations)
     base_lba, total_sectors, max_files, max_name, max_shards = parse_layout(args.config)
     inputs = args.inputs
     inode_sectors = (max_files * INODE_SIZE + SECTOR_SIZE - 1) // SECTOR_SIZE
@@ -126,6 +165,7 @@ def main():
     if args.shards > 1:
         struct.pack_into("<I", header, 68, args.shards)
     header[VOLUME_ID_OFFSET:VOLUME_ID_OFFSET + VOLUME_ID_SIZE] = volume_id
+    header[ACCOUNT_OFFSET:ACCOUNT_OFFSET + len(account)] = account
     # EXOFS002 without shards checksums only the fields before the checksum.
     whole_sector = args.format == 3 or args.shards > 1
     struct.pack_into("<I", header, 64, zlib.crc32(header if whole_sector else header[:64]))

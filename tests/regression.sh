@@ -2,7 +2,7 @@
 # The full regression: every host test target, the C host tests again under the
 # sanitizers, each fuzz target for a minute, the QEMU suites on the normal build and on
 # each test-flag build, the RISC-V machine's suite and the PC's suites again on that
-# machine, the same for the ARM machine, and three boot loops (460 boots). About 25 minutes.
+# machine, the same for the ARM machine, and three boot loops (460 boots). About 31 minutes.
 #
 #   tests/regression.sh [log-directory]        (default: build/regression)
 #

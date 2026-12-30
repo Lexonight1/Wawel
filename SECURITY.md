@@ -22,6 +22,9 @@ something it holds no capability for:
 - a task reads another user's files, or another task's output, without the right to;
 - a task makes the kernel fault, hang, or run the task's own code in kernel mode;
 - a capability is forged, copied where it must not be, or outlives its revocation;
+- somebody who has not typed the account's password is shown the console log on the
+  display, or a program is given a key or a password typed at the sign-in console, or
+  draws that console, or prints text that the log's window shows as the kernel's;
 - anything typed, sent over a serial port, or put on a disk image that does one of the
   above.
 
@@ -37,6 +40,12 @@ the kernel, not as tasks; what a server holds for its clients is not counted aga
 them, so one client can hold all of the filesystem router's request slots, and any user
 can create files until the filesystem's 15 are taken; three tasks together can hold the three open slots of another
 task's mailbox for as long as it does not take them out; and a test build with
-`-DEXO_TRACE` shows every task's syscalls to whoever may inspect tasks. What one task can
+`-DEXO_TRACE` shows every task's syscalls to whoever may inspect tasks. Signing in at the
+console guards the display's window on the console log and nothing else: the serial port
+carries the same text to whoever reads it, there is one account and it does not make the
+shell root, the build's default password (`wawel`) is public, and whoever has the disk
+image has the salted verifier (PBKDF2-HMAC-SHA-256, 10,000 iterations unless the image
+was made with more) to guess against at their own speed; a short password does not
+survive that. What one task can
 take of the capability table, of memory and of the task table is bounded by what its
 spawner gave it (`tests/exhaust_qemu.py`).

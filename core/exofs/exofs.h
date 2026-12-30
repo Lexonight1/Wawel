@@ -38,7 +38,16 @@ struct __attribute__((packed)) exofs_superblock {
      * machine with no boot loader of its own to carry an identity can find its boot volume
      * by this one. Images made before it existed have none and stay valid. */
     uint8_t volume_id[16];
-    uint8_t reserved[424];
+    /* Optional, and EXOFS003's alone: the account of the machine's operator, as the image
+     * was made with it. Not a password but what one is checked against: 16 bytes of salt,
+     * a number of iterations, and the 32 bytes PBKDF2 with HMAC-SHA-256 makes of the
+     * password with them. No iterations: no account, and nobody signs in. The checksum
+     * covers it, and nothing a task is given by the filesystem's servers shows it: it is
+     * read by whoever reads the disk itself. */
+    uint8_t  account_salt[16];
+    uint32_t account_iterations;
+    uint8_t  account_verifier[32];
+    uint8_t reserved[372];
 };
 
 /* First sector of a v3 table copy. A shard's table is committed by writing a whole new
@@ -89,6 +98,9 @@ _Static_assert(sizeof(struct exofs_table_header) == SECTOR_SIZE,
 _Static_assert(sizeof(struct exofs_v1_superblock) == SECTOR_SIZE, "ExoFS v1 must occupy one sector");
 _Static_assert(offsetof(struct exofs_superblock, shard_count) == 68, "invalid shard count offset");
 _Static_assert(offsetof(struct exofs_superblock, volume_id) == 72, "invalid volume ID offset");
+_Static_assert(offsetof(struct exofs_superblock, account_salt) == 88 &&
+               offsetof(struct exofs_superblock, account_iterations) == 104 &&
+               offsetof(struct exofs_superblock, account_verifier) == 108, "invalid account offsets");
 
 struct exofs_shard_bounds {
     uint32_t inode_idx_start;

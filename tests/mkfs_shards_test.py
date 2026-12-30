@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import os
 from pathlib import Path
+import hashlib
 import struct
 import subprocess
 import tempfile
@@ -113,6 +114,55 @@ class ShardedFormatterTest(unittest.TestCase):
                         ("--volume-id", "00" * 16),
                         ("--format", "2", "--volume-id", identity.hex()),
                         ("--format", "2", "--volume-id", "random")):
+            with self.subTest(options=options):
+                self.assertNotEqual(self.format(*options).returncode, 0)
+
+    def test_account_is_written_only_when_asked_for(self):
+        def superblock():
+            header = bytearray(self.image.read_bytes()[:SECTOR])
+            checksum = struct.unpack_from("<I", header, 64)[0]
+            struct.pack_into("<I", header, 64, 0)
+            self.assertEqual(checksum, zlib.crc32(header))  # the account is under the checksum
+            return bytes(header)
+
+        # Without the option: none, and nobody signs in to such an image.
+        self.assertEqual(self.format().returncode, 0)
+        self.assertEqual(superblock()[88:140], bytes(52))
+
+        # With it: the salt, the iterations, and what PBKDF2 makes of the password with
+        # them (RFC 7914's vector, for a salt and a count of the test's own choosing).
+        salt = bytes(range(16))
+        for shards in ("1", "2"):
+            self.assertEqual(self.format("--shards", shards, "--root-password", "wawel",
+                                         "--root-salt", salt.hex()).returncode, 0)
+            header = superblock()
+            self.assertEqual(header[88:104], salt)
+            self.assertEqual(struct.unpack_from("<I", header, 104)[0], 10000)
+            self.assertEqual(header[108:140].hex(),
+                             "47c7e30cef3d203fbfac6f1d5d69f6ee42c8ad49b0f8fe2b8a4b0d85e5cc1e66")
+            self.assertEqual(header[140:], bytes(SECTOR - 140))
+            self.assertEqual(header[72:88], bytes(16))  # and no volume ID came with it
+        self.assertEqual(self.format("--root-password", "Password", "--root-salt", salt.hex(),
+                                     "--root-iterations", "20000").returncode, 0)
+        self.assertEqual(struct.unpack_from("<I", superblock(), 104)[0], 20000)
+        self.assertEqual(superblock()[108:140],
+                         hashlib.pbkdf2_hmac("sha256", b"Password", salt, 20000, 32))
+
+        # A salt of the tool's own drawing is another each time.
+        self.assertEqual(self.format("--root-password", "wawel").returncode, 0)
+        first = superblock()[88:104]
+        self.assertEqual(self.format("--root-password", "wawel").returncode, 0)
+        self.assertNotEqual(first, superblock()[88:104])
+
+        # No password, one too long, one that cannot be typed, too few or too many
+        # iterations, a salt that is not 16 bytes, or a format with no field for it.
+        for options in (("--root-password", ""), ("--root-password", "x" * 64),
+                        ("--root-password", "caf\u00e9"), ("--root-password", "tab\there"),
+                        ("--root-password", "wawel", "--root-iterations", "9999"),
+                        ("--root-password", "wawel", "--root-iterations", "1000001"),
+                        ("--root-password", "wawel", "--root-salt", "abcd"),
+                        ("--root-password", "wawel", "--root-salt", "not-hex"),
+                        ("--format", "2", "--root-password", "wawel")):
             with self.subTest(options=options):
                 self.assertNotEqual(self.format(*options).returncode, 0)
 

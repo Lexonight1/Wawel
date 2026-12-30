@@ -48,7 +48,10 @@ def main():
     parser.add_argument("--trace-test", action="store_true")
     parser.add_argument("--console-log-test", action="store_true")
     parser.add_argument("--console-switch-test", action="store_true",
-                        help="F12 and F10 switch the display between the shell and the console log")
+                        help="F11, F12 and F10 switch the display between the sign-in console, the "
+                             "console log and the shell, on a disk with an account and forge.elf")
+    parser.add_argument("--console-no-account-test", action="store_true",
+                        help="on a disk made without an account nobody signs in")
     parser.add_argument("--pool-test", action="store_true")
     parser.add_argument("--bench", action="store_true")
     parser.add_argument("--ipc-bench", action="store_true")
@@ -504,7 +507,19 @@ def main():
                 summary = console_switch_qemu.check(
                     console=lambda: bytes(output),
                     run_shell=lambda line, expected: run_shell(line, expected, routed=False),
+                    run_program=lambda name, marker: run_program(name, marker, routed=False),
                     wait_for=wait_for,
+                    press=lambda key: qmp("human-monitor-command", {"command-line": f"sendkey {key} 30"}),
+                    screen=lambda: guest_screen.rows(qmp, directory, PC),
+                    picture=lambda: guest_screen.rows_and_inks(qmp, directory, PC))
+                print(f"Console switch: {summary} ({args.cpus} CPU(s))")
+                return
+            if args.console_no_account_test:
+                import console_switch_qemu
+                import guest_screen
+                summary = console_switch_qemu.check_no_account(
+                    console=lambda: bytes(output),
+                    run_shell=lambda line, expected: run_shell(line, expected, routed=False),
                     press=lambda key: qmp("human-monitor-command", {"command-line": f"sendkey {key} 30"}),
                     screen=lambda: guest_screen.rows(qmp, directory, PC))
                 print(f"Console switch: {summary} ({args.cpus} CPU(s))")

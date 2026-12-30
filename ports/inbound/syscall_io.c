@@ -250,7 +250,7 @@ static void print_user(uint64_t user, size_t len, bool text) {
         exo_copy_from_user(piece, user, taken);
         size_t shown = 0;
         while (shown < taken && (!text || piece[shown])) shown++;
-        kprint_n(piece, shown);
+        kprint_task_n(piece, shown);
         if (shown < taken) return;
         user += taken;
         len -= taken;

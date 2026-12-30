@@ -1,15 +1,17 @@
 #include <stdbool.h>
 #include "console_task.h"
 #include "console_switch.h"
+#include "console_sign_in.h"
 #include "console_ring.h"
 #include "console/console_log.h"
 #include "user/sdk/exo_user.h"
 #include "exo_config.h"
 
 /* The console task. On a machine with a display it holds the keyboard and the display
- * for the shell, and decides which console the display shows: the shell's, or a window
- * on the kernel's console log. F12 opens that window and F12 again or F10 leaves it
- * (console_switch.h has the keys and the window's layout).
+ * for the shell, and decides which console the display shows: the shell's, the sign-in
+ * console at F11, or a window on the kernel's console log at F12, which is shown only to
+ * who has signed in (console_switch.h has the keys and the window's layout,
+ * console_sign_in.h the sign-in).
  *
  * It stands between the drivers and the shell and is to each what the other was:
  *
@@ -29,26 +31,29 @@
  * cleared.
  *
  * It is handed its capabilities by init, told apart by type, the frames by their order:
- * the input driver's ring, the shell's ring, the shell's cells, and then the display,
+ * the operator's account as init read it from the disk (exo_account.h; a frame it only
+ * reads once), the input driver's ring, the shell's ring, the shell's cells, and then the display,
  * which is the adapter's own memory (a CAP_MMIO) or a fourth frame with a doorbell; last
  * the right to inspect tasks, which ends the list. With that right, and as root, which a
  * built-in task is, it may read the console log. It makes the doorbell for the shell's
  * cells itself and sends it to init, which passes it on to the shell.
  *
  * The log's window shows the log as it was when it was read: at F12, and again at Enter.
- * Nothing tells this task that the log has grown, and it does not poll. Until there is a
- * way to sign in, the window is open to whoever is at the keyboard. */
+ * Nothing tells this task that the log has grown, and it does not poll. The window is for
+ * who has signed in at the sign-in console, with the password of the account the disk was
+ * made with; on a disk made without one nobody signs in and the window stays shut. */
 #define KEYS_VADDR        USER_CONSOLE_RING_VADDR                    /* the input driver's ring */
 #define SHELL_RING_VADDR  (USER_CONSOLE_RING_VADDR + ARCH_PAGE_SIZE) /* the ring the shell reads */
 #define DISPLAY_VADDR     USER_VGA_MMIO_VADDR                        /* the cells that are shown */
 #define SHELL_CELLS_VADDR (USER_VGA_MMIO_VADDR + ARCH_PAGE_SIZE)     /* the cells the shell writes */
 #define LOG_TEXT_VADDR    USER_SCRATCH_VADDR                         /* the log, as last read */
 #define LOG_TEXT_FRAMES   (EXO_CONSOLE_LOG_CHARS / ARCH_PAGE_SIZE)
-#define LOG_CELLS_VADDR   (LOG_TEXT_VADDR + EXO_CONSOLE_LOG_CHARS)   /* the picture of the log's window */
+#define LOG_CELLS_VADDR   (LOG_TEXT_VADDR + EXO_CONSOLE_LOG_CHARS)   /* this task's own picture: the log's window, or the sign-in console */
+#define ACCOUNT_VADDR     (LOG_CELLS_VADDR + ARCH_PAGE_SIZE)         /* the account, while it is read */
 _Static_assert(EXO_CONSOLE_LOG_CHARS % ARCH_PAGE_SIZE == 0, "the log's text fills whole frames");
 /* The most capabilities this task holds: those it is handed, two doorbells, and frames. */
 #define OWN_CAPS_MAX      24
-#define MAX_FRAMES        4
+#define MAX_FRAMES        5
 #define INPUT_TIMEOUT_MS  5000U /* for the input driver to say it is there */
 
 static __attribute__((noreturn)) void give_up(const char *why) {
@@ -122,13 +127,22 @@ void console_task(void) {
     }
     /* A display is its adapter's memory, or a frame with the doorbell of who draws it. */
     bool drawn = adapter == EXO_INVALID_CAP;
-    if (frame_count != (drawn ? 4U : 3U) || drawn != (display_bell != EXO_INVALID_CAP))
-        give_up("[console] ERROR: Not handed two rings, the shell's cells and one display!\n");
-    if (sys_cap_bind(frames[0], KEYS_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0 ||
-        sys_cap_bind(frames[1], SHELL_RING_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0 ||
-        sys_cap_bind(frames[2], SHELL_CELLS_VADDR, CAP_RIGHT_READ) != 0 ||
-        sys_cap_bind(drawn ? frames[3] : adapter, DISPLAY_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0)
-        give_up("[console] ERROR: Could not map the rings and the cells.\n");
+    if (frame_count != (drawn ? 5U : 4U) || drawn != (display_bell != EXO_INVALID_CAP))
+        give_up("[console] ERROR: Not handed an account, two rings, the shell's cells and one display!\n");
+    if (sys_cap_bind(frames[0], ACCOUNT_VADDR, CAP_RIGHT_READ) != 0 ||
+        sys_cap_bind(frames[1], KEYS_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0 ||
+        sys_cap_bind(frames[2], SHELL_RING_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0 ||
+        sys_cap_bind(frames[3], SHELL_CELLS_VADDR, CAP_RIGHT_READ) != 0 ||
+        sys_cap_bind(drawn ? frames[4] : adapter, DISPLAY_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0)
+        give_up("[console] ERROR: Could not map the account, the rings and the cells.\n");
+    /* The account is read once, into this task's own memory, and its frame let go: what a
+     * password is checked against is then nobody else's to change. */
+    struct exo_account account;
+    const struct exo_account *handed = (const struct exo_account *)ACCOUNT_VADDR;
+    for (unsigned i = 0; i < EXO_ACCOUNT_SALT_BYTES; i++) account.salt[i] = handed->salt[i];
+    for (unsigned i = 0; i < EXO_SHA256_BYTES; i++) account.verifier[i] = handed->verifier[i];
+    account.iterations = handed->iterations;
+    sys_cap_revoke(frames[0]);
     /* The log's text, and after it one frame for the picture of its window. */
     for (unsigned i = 0; i <= LOG_TEXT_FRAMES; i++) {
         cap_id_t frame = sys_cap_mint_frame(CAP_RIGHT_READ | CAP_RIGHT_WRITE);
@@ -158,6 +172,8 @@ void console_task(void) {
     enum console_shown shown = CONSOLE_SHELL;
     struct log_window log;
     log_window_set(&log, (const char *)LOG_TEXT_VADDR, 0);
+    struct sign_in sign;
+    sign_in_begin(&sign);
     for (;;) {
         /* Clear the wake-up reasons first, then look at every source, then sleep: a
          * reason that arrives in between makes the wait return at once. */
@@ -178,10 +194,32 @@ void console_task(void) {
 
         bool typed = false, redraw = false;
         for (char ch; console_ring_take(keys, &ch);) {
-            enum console_action action = console_key_action(shown, ch);
+            enum console_action action = console_key_action(shown, sign.signed_in, ch);
             switch (action) {
             case CONSOLE_TYPE:
                 if (console_ring_put(shell_ring, ch)) typed = true;
+                break;
+            case CONSOLE_OPEN_SIGN_IN:
+                shown = CONSOLE_SIGN_IN;
+                sign_in_open(&sign, &account);
+                redraw = true;
+                break;
+            case CONSOLE_SIGN_OUT:
+                shown = CONSOLE_SIGN_IN;
+                sign_in_out(&sign);
+                redraw = true;
+                break;
+            case CONSOLE_PASSWORD_CHAR:
+                sign_in_type(&sign, ch);
+                redraw = true;
+                break;
+            case CONSOLE_PASSWORD_ERASE:
+                sign_in_erase(&sign);
+                redraw = true;
+                break;
+            case CONSOLE_PASSWORD_ENTER:
+                sign_in_enter(&sign, &account, sys_ticks(), EXO_TICK_HZ);
+                redraw = true;
                 break;
             case CONSOLE_OPEN_LOG:
             case CONSOLE_READ_LOG:
@@ -194,8 +232,9 @@ void console_task(void) {
                 log_window_scroll(&log, action == CONSOLE_SCROLL_UP);
                 redraw = true;
                 break;
-            case CONSOLE_CLOSE_LOG:
+            case CONSOLE_BACK_TO_SHELL:
                 shown = CONSOLE_SHELL;
+                sign_in_forget(&sign);
                 redraw = true;
                 break;
             case CONSOLE_DROP:
@@ -205,10 +244,11 @@ void console_task(void) {
         if (typed && shell_bell != EXO_INVALID_CAP) sys_mailbox_ring(shell_bell);
 
         /* The shell's cells go to the display when the shell has written while its
-         * console is shown, and when its console is shown again; while the log's window
+         * console is shown, and when its console is shown again; while another console
          * is shown the shell's ring is taken and nothing is drawn for it. */
         if (redraw || (shown == CONSOLE_SHELL && (reasons & shell_wrote))) {
             if (shown == CONSOLE_LOG) log_window_draw(&log, log_cells);
+            if (shown == CONSOLE_SIGN_IN) sign_in_draw(&sign, log_cells);
             console_show_cells(display, shown == CONSOLE_SHELL ? shell_cells : log_cells);
             if (display_bell != EXO_INVALID_CAP) sys_mailbox_ring(display_bell);
         }

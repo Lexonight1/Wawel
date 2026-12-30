@@ -16,6 +16,12 @@
  * syscall that reads holds the kernel lock. */
 #define EXO_CONSOLE_LOG_CHARS 16384u
 
+/* Whose a character is. The kernel's own text is ASCII, and a task's is made ASCII before
+ * it is kept (kernel/console.c), so the top bit of a kept character is free to say that a
+ * task wrote it: a reader shows the two apart and takes the bit off the character. A
+ * line a task prints to look like the kernel's is then still the task's in the log. */
+#define EXO_CONSOLE_LOG_TASK 0x80
+
 /* Keep one character. Any context, any CPU, no lock. */
 void exo_console_log_put(char c);
 

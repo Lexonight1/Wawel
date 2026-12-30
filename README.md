@@ -23,7 +23,7 @@ make ARCH=riscv64 run    # RISC-V, on this terminal
 make ARCH=aarch64 run    # ARM, on this terminal
 ```
 
-Type `help` at the `exo>` prompt. On a machine with a display, F12 shows the kernel's console log and F10 goes back to the shell. What you need installed is under [Building & Running](#building--running).
+Type `help` at the `exo>` prompt. On a machine with a display, F11 shows the sign-in console (the password of an image the build makes is `wawel`), F12 then shows the kernel's console log, and F10 goes back to the shell. What you need installed is under [Building & Running](#building--running).
 
 Wawel is source-available for noncommercial use, not open source: see [Licence](#licence). It runs under QEMU only and is not in production use. Bug reports are welcome; patches are not accepted for now ([CONTRIBUTING.md](CONTRIBUTING.md)), and a security hole is reported privately ([SECURITY.md](SECURITY.md)).
 
@@ -149,7 +149,7 @@ Disk read/write calls return 0 on success, -1 for invalid requests, and `EXO_DIS
 
 | ID | Name | Arguments | Description |
 | :--- | :--- | :--- | :--- |
-| `0` | `SYS_PRINT` | `rdi = user_str` | Print NUL-terminated user string (`<= 512` B) to `COM1` |
+| `0` | `SYS_PRINT` | `rdi = user_str` | Print NUL-terminated user string (`<= 512` B) on the kernel's console. A task's text is printable ASCII, new line, tab and backspace; any other byte is printed as `?` |
 | `1` | `SYS_EXIT` | `rdi = exit_code` | Terminate current task and reclaim all capabilities |
 | `2` | `SYS_CAP_MINT` | `rdi = type, rsi = res, rdx = rights` | Mint a zero-scrubbed `CAP_FRAME`, `CAP_REPLY`, or own `CAP_ENDPOINT` |
 | `3` | `SYS_CAP_BIND` | `rdi = cap, rsi = vaddr, rdx = rights` | Map a `CAP_FRAME` or `CAP_MMIO` page into caller's `CR3` |
@@ -170,7 +170,7 @@ Disk read/write calls return 0 on success, -1 for invalid requests, and `EXO_DIS
 | `19` | `SYS_GETPID` | — | Return caller's task ID (`exo_task_t`) |
 | `20` | `SYS_CAP_REPLY` | `rdi = reply, rsi = payload, rdx = rights` | Return capability via one-shot `CAP_REPLY`; `-11` means recipient mailbox full |
 | `21` | `SYS_KILL` | `rdi = inspect, rsi = target_tid` | Terminate target task and reclaim resources (`CAP_INSPECT`) |
-| `22` | `SYS_WRITE` | `rdi = fd (1), rsi = buf, rdx = len` | Atomic length-bounded console write (`<= 512` B) |
+| `22` | `SYS_WRITE` | `rdi = fd (1), rsi = buf, rdx = len` | Atomic length-bounded console write (`<= 512` B), reduced as `SYS_PRINT`'s text is |
 | `23` | `SYS_DISK_WRITE` | `rdi = disk, rsi = lba, rdx = cnt, r10 = buf` | Write sectors to `ExoFS` partition (`LBA 137..392`) |
 | `24` | `SYS_CAP_RECV_FROM` | `rdi = expected_cap (0 = any)` | Like `SYS_CAP_RECV`; also returns the sender task in `rdx` |
 | `25` | `SYS_CAP_RECV_IDENTITY` | `rdi = expected_cap (0 = any)` | Like `SYS_CAP_RECV`; returns sender task in `rdx` and its UID/GID in `r8`/`r9` |
@@ -285,7 +285,7 @@ It needs `aarch64-linux-gnu-gcc` with its binutils and `qemu-system-aarch64`. Wh
 | `kill <tid>` | Terminate a background task and reclaim its capabilities and `CR3` |
 | `ps` | List active tasks and states, with the time slices each holds, the capabilities it may still come to hold and the tasks it may still spawn (at the prompt the shell is shown itself only) |
 | `caps` / `mycaps` | Inspect all system capabilities (`CAP_INSPECT`) or shell-owned capabilities |
-| `log` | Print the kernel's console log, the last 16 KiB of console text. The kernel gives it to root only, and the shell at its prompt is an ordinary user, so there it is refused; nothing in the system signs a user in as root yet. F12 shows the log on the display (below) |
+| `log` | Print the kernel's console log, the last 16 KiB of console text. The kernel gives it to root only, and the shell at its prompt is an ordinary user, so there it is refused. Signing in at F11 opens the log on the display at F12 (below), not this command |
 | `mem` | Display free physical 4 KiB frames and MiB available |
 | `alloc` | Mint, zero-verify, bind, write, and revoke a test `CAP_FRAME` |
 | `clear` | Clear the VGA text screen |
@@ -293,19 +293,26 @@ It needs `aarch64-linux-gnu-gcc` with its binutils and `qemu-system-aarch64`. Wh
 
 ### Consoles on the display
 
-On a machine with a display, a built-in Ring-3 task, the console task, holds the keyboard and the display for the shell and switches the display between two consoles. The shell is not told: it writes its own text cells whether they are shown or not.
+On a machine with a display, a built-in Ring-3 task, the console task, holds the keyboard and the display for the shell and switches the display between three consoles: the shell's, the sign-in console, and a window on the kernel's console log. The shell is not told: it writes its own text cells whether they are shown or not.
 
 | Key | What it does |
 | :--- | :--- |
-| `F12` | Show a window on the kernel's console log: the last 24 rows of it, as it is at that moment, and a status row. Pressed again, back to the shell |
+| `F11` | Show the sign-in console. Pressed by who has signed in, at any console: sign out |
+| `F12` | For who has signed in: a window on the kernel's console log, the last 24 rows of it as it is at that moment, and a status row; pressed again, back to the shell. For who has not: the sign-in console |
 | `F10` | Back to the shell's console |
 | `Page Up` / `Page Down` | In the log's window: scroll by 23 rows |
 | `Enter` or `r` | In the log's window: read the log again and show its end |
-| `F11` | Nothing yet: kept for the console one signs in at |
+| `Enter` | At the sign-in console: check the password typed |
 
 ![The window on the console log, at F12](docs/console-log.png)
 
-What is typed goes to the console that is shown and to no other. The window is open to whoever is at the keyboard until there is a way to sign in. A serial terminal has no such keys, and a machine without a display has one console.
+What is typed goes to the console that is shown and to no other. A serial terminal has no such keys, and a machine without a display has one console.
+
+**Signing in.** No program is ever given F11, and only the console task draws the console it shows. So press F11 before typing a password: a program can make the shell print the word `Password:`, and cannot make that console appear. A star is shown for each character. After a wrong password the next one is not read until a second has passed, then two, four, and so on up to 64; one typed sooner is refused unread, and the console says how long is left.
+
+There is one account, the machine's operator's. It lies in the filesystem's superblock, under its checksum: a 16-byte salt, a count of iterations, and what PBKDF2-HMAC-SHA-256 makes of the password with them (10,000 iterations unless the image tool is told more; `adapters/user/sdk/exo_pbkdf2.h` and `exo_account.h`). The password itself is on no disk. `tools/mkfs_exo.py --root-password TEXT` writes the account, the build passes it `ROOT_PASSWORD` (`make ROOT_PASSWORD=...`; `wawel` unless said), and an image made without the option has no account: nobody signs in on it, and its log is shown to nobody. The first task reads the account from the disk and hands it to the console task. A program holds no right to the disk and cannot read it; the filesystem's servers hold the disk and could, and whoever has the disk image has the verifier to guess against.
+
+What signing in opens today is the log's window, in which the kernel's own text is grey and what tasks printed is cyan: the log keeps of each character whether a task wrote it, so a line a task printed to read like the kernel's does not look like one there. Signing in does not make the shell root, and the serial port carries the console's text to whoever reads it, signed in or not.
 
 ## Experimental AHCI
 

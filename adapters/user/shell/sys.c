@@ -1,4 +1,5 @@
 #include "shell.h"
+#include "console/console_log.h"
 #include "user/sdk/exo_ipc.h"
 
 static const char *cap_type_name(uint32_t type) {
@@ -189,6 +190,9 @@ void cmd_log(void) {
         missed += position - (uint64_t)count - asked;
         /* Nothing, short of the end: a CPU is in the middle of printing a character. */
         if (count == 0) break;
+        /* The log says of each character who wrote it, in its top bit (console_log.h);
+         * what is printed here is the character. */
+        for (int64_t i = 0; i < count; i++) text[i] = (char)(text[i] & ~EXO_CONSOLE_LOG_TASK);
         sys_write(1, text, (size_t)count);
         printed += (uint64_t)count;
     }

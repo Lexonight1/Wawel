@@ -5,6 +5,8 @@ time slice from the pool.
 Run it: python3 tests/broken_versions.py tests/broken_versions/syscall_io.py"""
 TARGET = "test-syscall-io"
 BROKEN = [
+    ('ports/inbound/syscall_io.c', "a task's text is printed as the kernel's own",
+     '        kprint_task_n(piece, shown);', '        kprint_n(piece, shown);'),
     ('ports/inbound/syscall_io.c', 'a task of its own program may start built-in tasks',
      'if (!task || !task->builtin_image || !sched_builtin_entry(entry) ||',
      'if (!task || !sched_builtin_entry(entry) ||'),
