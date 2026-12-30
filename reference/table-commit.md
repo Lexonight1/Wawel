@@ -47,6 +47,6 @@ Read on 2026-12-27:
 The asynchronous commit was written, tested and measured, and changed nothing the mixed
 benchmark shows: the third point above was the whole story. With twelve runs a side in
 turn, read p99 at queue depth 28 was 15.05 against 14.82 million cycles and every other
-figure's range overlapped as well. It was not merged; it is on the branch
-`async-commit` of the development repository, which is not published. Where to look
-next, by those numbers: at the disk, for one that queues writes.
+figure's range overlapped as well. It was not merged; it is kept, complete and tested,
+outside the published tree. Where to look next, by those numbers: at the disk, for one
+that queues writes.
