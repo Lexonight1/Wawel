@@ -7,6 +7,7 @@ are checked with the PC's include path, so the machine headers named here are th
 
 Run it: python3 tests/broken_versions.py tests/broken_versions/dependencies.py"""
 TARGET = "check-dependencies"
+SAYS = r"break the dependency rule"
 TEST = "python3 tools/check_dependencies.py"
 BROKEN = [
     ('core/cap/cap.c', 'core includes a machine header',

@@ -66,7 +66,7 @@ print-user-toolchain:
 $(BUILD):
 	mkdir -p $(BUILD)
 
-.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-cap-account test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-virtio-task-queue test-riscv-mmu test-riscv-memory-map test-fdt test-elf-loader test-tsc test-acpi test-syscall-frame test-fs-ring test-console-ring test-console-log test-console-text test-console-switch test-ring-races test-fs-router-pool test-fs-server-async test-fs-power-loss test-pbkdf2 test-sign-in test-driver-supervise test-ns test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-sched-family test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-elf-loader fuzz-exofs-mount dev-image run-dev
+.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-cap-account test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-virtio-task-queue test-riscv-mmu test-riscv-memory-map test-fdt test-elf-loader test-tsc test-acpi test-syscall-frame test-fs-ring test-console-ring test-console-log test-console-text test-console-switch test-ring-races test-fs-router-pool test-fs-server-async test-fs-power-loss test-pbkdf2 test-sign-in test-driver-supervise test-ns test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-sched-family test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-elf-loader fuzz-exofs-mount fuzz-syscall dev-image run-dev
 force_cflags:
 
 # Host tests: Linux programs built from the kernel's own sources.
@@ -289,15 +289,15 @@ test-exofs-shards: | $(BUILD)
 # -DFUZZ_SEED is the program that writes the seeds a run starts from. What a run finds
 # worth keeping stays in $(BUILD)/fuzz/<name>/corpus, and the next run starts from that too.
 # $(call fuzz,<name>,<the seed program's arguments after the seed directory>,
-#        <libFuzzer options>,<files to add to the seeds>)
+#        <libFuzzer options>,<files to add to the seeds>,<compiler flags>)
 FUZZ_CC      = clang -std=c11 -Wall -Wextra -g -O2 -fsanitize=address,undefined -fno-sanitize-recover=all
 FUZZ_SECONDS = 60
 define fuzz
 rm -rf $(BUILD)/fuzz/$(1)/seeds && mkdir -p $(BUILD)/fuzz/$(1)/seeds $(BUILD)/fuzz/$(1)/corpus
-$(FUZZ_CC) -DFUZZ_SEED tests/fuzz/$(1)_fuzz.c $(HOST_INC) -o $(BUILD)/fuzz/$(1)/write_seeds
+$(FUZZ_CC) $(5) -DFUZZ_SEED tests/fuzz/$(1)_fuzz.c $(HOST_INC) -o $(BUILD)/fuzz/$(1)/write_seeds
 $(BUILD)/fuzz/$(1)/write_seeds $(BUILD)/fuzz/$(1)/seeds $(2)
 $(if $(4),cp $(4) $(BUILD)/fuzz/$(1)/seeds)
-$(FUZZ_CC) -fsanitize=fuzzer tests/fuzz/$(1)_fuzz.c $(HOST_INC) -o $(BUILD)/fuzz/$(1)/fuzz
+$(FUZZ_CC) $(5) -fsanitize=fuzzer tests/fuzz/$(1)_fuzz.c $(HOST_INC) -o $(BUILD)/fuzz/$(1)/fuzz
 $(BUILD)/fuzz/$(1)/fuzz -max_total_time=$(FUZZ_SECONDS) -artifact_prefix=$(BUILD)/fuzz/$(1)/ $(3) $(BUILD)/fuzz/$(1)/corpus $(BUILD)/fuzz/$(1)/seeds
 endef
 
@@ -310,6 +310,11 @@ fuzz-elf-loader: $(USER_ELFS) $(BUILD)/shell.elf
 # shard count.
 fuzz-exofs-mount:
 	$(call fuzz,exofs_mount)
+
+# Any bytes as what a handful of tasks do: the kernel's whole syscall layer, with memory,
+# page tables and two CPUs stood in for. The seeds are short lives of the first task.
+fuzz-syscall:
+	$(call fuzz,syscall,,-max_len=2048,,$(SYNC_STUBS))
 
 # What the objects were built with, the linker and its options included: a program linked
 # another way is not relinked for that alone, but one whose objects are rebuilt is. (On

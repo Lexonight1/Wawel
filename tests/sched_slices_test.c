@@ -214,14 +214,29 @@ static void test_slices_follow_capabilities(void) {
     assert(exo_cap_revoke(11, slice) && free_slices() == EXO_TIME_SLICES - 2);
     assert(exo_cap_holder(slice, CAP_TIME_SLICE) == 0);
 
-    /* Left behind: a task that is killed frees what it held, once it is off its CPU. */
+    /* Left behind: a task that is killed frees what it held, once it is off its CPU.
+     * Until then it has ended and is still there, with room of its own: it is given no
+     * slice, which only the scheduler can refuse (the capability table still knows it). */
     assert(sched_kill_task(0, 11) && free_slices() == EXO_TIME_SLICES - 2);
+    assert(sched_slice_take(11) == EXO_INVALID_CAP && free_slices() == EXO_TIME_SLICES - 2);
     assert(turn(0) == 0 && free_slices() == EXO_TIME_SLICES);
 
     /* A capability that is gone names nobody, even when its place in the table holds
-     * another slice's capability by now: fill the table, so that the place is used again. */
-    while (exo_cap_mint(10, CAP_TIME_SLICE, 0, CAP_RIGHT_READ) != EXO_INVALID_CAP) {}
+     * another slice's capability by now. Places are handed out in turn, so capabilities
+     * are made and let go until one is made in the old one's place. (Filling the table
+     * did this once; since a task has only so much room in it, the table no longer
+     * fills, and the place was never reached.) */
+    cap_id_t again = EXO_INVALID_CAP;
+    unsigned made = 0;
+    do {
+        assert(made++ <= EXO_MAX_CAPS);
+        if (again != EXO_INVALID_CAP) assert(exo_cap_revoke(10, again));
+        again = exo_cap_mint(10, CAP_TIME_SLICE, 0, CAP_RIGHT_READ);
+        assert(again != EXO_INVALID_CAP);
+    } while ((again & 0xFFFF) != (slice & 0xFFFF)); /* an ID's low 16 bits: its place */
+    assert(again != slice && exo_cap_holder(again, CAP_TIME_SLICE) == 10);
     assert(exo_cap_holder(slice, CAP_TIME_SLICE) == 0);
+    assert(exo_cap_revoke(10, again));
 }
 
 /* The round is made again when a slice changes hands, and each CPU's walk goes on from

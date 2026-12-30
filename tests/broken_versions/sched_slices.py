@@ -49,7 +49,7 @@ BROKEN = [
     ('core/sched/sched.c', 'a held slice is given out again',
      '        if (slice_cap[i] != EXO_INVALID_CAP) continue;\n',
      ''),
-    ('core/sched/sched.c', 'a slice for a task that does not exist',
+    ('core/sched/sched.c', 'a slice for a task that has ended and is not yet cleared away',
      '    if (sched_get_task_slot(holder) < 0) return EXO_INVALID_CAP;\n',
      ''),
     ('core/sched/sched.c', 'a taken slice is not in the round',

@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # The full regression: every host test target, the C host tests again under the
-# sanitizers, each fuzz target for a minute, the QEMU suites on the normal build and on
-# each test-flag build, the RISC-V machine's suite and the PC's suites again on that
-# machine, the same for the ARM machine, and three boot loops (460 boots). About 33 minutes.
+# sanitizers, each fuzz target for a minute, each host test against broken copies of the
+# code it tests, the QEMU suites on the normal build and on each test-flag build, the
+# RISC-V machine's suite and the PC's suites again on that machine, the same for the ARM
+# machine, and three boot loops (460 boots). About 48 minutes, 15 of them the broken copies.
 #
 #   tests/regression.sh [log-directory]        (default: build/regression)
 #
 # One PASS or FAIL line per step, a summary, and a non-zero exit status if anything
-# failed. Each step's output is in <log-directory>/<step>.log. Run it once at the end of a
-# group of changes, before pushing; during the group run only the tests a change affects.
+# failed. Each step's output is in <log-directory>/<step>.log. Run it at a milestone;
+# in between, run only the tests a change affects.
 # It rebuilds build/ several times with test flags and leaves the normal build in place.
 #
 # It needs KVM, and nothing else using build/ while it runs.
@@ -16,7 +17,7 @@ set -u
 cd "$(dirname "$0")/.."
 
 # An option is not a log directory: print the text above and run nothing.
-case "${1:-}" in -*) sed -n '2,12p' "$0"; exit 2 ;; esac
+case "${1:-}" in -*) sed -n '2,15p' "$0"; exit 2 ;; esac
 LOGS=${1:-build/regression}
 mkdir -p "$LOGS" || exit 2
 ROUTER="python3 tests/fs_router_qemu.py"
@@ -30,11 +31,12 @@ report() {
     printf '%-5s %4ss  %-18s %s\n' "$1" "$2" "$3" "$4"
 }
 
-# run <step> <command...>: a step passes when its command exits 0 within 400 seconds.
+# run <step> <command...>: a step passes when its command exits 0 within 400 seconds
+# (STEP_SECONDS, for a step that is known to take longer).
 run() {
     local step=$1 start=$SECONDS
     shift
-    if timeout 400 "$@" > "$LOGS/$step.log" 2>&1; then
+    if timeout "${STEP_SECONDS:-400}" "$@" > "$LOGS/$step.log" 2>&1; then
         report PASS $((SECONDS - start)) "$step" "$(tail -1 "$LOGS/$step.log" | cut -c1-70)"
     else
         report FAIL $((SECONDS - start)) "$step" "$(tail -1 "$LOGS/$step.log" | cut -c1-70)"
@@ -68,6 +70,14 @@ done
 echo "## fuzzing"
 for target in $(grep -o '^fuzz-[a-z0-9-]*' Makefile); do
     run "$target" make -j1 "$target"
+done
+
+# Each host test against broken copies of the code it tests (tests/broken_versions.py):
+# a list goes out of date without a word when the code moves under it, or when a later
+# change takes away what a test's case stood on, and only running it again shows that.
+echo "## the tests against broken versions of their code"
+for list in tests/broken_versions/*.py; do
+    STEP_SECONDS=900 run "broken-$(basename "$list" .py)" python3 tests/broken_versions.py "$list"
 done
 
 # The RISC-V kernel is built in a directory of its own and does not disturb the PC's.

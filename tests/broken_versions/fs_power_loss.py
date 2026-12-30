@@ -4,6 +4,7 @@ it points at. What a client is told is not here: after a power cut no reply matt
 
 Run it: python3 tests/broken_versions.py tests/broken_versions/fs_power_loss.py"""
 TARGET = "test-fs-power-loss"
+SAYS = r"power-loss points, [1-9]|without any power loss"
 BROKEN = [
     ('adapters/user/apps/fs_server.c', 'the new table goes over the live copy',
      '                            (uint32_t)sb->bounds.copy_lba[generation % EXOFS_TABLE_COPIES],',
