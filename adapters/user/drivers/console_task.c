@@ -61,21 +61,17 @@ static __attribute__((noreturn)) void give_up(const char *why) {
     sys_exit(1);
 }
 
-/* Give the input driver a doorbell to ring when it adds to its ring, as the shell did
- * when it was that ring's consumer. */
-static void share_keys_bell(struct console_ring *keys) {
-    uint64_t deadline = exo_deadline_ms(INPUT_TIMEOUT_MS);
-    while (console_ring_producer(keys) == 0) {
-        if (exo_deadline_passed(deadline)) give_up("[console] ERROR: The input driver did not start.\n");
-        sys_yield();
-    }
-    cap_id_t bell = sys_mailbox_create_doorbell();
-    cap_id_t shared = bell == EXO_INVALID_CAP ? EXO_INVALID_CAP
-        : sys_cap_dup(bell, sys_getpid(), CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
-    if (shared == EXO_INVALID_CAP) give_up("[console] ERROR: No doorbell for the input driver.\n");
+/* Give the input driver that the ring names a capability to ring `bell` when it adds to
+ * its ring, as the shell did when it was that ring's consumer. The driver it is given to,
+ * or 0 if it could not be given: there is none yet, or it did not take it. */
+static exo_task_t give_keys_bell(struct console_ring *keys, cap_id_t bell) {
+    exo_task_t producer = console_ring_producer(keys);
+    cap_id_t shared = producer ? sys_cap_dup(bell, sys_getpid(), CAP_RIGHT_WRITE | CAP_RIGHT_GRANT) : EXO_INVALID_CAP;
+    if (shared == EXO_INVALID_CAP) return 0;
     console_ring_name_bell(keys, shared);
-    if (sys_cap_transfer(console_ring_producer(keys), shared, CAP_RIGHT_WRITE) != 0)
-        give_up("[console] ERROR: The input driver did not take the console doorbell.\n");
+    if (sys_cap_transfer(producer, shared, CAP_RIGHT_WRITE) == 0) return producer;
+    sys_cap_revoke(shared);
+    return 0;
 }
 
 /* Read the log out, as it is now, and set the window on it. A read begins at the oldest
@@ -165,7 +161,22 @@ void console_task(void) {
     if (sys_cap_transfer(init, cells_bell, CAP_RIGHT_WRITE | CAP_RIGHT_GRANT) != 0)
         give_up("[console] ERROR: Could not send the doorbell for the shell's cells.\n");
 
-    share_keys_bell(keys);
+    /* The doorbell the input driver rings. The driver that holds a capability for it is
+     * the ring's producer; when that task is gone the kernel says so at this doorbell's
+     * bit, and the next one the ring names is given one (below): init starts an input
+     * driver again that has ended. */
+    cap_id_t keys_bell = sys_mailbox_create_doorbell();
+    bell = keys_bell == EXO_INVALID_CAP ? 0 : exo_own_cap(keys_bell, own, OWN_CAPS_MAX);
+    if (!bell) give_up("[console] ERROR: No doorbell for the input driver.\n");
+    uint64_t driver_gone = 1ULL << (32 + (uint32_t)bell->resource);
+    uint64_t deadline = exo_deadline_ms(INPUT_TIMEOUT_MS);
+    while (console_ring_producer(keys) == 0) {
+        if (exo_deadline_passed(deadline)) give_up("[console] ERROR: The input driver did not start.\n");
+        sys_yield();
+    }
+    exo_task_t producer = give_keys_bell(keys, keys_bell);
+    if (!producer) give_up("[console] ERROR: The input driver did not take the console doorbell.\n");
+    bool looking = false; /* for a new input driver, until `deadline` */
     cap_id_t shell_bell = EXO_INVALID_CAP;
     console_ring_announce_producer(shell_ring, (exo_task_t)sys_getpid());
 
@@ -178,21 +189,47 @@ void console_task(void) {
         /* Clear the wake-up reasons first, then look at every source, then sleep: a
          * reason that arrives in between makes the wait return at once. */
         uint64_t reasons = sys_mailbox_take_doorbells();
-        for (cap_id_t sent; (sent = sys_cap_recv()) != EXO_INVALID_CAP;) {
-            /* The shell's doorbell for what is typed, if the shell names it so; anything
-             * else was sent to wake this task. Only the last one named is kept. */
+        bool typed = false, redraw = false;
+        exo_task_t sender = 0;
+        for (cap_id_t sent; (sent = sys_cap_recv_from(EXO_INVALID_CAP, &sender)) != EXO_INVALID_CAP;) {
+            /* The shell's doorbell for what is typed, if the shell names it so. A
+             * doorbell from init is a new display driver's, where the display has a
+             * driver: init starts one again that has ended, and the new one's doorbell
+             * is the one to ring from here on. Anything else was sent to wake this task.
+             * Only the last of each is kept. */
             cap_id_t unused = sent;
             if (sent == console_ring_bell(shell_ring)) {
                 unused = shell_bell;
                 shell_bell = sent;
+                typed = true; /* rung once below: what the ring held before it came was unannounced */
+            } else if (sender == init && display_bell != EXO_INVALID_CAP &&
+                       exo_own_cap_type(sent, own, OWN_CAPS_MAX) == CAP_DOORBELL) {
+                unused = display_bell;
+                display_bell = sent;
+                redraw = true;
             }
             if (unused != EXO_INVALID_CAP) sys_cap_revoke(unused);
         }
+        /* The input driver is gone, or the ring names another than the one that has this
+         * task's doorbell: the new one is given one. Until it is there this task looks
+         * again each time round, without sleeping, for as long as a driver is given to
+         * start at boot; after that it sleeps, and still looks whenever it wakes. */
+        if (reasons & driver_gone) {
+            looking = true;
+            deadline = exo_deadline_ms(INPUT_TIMEOUT_MS);
+        }
+        if (console_ring_producer(keys) != producer) {
+            exo_task_t given = give_keys_bell(keys, keys_bell);
+            if (given) {
+                producer = given;
+                looking = false;
+            }
+        }
+        if (looking && exo_deadline_passed(deadline)) looking = false;
         /* The shell says it is ending, or a task that could ring for its cells is gone
          * (the reasons' upper half): there is no shell to be a console for. */
         if (console_ring_is_shut_down(shell_ring) || ((reasons >> 32) & shell_wrote)) end(keys);
 
-        bool typed = false, redraw = false;
         for (char ch; console_ring_take(keys, &ch);) {
             enum console_action action = console_key_action(shown, sign.signed_in, ch);
             switch (action) {
@@ -252,6 +289,7 @@ void console_task(void) {
             console_show_cells(display, shown == CONSOLE_SHELL ? shell_cells : log_cells);
             if (display_bell != EXO_INVALID_CAP) sys_mailbox_ring(display_bell);
         }
-        if (sys_mailbox_wait(true) != 0) sys_exit(1);
+        if (looking) sys_yield();
+        else if (sys_mailbox_wait(true) != 0) sys_exit(1);
     }
 }

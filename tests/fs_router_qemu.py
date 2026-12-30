@@ -50,6 +50,9 @@ def main():
     parser.add_argument("--console-switch-test", action="store_true",
                         help="F11, F12 and F10 switch the display between the sign-in console, the "
                              "console log and the shell, on a disk with an account and forge.elf")
+    parser.add_argument("--driver-restart-test", action="store_true",
+                        help="the shell of a build with -DEXO_DRIVER_RESTART_TEST ends drivers, and "
+                             "the first task starts them again")
     parser.add_argument("--console-no-account-test", action="store_true",
                         help="on a disk made without an account nobody signs in")
     parser.add_argument("--pool-test", action="store_true")
@@ -220,7 +223,9 @@ def main():
                     raise RuntimeError("Invalid disk was not rejected during bootstrap")
                 print(f"Invalid filesystem rejected ({args.cpus} CPU(s))")
                 return
-            wait_for(b"exo> ")
+            # The shell of a driver-restart build ends drivers before its prompt, each
+            # after it has settled.
+            wait_for(b"exo> ", timeout=90 if args.driver_restart_test else 30)
             # A driver that cannot start its device says so and ends with an error, and the
             # boot goes on without it: a display nobody draws, say. No task ends that way
             # on the way to the prompt.
@@ -333,6 +338,21 @@ def main():
                           b"ERROR: Failed to write file via fs_server.")
                 finish_fault_test()
                 print(f"AHCI write error quarantine passed ({args.cpus} CPU(s))")
+                return
+
+            if args.driver_restart_test:
+                # Before anything is typed: in one of the two builds the machine has no
+                # input driver by now, and in the other a driver may still be starting.
+                import driver_restart_qemu
+                import guest_screen
+                summary = driver_restart_qemu.check(
+                    mode=driver_restart_qemu.built_mode(),
+                    console=lambda: bytes(output),
+                    run_shell=lambda line, expected: run_shell(line, expected, routed=False),
+                    wait_for=wait_for,
+                    press=lambda key: qmp("human-monitor-command", {"command-line": f"sendkey {key} 30"}),
+                    screen=lambda: guest_screen.rows(qmp, directory, PC))
+                print(f"Driver restart: {summary} ({args.cpus} CPU(s))")
                 return
 
             caps = run_shell("caps", b"CAP_ID", routed=False)

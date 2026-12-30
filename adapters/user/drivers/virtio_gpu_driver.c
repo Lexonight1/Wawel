@@ -12,9 +12,10 @@
  * doorbell; this task draws the rows that changed and has the device show them. It
  * sleeps until that doorbell or the device's interrupt line wakes it.
  *
- * It is handed three capabilities by init, told apart by type: the GPU's interrupt line,
- * the device's queue, which the kernel keeps (ports/outbound/device_queue.h), and the
- * frame of the cells. It maps no register of the device. It makes the doorbell itself and
+ * It is handed four capabilities by init, told apart by type: the GPU's interrupt line,
+ * the device's queue, which the kernel keeps (ports/outbound/device_queue.h), the frame
+ * of the cells, and a doorbell of init's, which it never rings: holding it is how init
+ * learns that this task has ended (driver_supervise.h). It maps no register of the device. It makes the doorbell itself and
  * sends it back to init, which passes it on to the task that writes the cells. The
  * memory for a command and its answer, for a row of pixels and for a copy of the cells
  * are frames of its own; the kernel pins those the device is told of. */
@@ -35,17 +36,22 @@ static void own_frame(uint64_t vaddr) {
         give_up("[virtio gpu] ERROR: No memory for the display.\n");
 }
 
-/* Stop the device and end: with the status of an end in order if it stopped. */
-static __attribute__((noreturn)) void stop(cap_id_t queue_cap, const char *why) {
+/* Stop the device and end. With `why`, that is said and the task ends with an error.
+ * Without, it is an end in order, because nobody writes the cells any more: `watch` is
+ * given back first, so that nobody starts this task again. */
+static __attribute__((noreturn)) void stop(cap_id_t queue_cap, cap_id_t watch, const char *why) {
     bool stopped = sys_queue_end(queue_cap) == 0;
     if (why) give_up(why);
+    sys_cap_revoke(watch);
     sys_exit(stopped ? 0 : 1);
 }
 
 void virtio_gpu_driver_task(void) {
     cap_id_t irq_cap = EXO_INVALID_CAP, queue_cap = EXO_INVALID_CAP, cells_cap = EXO_INVALID_CAP;
+    cap_id_t watch = EXO_INVALID_CAP;
     exo_task_t init = 0;
-    while (irq_cap == EXO_INVALID_CAP || queue_cap == EXO_INVALID_CAP || cells_cap == EXO_INVALID_CAP) {
+    while (irq_cap == EXO_INVALID_CAP || queue_cap == EXO_INVALID_CAP || cells_cap == EXO_INVALID_CAP ||
+           watch == EXO_INVALID_CAP) {
         struct exo_cap_info own[8];
         cap_id_t cap;
         while ((cap = sys_cap_recv_from(EXO_INVALID_CAP, &init)) == EXO_INVALID_CAP) sys_yield();
@@ -53,6 +59,7 @@ void virtio_gpu_driver_task(void) {
         case CAP_IRQ:          irq_cap = cap; break;
         case CAP_DEVICE_QUEUE: queue_cap = cap; break;
         case CAP_FRAME:        cells_cap = cap; break;
+        case CAP_DOORBELL:     watch = cap; break;
         default:
             give_up("[virtio gpu] ERROR: Handed a capability it cannot identify!\n");
         }
@@ -75,29 +82,32 @@ void virtio_gpu_driver_task(void) {
     struct virtio_gpu gpu;
     if (!virtio_gpu_start(&gpu, queue_cap, (uint8_t *)COMMANDS_VADDR, (uint32_t *)BAND_VADDR, (uint16_t *)SHOWN_VADDR))
         give_up("[virtio gpu] ERROR: The device is not a GPU this driver can drive.\n");
+    /* The line may be held back from before this task was started, if a driver before it
+     * ended between an interrupt and saying it had served it. */
+    if (sys_irq_done(irq_cap) != 0) sys_exit(1);
 
     for (;;) {
         /* Clear the wake-up reasons first, then look at every source, then sleep: a
          * reason that arrives in between makes the wait return at once. The reasons'
          * upper half says a task that could ring one of this task's doorbells is gone:
          * nobody writes the cells any more. */
-        if (sys_mailbox_take_doorbells() >> 32) stop(queue_cap, 0);
+        if (sys_mailbox_take_doorbells() >> 32) stop(queue_cap, watch, 0);
         for (cap_id_t sent; (sent = sys_cap_recv()) != EXO_INVALID_CAP;) sys_cap_revoke(sent);
 
         int64_t pending = sys_irq_wait(irq_cap);
         if (pending < 0) sys_exit(1); /* the capability was revoked */
         if (pending > 0) {
             enum virtio_gpu_result result = virtio_gpu_interrupt(&gpu);
-            if (result == GPU_REFUSED) stop(queue_cap, "[virtio gpu] ERROR: The device refused a command.\n");
+            if (result == GPU_REFUSED) stop(queue_cap, watch, "[virtio gpu] ERROR: The device refused a command.\n");
             if (result == GPU_BROKEN)
-                stop(queue_cap, "[virtio gpu] ERROR: The device returned what it was never given.\n");
+                stop(queue_cap, watch, "[virtio gpu] ERROR: The device returned what it was never given.\n");
             /* The device's interrupt is acknowledged, so its line has dropped: let it
              * interrupt again. */
             if (sys_irq_done(irq_cap) != 0) sys_exit(1);
         }
         /* With nothing sent and no interrupt taken there is nothing more to look at. */
         enum virtio_gpu_step step = virtio_gpu_step(&gpu, cells);
-        if (step == GPU_UNSENT) stop(queue_cap, "[virtio gpu] ERROR: The kernel did not take a command.\n");
+        if (step == GPU_UNSENT) stop(queue_cap, watch, "[virtio gpu] ERROR: The kernel did not take a command.\n");
         if (step != GPU_SENT && pending == 0 && sys_mailbox_wait(true) != 0) sys_exit(1);
     }
 }

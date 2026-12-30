@@ -147,3 +147,86 @@ gives one task every user's sectors and takes the choice of the boot disk out of
 kernel. The name server took what this note found for it: a name follows its task, and
 the names of the system's services are kept for those entitled to them, as MINIX 3's
 data store keeps its names current through the one task that restarts.
+
+## Restarting the drivers that are tasks (2026-12-29)
+
+The keyboards', the display's and the serial ports' drivers are tasks and were not
+started again when they ended. The same paper has what a restart needs besides the
+block driver's case above. Section 5.1, how an end is seen:
+
+> When a server or driver crashes, panics or exits for another reason, the process
+> manager will notify the reincarnation server with a SIGCHLD signal, according to the
+> POSIX specification. At that point it collects and inspects the exit status of the
+> exitee
+
+and, for a driver that is stuck and not gone, "the reincarnation server can periodically
+request drivers to send a heartbeat message. Failing to respond N consecutive times
+causes recovery to be initiated". Section 5.2, when to start it again: the recovery
+script may "restart the component, possibly after an exponentially increasing delay to
+prevent bogging down the system in the event of repeated failures" ("Binary exponential
+backoff is used before restarting", figure 2). Section 6.3, what a restart cannot give
+back for a driver like these:
+
+> Character device drivers cannot be transparently recovered, since it is impossible to
+> tell whether data was lost. [...] If an input stream is interrupted due to a device
+> driver crash, input might be lost because it can only be read from the controller
+> once.
+
+### What holds in this kernel (read 2026-12-29)
+
+* A task learns of another's end through a doorbell the other holds a capability to
+  ring: `exo_notification_task_exit()` in `ports/inbound/syscall_notify.c` sets that
+  doorbell's bit among the dead ones, which `sys_mailbox_take_doorbells()` returns in
+  its upper half. There is no exit status to collect and no signal to the spawner.
+* When a task ends, its room in the capability table goes back to its spawner at once
+  if it ended itself (`sched_cleanup_task()`), and the task it took from what its
+  spawner may spawn when it is cleared away (`release_slot()`), which waits until it is
+  off every CPU.
+* The first task gives the shell every task it may still spawn, all its room but 8, and
+  the pool of time slices, which cannot be copied. A dead driver's slice goes back to
+  the pool. There are 32 slices and at most 16 tasks.
+* The kernel resets a virtio device when the task that drove its queue ends
+  (`arch_devices_task_exit()`), before the first task can run again, and refuses the
+  device to anyone if the reset did not take.
+* An interrupt line that has fired is held back until its driver says it has served the
+  device (`SYS_IRQ_DONE`, on the PLIC and the GIC); a PS/2 controller that holds a byte
+  interrupts again only once the byte is read.
+* A task has no way to sleep for a time: it sleeps until a doorbell or a message.
+
+### What was built
+
+* **The end is seen through a doorbell.** Init makes a doorbell for each driver and
+  hands the driver a capability to ring it, which the driver only holds. It is MINIX
+  3's first three ways of seeing a defect (exit, exception, killed) and not the fourth:
+  nothing asks a driver whether it is still alive, so a driver that is stuck is not
+  seen. A driver that ends in order, at shutdown, gives the capability back first.
+* **Init starts it again with what it kept:** the right to the machine's devices, the
+  frame the driver shares with the task on its other side, and one of three time slices
+  it takes before the pool goes to the shell (`EXO_DRIVER_RESTARTS`). The room and the
+  task the dead driver gives back are what the new one takes.
+* **No backoff, because nothing here can wait without a CPU; a count and the clock
+  instead** (`adapters/user/drivers/driver_supervise.h`). A driver that ends within two
+  seconds of its start is left: it would end the same way. Three restarts in a boot,
+  all drivers together, and then a driver that ends is left.
+* **Nothing is given back that was lost.** A key pressed while there was no driver is
+  gone, as the paper says it must be; a second PS/2 driver reads the controller once at
+  its start so that a byte left there does not stop the keyboard for good. The display
+  loses nothing: its new driver draws the cells again, which its other side kept.
+* **The other side finds the new driver itself.** An input ring's consumer holds the
+  doorbell the producer rings, so the kernel tells it when the producer is gone; it
+  gives the next producer the ring names a capability for that doorbell. A display's
+  new driver makes a new doorbell, which init hands to the console task.
+
+* **Found by running it: a key that waited for the next key, and a key that is lost.**
+  A new input driver is given the consumer's doorbell only after it has started its
+  device, so a key from in between sat in the ring unannounced until the next key; a
+  producer now rings a doorbell once on receiving it. And a key pressed in the first
+  milliseconds after init says the driver was started is lost on a virtio keyboard,
+  because QEMU's device (`papers/driver-restart/qemu_hw_input_virtio-input.c`,
+  `virtio_input_send()`) returns at once while its driver has not said it is ready, and
+  drops a report it has no buffer for. Measured on RISC-V at 4 CPUs: lost in 2 runs of
+  6 when pressed at the moment of init's line, in none of 24 when pressed 20 ms or more
+  later. That is the paper's "input might be lost", and nothing is done about it.
+
+Not done: a heartbeat; a restart of the console task, which holds who has signed in, or
+of the filesystem's servers, which the shell starts; more than three restarts in a boot.

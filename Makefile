@@ -66,7 +66,7 @@ print-user-toolchain:
 $(BUILD):
 	mkdir -p $(BUILD)
 
-.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-cap-account test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-virtio-task-queue test-riscv-mmu test-riscv-memory-map test-fdt test-elf-loader test-tsc test-acpi test-syscall-frame test-fs-ring test-console-ring test-console-log test-console-text test-console-switch test-ring-races test-fs-router-pool test-fs-server-async test-fs-power-loss test-pbkdf2 test-sign-in test-ns test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-sched-family test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-elf-loader fuzz-exofs-mount dev-image run-dev
+.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-cap-account test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-virtio-task-queue test-riscv-mmu test-riscv-memory-map test-fdt test-elf-loader test-tsc test-acpi test-syscall-frame test-fs-ring test-console-ring test-console-log test-console-text test-console-switch test-ring-races test-fs-router-pool test-fs-server-async test-fs-power-loss test-pbkdf2 test-sign-in test-driver-supervise test-ns test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-sched-family test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-elf-loader fuzz-exofs-mount dev-image run-dev
 force_cflags:
 
 # Host tests: Linux programs built from the kernel's own sources.
@@ -232,6 +232,9 @@ test-sign-in: | $(BUILD)
 	python3 tools/mkfs_exo.py --root-password wawel --root-salt 000102030405060708090a0b0c0d0e0f $(BUILD)/sign_in_account.img ports/outbound/exo_config.h adapters/user/readme.txt > /dev/null
 	python3 tools/mkfs_exo.py $(BUILD)/sign_in_none.img ports/outbound/exo_config.h adapters/user/readme.txt > /dev/null
 	$(call host_test,sign_in_test,-O2 tests/sign_in_test.c,$(BUILD)/sign_in_account.img $(BUILD)/sign_in_none.img)
+
+test-driver-supervise: | $(BUILD)
+	$(call host_test,driver_supervise_test,tests/driver_supervise_test.c)
 
 test-ns: | $(BUILD)
 	$(call host_test,ns_test,tests/ns_test.c)

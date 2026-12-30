@@ -2,7 +2,7 @@
 # The full regression: every host test target, the C host tests again under the
 # sanitizers, each fuzz target for a minute, the QEMU suites on the normal build and on
 # each test-flag build, the RISC-V machine's suite and the PC's suites again on that
-# machine, the same for the ARM machine, and three boot loops (460 boots). About 31 minutes.
+# machine, the same for the ARM machine, and three boot loops (460 boots). About 33 minutes.
 #
 #   tests/regression.sh [log-directory]        (default: build/regression)
 #
@@ -143,6 +143,11 @@ rv rv_queue_attack_4 python3 tests/queue_attack_qemu.py --cpus 4
 rv_build -DEXO_CONSOLE_LOG_TEST
 rv rv_console_log_1  python3 tests/console_log_qemu.py --cpus 1
 rv rv_console_log_4  python3 tests/console_log_qemu.py --cpus 4
+rv_build -DEXO_DRIVER_RESTART_TEST=1
+rv rv_restart_1      python3 tests/driver_restart_qemu.py --cpus 1
+rv rv_restart_4      python3 tests/driver_restart_qemu.py --cpus 4
+rv_build -DEXO_DRIVER_RESTART_TEST=2
+rv rv_restart_left   python3 tests/driver_restart_qemu.py --cpus 4
 rv_build
 
 build
@@ -220,6 +225,12 @@ run trace_tcg        python3 tests/trace_qemu.py --cpus 1 --no-apic
 build -DEXO_CONSOLE_LOG_TEST
 run console_log_kvm  python3 tests/console_log_qemu.py --cpus 4 --kvm
 run console_log_tcg  python3 tests/console_log_qemu.py --cpus 1 --no-apic
+# A driver that ends is started again, as often as the first task keeps time for.
+build -DEXO_DRIVER_RESTART_TEST=1
+run restart_kvm      python3 tests/driver_restart_qemu.py --cpus 4 --kvm
+run restart_tcg      python3 tests/driver_restart_qemu.py --cpus 1 --no-apic
+build -DEXO_DRIVER_RESTART_TEST=2
+run restart_left     python3 tests/driver_restart_qemu.py --cpus 4 --kvm
 build -DEXO_NO_DISPLAY_TEST
 run no_display_kvm   $ROUTER --cpus 4 --normal-build --no-display --ahci --ahci-irq --kvm
 run no_display_tcg   $ROUTER --cpus 1 --no-apic --normal-build --no-display
@@ -267,6 +278,11 @@ arm arm_queue_attack_4 python3 tests/queue_attack_qemu.py --cpus 4
 arm_build -DEXO_CONSOLE_LOG_TEST
 arm arm_console_log_1 python3 tests/console_log_qemu.py --cpus 1
 arm arm_console_log_4 python3 tests/console_log_qemu.py --cpus 4
+arm_build -DEXO_DRIVER_RESTART_TEST=1
+arm arm_restart_1    python3 tests/driver_restart_qemu.py --cpus 1
+arm arm_restart_4    python3 tests/driver_restart_qemu.py --cpus 4
+arm_build -DEXO_DRIVER_RESTART_TEST=2
+arm arm_restart_left python3 tests/driver_restart_qemu.py --cpus 4
 arm_build
 
 echo "## boot loops"

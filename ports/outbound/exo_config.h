@@ -64,6 +64,13 @@
  * pinned on the driver's count, and a keyboard's holds one for each of 64 events. */
 #define EXO_QUEUE_DRIVER_CAPS     96
 #define EXO_INIT_KEEPS_CAPS       8    /* what the first task keeps when it starts the shell */
+/* How often the first task starts a driver again that has ended, all drivers together:
+ * it keeps that many time slices back when it hands the rest on, since a task without
+ * one never runs and the right to take slices is the shell's from then on. */
+#define EXO_DRIVER_RESTARTS       3
+/* A driver that ends sooner than this after it was started is not started again: it
+ * would end the same way. */
+#define EXO_DRIVER_SETTLE_MS      2000U
 #define EXO_NS_CAPS               16   /* the name server: a request's frame at a time */
 /* A filesystem worker: the 28 buffers and the ring it shares with the router, its
  * completion queue, a pin for each request the disk holds, its own scratch frames. */
