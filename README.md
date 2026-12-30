@@ -363,7 +363,7 @@ Copyright (c) 2026 David J. Siembab.
 
 This system is **source-available**, under the [PolyForm Noncommercial License 1.0.0](LICENSE). You may read, run, change and share it for any noncommercial purpose: study, research, hobby projects, and use by schools, charities, public research and government institutions are all permitted by its terms. It is not open source in the formal sense, because a commercial purpose is not permitted.
 
-**For a commercial licence**, write to the copyright holder through <https://github.com/Lexonight1>.
+**For a commercial licence**, see [COMMERCIAL.md](COMMERCIAL.md): what needs one, what does not, and how to ask.
 
 Whoever passes the software on must pass on the terms and the `Required Notice:` line in [NOTICE](NOTICE) with it.
 
