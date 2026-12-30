@@ -8,9 +8,9 @@ Pull requests are not accepted at present, and a patch attached to an issue will
 merged.
 
 The reason is the licence, not the quality of anyone's work. Wawel is source-available
-under the [PolyForm Noncommercial License 1.0.0](LICENSE), and commercial licences are
+under the [PolyForm Strict License 1.0.0](LICENSE), and every other licence is
 granted separately by its one copyright holder. A patch from anyone else would be that
-person's copyright, and could not be licensed commercially without an agreement with them.
+person's copyright, and could not be licensed by the author without an agreement with them.
 Until there are terms for that, the code has one author.
 
 If that changes, this file will say what the terms are.
@@ -26,6 +26,7 @@ If that changes, this file will say what the terms are.
 
 ## Using the code yourself
 
-The licence lets you read, run, change and share the code for any noncommercial purpose,
-and that includes keeping a fork with your own changes. For a commercial purpose, write
-to the copyright holder through <https://github.com/Lexonight1>.
+The licence lets you read, build and run the code for a noncommercial purpose. It does
+not let you pass the code on or change it, so it does not cover a copy with your own
+changes. For that, or for a commercial purpose, write to the copyright holder through
+<https://github.com/Lexonight1> ([COMMERCIAL.md](COMMERCIAL.md)).

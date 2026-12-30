@@ -1,13 +1,14 @@
 Wawel, a 64-bit capability exokernel
 
-Required Notice: Copyright (c) 2026 David J. Siembab (https://github.com/Lexonight1)
+Copyright (c) 2026 David J. Siembab (https://github.com/Lexonight1)
 
-This software is made available under the PolyForm Noncommercial License 1.0.0. Its
-terms are in the file LICENSE and at
-https://polyformproject.org/licenses/noncommercial/1.0.0
+This software is made available under the PolyForm Strict License 1.0.0. Its terms are
+in the file LICENSE and at
+https://polyformproject.org/licenses/strict/1.0.0
 
-Any noncommercial purpose is permitted by those terms. A commercial purpose is not. For
-a commercial licence, write to the copyright holder through
+Those terms permit using the software for a noncommercial purpose. They do not permit
+distributing it, or making changes or new works based on it. For a licence to do
+either, or for a commercial purpose, write to the copyright holder through
 https://github.com/Lexonight1
 
 Not under those terms: the glyphs of the display font in

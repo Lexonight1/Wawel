@@ -60,7 +60,7 @@ Fetched and kept in git, because their own terms allow copying:
 
 | File | What it is | Fetched from | On |
 |---|---|---|---|
-| `../LICENSE` | The PolyForm Noncommercial License 1.0.0, the terms this project is published under. Byte for byte the official text (sha256 `ffcca38841adb694b6f380647e15f17c446a4d1656fed51a1e2041d064c94cc8`); the same 700 words, wrapped differently, as `PolyForm-Noncommercial-1.0.0.md` at tag `1.0.0` of github.com/polyformproject/polyform-licenses. | https://polyformproject.org/licenses/noncommercial/1.0.0.txt | 2026-12-27 |
+| `../LICENSE` | The PolyForm Strict License 1.0.0, the terms this project is published under since 2026-12-29. Byte for byte the official text (sha256 `e2361f52ad5be22b937a6e983c824a534c5cffa454b6c34af2f8ce0c2cdf7c1a`); the same 562 words, wrapped differently, as `PolyForm-Strict-1.0.0.md` at tag `1.0.0` of github.com/polyformproject/polyform-licenses. Until that day it was the PolyForm Noncommercial License 1.0.0 (sha256 `ffcca38841adb694b6f380647e15f17c446a4d1656fed51a1e2041d064c94cc8`, https://polyformproject.org/licenses/noncommercial/1.0.0.txt, fetched 2026-12-27). | https://polyformproject.org/licenses/strict/1.0.0.txt | 2026-12-29 |
 | `licences/polyform-licence-texts-terms.md` | The terms the PolyForm licence texts themselves are under (`LICENSE.md` of that repository): they may be copied; a changed text must drop the PolyForm name. | https://raw.githubusercontent.com/polyformproject/polyform-licenses/1.0.0/LICENSE.md | 2026-12-27 |
 
 ## Notes

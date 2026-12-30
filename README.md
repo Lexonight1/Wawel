@@ -25,7 +25,7 @@ make ARCH=aarch64 run    # ARM, on this terminal
 
 Type `help` at the `exo>` prompt. On a machine with a display, F11 shows the sign-in console (the password of an image the build makes is `wawel`), F12 then shows the kernel's console log, and F10 goes back to the shell. What you need installed is under [Building & Running](#building--running).
 
-Wawel is source-available for noncommercial use, not open source: see [Licence](#licence). It runs under QEMU only and is not in production use. Bug reports are welcome; patches are not accepted for now ([CONTRIBUTING.md](CONTRIBUTING.md)), and a security hole is reported privately ([SECURITY.md](SECURITY.md)).
+Wawel is source-available, not open source: it may be read and run for a noncommercial purpose, and not passed on or changed, without a licence from its author. See [Licence](#licence). It runs under QEMU only and is not in production use. Bug reports are welcome; patches are not accepted for now ([CONTRIBUTING.md](CONTRIBUTING.md)), and a security hole is reported privately ([SECURITY.md](SECURITY.md)).
 
 The rest of this file is reference: how the source is laid out, the design's main points, the memory and disk layout, the system calls, the ports, the shell's commands and the AHCI driver. The rules the code is built to, each with its reason, its date and the test that holds it, and what is known not to work yet, are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -361,10 +361,8 @@ AHCI test commands are in [TESTING.md](TESTING.md#ahci).
 
 Copyright (c) 2026 David J. Siembab.
 
-This system is **source-available**, under the [PolyForm Noncommercial License 1.0.0](LICENSE). You may read, run, change and share it for any noncommercial purpose: study, research, hobby projects, and use by schools, charities, public research and government institutions are all permitted by its terms. It is not open source in the formal sense, because a commercial purpose is not permitted.
+This system is **source-available**, under the [PolyForm Strict License 1.0.0](LICENSE). You may read it, build it and run it for a noncommercial purpose, as that licence defines one. You may not distribute it, and you may not make changes or new works based on it. It is not open source.
 
-**For a commercial licence**, see [COMMERCIAL.md](COMMERCIAL.md): what needs one, what does not, and how to ask.
-
-Whoever passes the software on must pass on the terms and the `Required Notice:` line in [NOTICE](NOTICE) with it.
+**For a commercial licence, or a licence to distribute or change the code**, see [COMMERCIAL.md](COMMERCIAL.md): what needs one, what does not, and how to ask. The copyright notice is in [NOTICE](NOTICE).
 
 One part is not under those terms: the glyphs of the display driver's font (`adapters/user/drivers/font_8x16.h`) are Spleen 8x16 by Frederic Cambus, under the BSD 2-Clause licence, whose text is kept in that file.
