@@ -19,7 +19,7 @@ static inline void arch_write_satp(uint64_t satp) {
 }
 
 static inline void arch_flush_page(uint64_t virt_addr) {
-    __asm__ volatile ("sfence.vma %0" : : "r"(virt_addr) : "memory");
+    __asm__ volatile ("sfence.vma %0" : : "r"((uintptr_t)virt_addr) : "memory");
 }
 
 #endif /* !_ARCH_RISCV_COMMON_SATP_H_ */

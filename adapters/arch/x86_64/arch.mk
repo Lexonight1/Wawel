@@ -9,10 +9,10 @@ include adapters/arch/x86_common/arch.mk
 ARCH_CFLAGS = -m64 -mno-red-zone -mno-sse -mno-sse2 -mno-mmx -mcmodel=small \
               -mstack-protector-guard=global
 # Places the kernel at 1 MiB and the built-in drivers' code where tasks can run it.
-ARCH_LINKER_SCRIPT = adapters/arch/x86_64/linker.ld
+ARCH_LINKER_SCRIPT = adapters/arch/x86_common/linker.ld
 
 $(BUILD)/%.o: %.S | $(BUILD)
-	$(NASM) -f elf64 $< -o $@
+	$(NASM) -f elf64 -DX86_BITS=64 $< -o $@
 
 # $(call arch_run,<image>): boot it in QEMU with the console on this terminal.
 arch_run = qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -drive format=raw,file=$(1) -serial stdio -no-reboot

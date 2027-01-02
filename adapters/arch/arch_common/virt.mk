@@ -9,9 +9,7 @@ ARCH_KERNEL_DIRS = adapters/virtio
 VIRT_BOOT_OBJS = tree_entropy tree_memory_map tree_boot_volume tree_storage tree_devices
 VIRT_OBJS      = boot_tasks machine_syscall fdt virtio_blk compiler_support virtio_task_queue virtio_task_queue_syscall
 VIRT_DRIVERS   = virtio_kbd_driver virtio_gpu_driver shell_loader console_task
-# Linked into every user program: the functions GCC calls of its own accord on these
-# targets (memset(), memcpy(), on RISC-V a libgcc routine).
-ARCH_USER_LIBS    = $(BUILD)/user_compiler_support.o
+include adapters/arch/arch_common/compiler_support.mk
 
 $(BUILD)/%.o: %.S | $(BUILD)
 	$(CC) $(ARCH_CFLAGS) $(ARCH_INC) -MMD -MP -c $< -o $@

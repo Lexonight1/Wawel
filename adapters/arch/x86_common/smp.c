@@ -4,12 +4,12 @@
 #include "cpu.h"
 #include "gdt.h"
 #include "idt.h"
+#include "size_arch.h"
 #include "mmu.h"
 #include "clock.h"
 #include "console.h"
 
 #define MSR_IA32_APIC_BASE 0x0000001BU
-#define MSR_IA32_GS_BASE   0xC0000101U
 
 #define LAPIC_REG_ID       0x0020U
 #define LAPIC_REG_EOI      0x00B0U
@@ -31,7 +31,7 @@ struct per_cpu_local {
 struct __attribute__((packed)) ap_mailbox {
     uint64_t stack_top;
     uint64_t entry_fn;
-    uint64_t pml4_phys;
+    uint64_t root_phys;
     uint32_t cpu_idx;
 };
 
@@ -41,7 +41,7 @@ extern const uint8_t ap_trampoline_end[];
 static struct per_cpu_local cpu_locals[EXO_MAX_CPUS];
 static uint8_t ap_stacks[EXO_MAX_CPUS][AP_STACK_SIZE] __attribute__((aligned(16)));
 static uint32_t detected_cpus = 1;
-static volatile uint32_t *lapic_mmio = (volatile uint32_t *)0xFEE00000ULL;
+static volatile uint32_t *lapic_mmio = (volatile uint32_t *)(uintptr_t)0xFEE00000U;
 
 static bool lapic_ready;
 
@@ -67,7 +67,7 @@ static void lapic_enable(void) {
 }
 
 static void set_cpu_gs(uint32_t cpu_idx) {
-    cpu_write_msr(MSR_IA32_GS_BASE, (uint64_t)&cpu_locals[cpu_idx]);
+    x86_set_gs(cpu_idx, &cpu_locals[cpu_idx]);
 }
 
 uint32_t arch_cpu_id(void) {
@@ -132,7 +132,7 @@ static const struct acpi_rsdp *find_rsdp(void) {
     uint64_t ebda = (uint64_t)ebda_seg << 4;
     if (ebda >= 0x80000ULL && ebda < 0xA0000ULL) {
         for (uint64_t addr = ebda; addr + 20 <= ebda + 1024; addr += 16) {
-            const struct acpi_rsdp *r = (const struct acpi_rsdp *)addr;
+            const struct acpi_rsdp *r = (const struct acpi_rsdp *)(uintptr_t)addr;
             if (r->signature[0] == 'R' && r->signature[1] == 'S' &&
                 r->signature[2] == 'D' && r->signature[3] == ' ' &&
                 r->signature[4] == 'P' && r->signature[5] == 'T' &&
@@ -143,7 +143,7 @@ static const struct acpi_rsdp *find_rsdp(void) {
         }
     }
     for (uint64_t addr = 0xE0000ULL; addr + 20 <= 0x100000ULL; addr += 16) {
-        const struct acpi_rsdp *r = (const struct acpi_rsdp *)addr;
+        const struct acpi_rsdp *r = (const struct acpi_rsdp *)(uintptr_t)addr;
         if (r->signature[0] == 'R' && r->signature[1] == 'S' &&
             r->signature[2] == 'D' && r->signature[3] == ' ' &&
             r->signature[4] == 'P' && r->signature[5] == 'T' &&
@@ -161,7 +161,7 @@ static const struct acpi_rsdp *find_rsdp(void) {
 #define AP_ONLINE_TIMEOUT_US 1000000ULL
 
 void ap_entry_c(uint32_t cpu_idx) {
-    gdt_init_cpu(cpu_idx, (uint64_t)&ap_stacks[cpu_idx][AP_STACK_SIZE]);
+    gdt_init_cpu(cpu_idx, (uintptr_t)&ap_stacks[cpu_idx][AP_STACK_SIZE]);
     set_cpu_gs(cpu_idx);
     idt_load_ap();
     cpu_init_ap();
@@ -196,9 +196,9 @@ void arch_smp_init(uint64_t bsp_idle_stack_top) {
         lapic_phys = madt->lapic_addr;
     }
 
-    uint64_t k_pml4 = mmu_current_space();
-    mmu_map_page(k_pml4, lapic_phys, lapic_phys, MMU_MAP_WRITE | MMU_MAP_NOCACHE);
-    lapic_mmio = (volatile uint32_t *)lapic_phys;
+    uint64_t kernel_space = mmu_current_space();
+    mmu_map_page(kernel_space, lapic_phys, lapic_phys, MMU_MAP_WRITE | MMU_MAP_NOCACHE);
+    lapic_mmio = (volatile uint32_t *)(uintptr_t)lapic_phys;
     lapic_enable();
 
     uint32_t bsp_apic_id = lapic_read(LAPIC_REG_ID) >> 24;
@@ -219,7 +219,7 @@ void arch_smp_init(uint64_t bsp_idle_stack_top) {
                     cpu_locals[idx].cpu_idx = idx;
                     cpu_locals[idx].apic_id = la->apic_id;
                     cpu_locals[idx].online  = 0;
-                    cpu_locals[idx].idle_stack_top = (uint64_t)&ap_stacks[idx][AP_STACK_SIZE];
+                    cpu_locals[idx].idle_stack_top = (uintptr_t)&ap_stacks[idx][AP_STACK_SIZE];
                 }
             }
             p += eh->length;
@@ -232,19 +232,19 @@ void arch_smp_init(uint64_t bsp_idle_stack_top) {
 
     if (detected_cpus <= 1) return;
 
-    uint8_t *dst = (uint8_t *)AP_TRAMPOLINE_ADDR;
+    uint8_t *dst = (uint8_t *)(uintptr_t)AP_TRAMPOLINE_ADDR;
     uint32_t tramp_len = (uint32_t)(ap_trampoline_end - ap_trampoline_start);
     for (uint32_t i = 0; i < tramp_len; i++) {
         dst[i] = ap_trampoline_start[i];
     }
 
-    volatile struct ap_mailbox *mb = (volatile struct ap_mailbox *)AP_MAILBOX_ADDR;
-    mb->entry_fn  = (uint64_t)ap_entry_c;
-    mb->pml4_phys = k_pml4;
+    volatile struct ap_mailbox *mb = (volatile struct ap_mailbox *)(uintptr_t)AP_MAILBOX_ADDR;
+    mb->entry_fn  = (uintptr_t)ap_entry_c;
+    mb->root_phys = kernel_space;
 
     for (uint32_t i = 1; i < detected_cpus; i++) {
         uint32_t apic_id = cpu_locals[i].apic_id;
-        mb->stack_top = (uint64_t)&ap_stacks[i][AP_STACK_SIZE];
+        mb->stack_top = (uintptr_t)&ap_stacks[i][AP_STACK_SIZE];
         mb->cpu_idx   = i;
 
         /* INIT IPI */

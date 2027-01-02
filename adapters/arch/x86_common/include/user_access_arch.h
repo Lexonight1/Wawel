@@ -17,7 +17,7 @@
 #define CR4_SMAP (1ULL << 21)
 
 X86_ALWAYS_INLINE uint64_t x86_read_cr4(void) {
-    uint64_t cr4;
+    uintptr_t cr4;
     __asm__ volatile ("mov %%cr4, %0" : "=r"(cr4));
     return cr4;
 }

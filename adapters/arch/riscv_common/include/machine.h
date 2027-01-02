@@ -9,7 +9,7 @@
  * Everything else the boot needs is read from the device tree when it is asked for. To
  * the rest of the kernel struct boot_info is an incomplete type. */
 struct boot_info {
-    uint64_t    hart; /* the ID of the hart the kernel was entered on */
+    uintptr_t   hart; /* the ID of the hart the kernel was entered on */
     const void *fdt;  /* the device tree */
 };
 extern struct boot_info riscv_boot_info;

@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from qemu_board import QEMU, cpu_options
+from qemu_board import IMAGE, QEMU, cpu_options
 
 
 def run_guest(image, scratch, mode, cpus, kvm, msi_test):
@@ -92,7 +92,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="exo-ahci-kernel-") as directory:
         image = Path(directory) / "boot.img"
         scratch = Path(directory) / "scratch.img"
-        shutil.copyfile("build/os.img", image)
+        shutil.copyfile(IMAGE, image)
         original = image.read_bytes()
         scratch.write_bytes(bytes(1024 * 1024))
         modes = ("direct", "bridge") if args.msi_test else ("absent", "empty", "direct", "bridge")

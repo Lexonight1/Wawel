@@ -76,19 +76,31 @@ def build_image(stage1, stage2, kernel, shell, filesystem, layout, *, boot_volum
     return bytes(image)
 
 
+# The parts of an image that a machine's build makes, and what it calls them.
+PARTS = {"stage1": "stage1.bin", "stage2": "stage2.bin", "kernel": "kernel.bin", "shell": "shell_disk.bin"}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output")
     parser.add_argument("filesystem")
-    parser.add_argument("--stage1", default="build/stage1.bin")
-    parser.add_argument("--stage2", default="build/stage2.bin")
-    parser.add_argument("--kernel", default="build/kernel.bin")
-    parser.add_argument("--shell", default="build/shell_disk.bin")
+    parser.add_argument("--build", metavar="DIRECTORY",
+                        help="where the parts below are that are not named: a machine's build "
+                             "directory (build for x86_64, build/x86_32)")
+    for part in PARTS:
+        parser.add_argument(f"--{part}")
     parser.add_argument("--config", default="ports/outbound/exo_config.h")
     parser.add_argument("--boot-volume-id-from", metavar="IMAGE",
                         help="copy the identity from an existing image intended for replacement")
     args = parser.parse_args()
 
+    # No directory is assumed: an image of one machine with another's kernel in it is made
+    # without a word and does not boot.
+    for part, name in PARTS.items():
+        if getattr(args, part) is None:
+            if args.build is None:
+                parser.error(f"--build or --{part} must say which machine's {name} this is")
+            setattr(args, part, f"{args.build}/{name}")
     sources = [args.stage1, args.stage2, args.kernel, args.shell, args.filesystem, args.config]
     if args.boot_volume_id_from:
         sources.append(args.boot_volume_id_from)

@@ -1,5 +1,5 @@
 /* What a compiler calls for 64-bit arithmetic on a CPU of 32 bits
- * (kernel/compiler_support_32.c), against this host's own instructions: every pair from a
+ * (adapters/arch/arch_common/compiler_support_32.c), against this host's own instructions: every pair from a
  * list of numbers that lie at the edges of a half, and a million at random of every
  * length. The functions are renamed, so that the test does not run on them itself where
  * it is built for 32 bits. */
@@ -19,8 +19,8 @@
 #define __umoddi3    own_umoddi3
 #define memset       own_memset
 #define memcpy       own_memcpy
-#include "../kernel/compiler_support.c"
-#include "../kernel/compiler_support_32.c"
+#include "../adapters/arch/arch_common/compiler_support.c"
+#include "../adapters/arch/arch_common/compiler_support_32.c"
 
 static uint64_t state = 1;
 static uint64_t random64(void) {

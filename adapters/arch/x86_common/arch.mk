@@ -24,7 +24,7 @@ $(BUILD)/stage1.bin: adapters/boot/stage1.asm adapters/boot/boot.inc adapters/bo
 	$(NASM) -f bin -Iadapters/boot/ $< -o $@
 
 $(BUILD)/stage2.bin: adapters/boot/stage2.asm adapters/boot/boot.inc adapters/boot/bios_io.inc | $(BUILD)
-	$(NASM) -f bin -Iadapters/boot/ $< -o $@
+	$(NASM) -f bin -Iadapters/boot/ -DX86_BITS=$(or $(ARCH_BITS),64) $< -o $@
 
 # $(call arch_boot_image,<image>,<filesystem image>): assemble a bootable disk image.
-arch_boot_image = python3 $(ARCH_IMAGE_TOOL) $(1) $(2)
+arch_boot_image = python3 $(ARCH_IMAGE_TOOL) $(1) $(2) --build $(BUILD)

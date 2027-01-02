@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from qemu_board import QEMU, cpu_options
+from qemu_board import IMAGE, QEMU, cpu_options
 
 
 def run_guest(disks, devices, cpus, expected, marker, override):
@@ -68,7 +68,7 @@ def main():
         boot = root / "boot.img"
         duplicate = root / "duplicate.img"
         scratch = root / "scratch.img"
-        shutil.copyfile("build/os.img", boot)
+        shutil.copyfile(IMAGE, boot)
         shutil.copyfile(boot, duplicate)
         scratch.write_bytes(bytes(2 * 1024 * 1024))
         originals = {path: path.read_bytes() for path in (boot, duplicate, scratch)}

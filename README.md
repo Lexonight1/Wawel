@@ -1,4 +1,4 @@
-# Wawel: a 64-bit capability exokernel
+# Wawel: a capability exokernel
 
 Named for Wawel, the castle hill in Kraków.
 
@@ -6,20 +6,21 @@ Named for Wawel, the castle hill in Kraków.
 
 *The shell on the RISC-V machine, as its display driver draws it.*
 
-Wawel is a small operating system kernel, written from scratch in C and assembly with no library underneath it. It boots under QEMU to a shell on three machines: a PC (x86_64), 64-bit RISC-V and 64-bit ARM, each on one to eight CPUs.
+Wawel is a small operating system kernel, written from scratch in C and assembly with no library underneath it. It boots under QEMU to a shell on five machines: a PC with its CPU in 64-bit mode and in 32-bit mode, RISC-V in 64 bits and in 32, and 64-bit ARM, each on one to eight CPUs.
 
 **What works today**
 
 - **Everything is held through a capability.** Memory frames, interrupt lines, device registers, the disk, CPU time and the right to inspect tasks are each a capability that cannot be forged. The kernel starts one task and hands it the machine; drivers, the filesystem, the name service, the console and the shell are ordinary user-mode tasks.
-- **A filesystem that survives a power cut.** ExoFS is served by user-mode workers over shared-memory rings and commits every change atomically. The disk is interrupt-driven: AHCI with queued reads on the PC, virtio on the other two.
-- **One system, three machines.** The kernel's core, the syscall layer, the drivers for virtio devices and every program are the same source on all three; only what touches the CPU and its interrupt controller differs.
-- **Tested from both sides.** Host unit tests, each tried against deliberately broken copies of the code it tests, two fuzz targets, and QEMU suites on all three machines, all run by one script (`tests/regression.sh`).
+- **A filesystem that survives a power cut.** ExoFS is served by user-mode workers over shared-memory rings and commits every change atomically. The disk is interrupt-driven: AHCI with queued reads on the PCs, virtio on the others.
+- **One system, five machines.** The kernel's core, the syscall layer, the drivers for virtio devices and every program are the same source on all five, whether a register has 64 bits or 32; only what touches the CPU and its interrupt controller differs.
+- **Tested from both sides.** Host unit tests, each tried against deliberately broken copies of the code it tests, two fuzz targets, and QEMU suites on all five machines, all run by one script (`tests/regression.sh`).
 
 **Try it**
 
 ```bash
 make run                 # the PC, in a QEMU window (needs KVM); the kernel's console is on this terminal
-make ARCH=riscv_64 run    # RISC-V, on this terminal
+make ARCH=x86_32 run     # the same PC with its CPU in 32-bit mode
+make ARCH=riscv_64 run    # RISC-V, on this terminal; ARCH=riscv_32 for the 32-bit one
 make ARCH=arm_64 run    # ARM, on this terminal
 ```
 
@@ -47,7 +48,7 @@ The rest of this file is reference: how the source is laid out, the design's mai
 │   ├── inbound/                # INT 0x80 hypercall dispatchers (mem, cap/IPC, sync IPC, notify, io, async block)
 │   └── outbound/               # Hardware contracts (block.h, block_cq.h, smp.h, mmu.h, memory_map.h, console.h, exo_config.h)
 ├── adapters/                   # Concrete hardware & Ring-3 implementations
-│   ├── arch/x86_64/            # What is the 64-bit PC's own: GDT, IDT, MMU, trap entry (likewise riscv_64/, arm_64/)
+│   ├── arch/x86_64/            # What is the 64-bit PC's own: GDT, IDT frame, MMU, trap entry (likewise x86_32/, riscv_64/, riscv_32/, arm_64/)
 │   ├── arch/x86_common/        # What the PC's CPUs share: protections, PIC, PIT, SMP, PCI, ATA PIO, AHCI (likewise riscv_common/, arm_common/)
 │   ├── arch/arch_common/       # What several families share: the device tree
 │   ├── virtio/                 # The virtio disk, and the queues of devices that tasks drive (RISC-V, ARM)
@@ -225,6 +226,15 @@ For a separate persistent development disk, run `make dev-image` once and `make 
 
 ---
 
+### The same PC in 32-bit mode
+```bash
+make ARCH=x86_32          # builds into build/x86_32/
+make ARCH=x86_32 run
+```
+The same machine and devices with the CPU left in 32-bit protected mode: the boot loader sets that mode up instead of long mode, and `adapters/arch/x86_32/` holds what differs (page tables of the PAE kind, whose entries can forbid execution, the trap entry, the descriptors and the syscall convention). This mode has too few registers for four arguments of 64 bits, so a syscall's arguments lie in the calling program's memory and the kernel copies them once. The same compiler builds it, with `-m32`; running it needs `qemu-system-i386` and a CPU with PAE and NX. It passes the test suites the 64-bit PC passes, with `ARCH=x86_32`, under QEMU, emulated and under KVM.
+
+---
+
 ## The Same System on 64-bit RISC-V
 
 Everything above describes the PC. The same kernel, shell, filesystem services and programs also run on 64-bit RISC-V, on QEMU's `virt` machine with one to eight CPUs. Nothing under `core/`, `ports/` or `kernel/` is specific to either machine: the RISC-V machine is `adapters/arch/riscv_64/` and `adapters/arch/riscv_common/` (C and GNU assembler), a device-tree reader (`adapters/arch/arch_common/`) and virtio drivers (`adapters/virtio/`, `adapters/user/drivers/virtio_*`). It has run under QEMU only, and only under emulation (TCG).
@@ -251,6 +261,10 @@ It needs `riscv64-linux-gnu-gcc` with its binutils and `qemu-system-riscv64`, wh
 `make ARCH=riscv_64 run` starts the machine with a disk and a serial console only. A keyboard and a display are devices to add (`-device virtio-keyboard-device -device virtio-gpu-device`), as the tests do: `tests/riscv_boot_qemu.py` boots the machine 56 times in about a minute, and the PC's test suites run on it unchanged with `ARCH=riscv_64` in the environment, for example `ARCH=riscv_64 python3 tests/fs_router_qemu.py --cpus 4 --normal-build`. `TESTING.md` lists them.
 
 The display driver's font is Spleen 8x16 by Frederic Cambus, under the BSD 2-Clause licence, whose text is kept with the glyphs in `adapters/user/drivers/font_8x16.h`.
+
+## And on 32-bit RISC-V
+
+`make ARCH=riscv_32` builds the same system for a RISC-V CPU with registers of 32 bits, into `build/riscv_32/`, and `make ARCH=riscv_32 run` boots it. It is the machine above in every respect but the CPU: nearly all of its source is the 64-bit one's, in `adapters/arch/riscv_common/`, and `adapters/arch/riscv_32/` holds what the width of a register changes. Paging is Sv32, two levels of table with 4 MiB for the kernel's own pages. A syscall's arguments and results are 64 bits wide as everywhere, and each takes two registers. The same compiler builds it; running it needs `qemu-system-riscv32`. It passes the test suites the 64-bit machine passes, with `ARCH=riscv_32`, under QEMU and under emulation only.
 
 ## And on 64-bit ARM
 

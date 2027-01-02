@@ -4,7 +4,7 @@ import argparse
 import subprocess
 import sys
 import tempfile
-from qemu_board import ARCH, BUILD, PC, built, make_image, user_toolchain
+from qemu_board import ARCH, BUILD, built, make_image, user_toolchain
 
 
 def require_build_flag(flag):
@@ -20,7 +20,7 @@ def require_build_flag(flag):
     except FileNotFoundError:
         flags = []
     if f"-D{flag}" not in flags:
-        make = "make" if PC else f"make ARCH={ARCH}"
+        make = "make" if ARCH == "x86_64" else f"make ARCH={ARCH}"
         sys.exit(f"{BUILD}/ was not built with -D{flag}; run "
                  f"'{make} EXTRA_CFLAGS=-D{flag}' first, and '{make}' again afterwards")
 

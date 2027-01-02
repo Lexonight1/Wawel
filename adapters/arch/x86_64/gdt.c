@@ -1,4 +1,5 @@
 #include "gdt.h"
+#include "size_arch.h"
 #include "smp.h"
 
 struct __attribute__((packed)) gdt_entry {
@@ -26,7 +27,9 @@ struct __attribute__((packed)) gdtr {
     uint64_t base;
 };
 
-static struct gdt_entry gdt[EXO_MAX_CPUS][7];
+enum { ENTRIES = GDT_CPU_DATA / 8 + 1 };
+
+static struct gdt_entry gdt[EXO_MAX_CPUS][ENTRIES];
 static struct tss64 tss[EXO_MAX_CPUS];
 
 static void gdt_set_gate(uint32_t cpu_idx, int idx, uint8_t access, uint8_t gran) {
@@ -50,6 +53,17 @@ static void gdt_set_tss(uint32_t cpu_idx, int idx, uint64_t base, uint32_t limit
     desc->reserved    = 0;
 }
 
+/* A descriptor has 32 bits for where its segment begins, which is enough: the kernel's
+ * image lies below 1 GiB. */
+void x86_set_gs(uint32_t cpu_idx, const void *data) {
+    uint64_t base = (uint64_t)data;
+    struct gdt_entry *entry = &gdt[cpu_idx][GDT_CPU_DATA / 8];
+    entry->base_low  = (uint16_t)base;
+    entry->base_mid  = (uint8_t)(base >> 16);
+    entry->base_high = (uint8_t)(base >> 24);
+    __asm__ volatile ("mov %w0, %%gs" : : "r"(GDT_CPU_DATA) : "memory");
+}
+
 void tss_set_rsp0_cpu(uint32_t cpu_idx, uint64_t rsp0) {
     if (cpu_idx < EXO_MAX_CPUS) {
         tss[cpu_idx].rsp0 = rsp0;
@@ -63,7 +77,7 @@ void tss_set_rsp0(uint64_t rsp0) {
 void gdt_init_cpu(uint32_t cpu_idx, uint64_t kernel_rsp0) {
     if (cpu_idx >= EXO_MAX_CPUS) return;
 
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < ENTRIES; i++) {
         gdt[cpu_idx][i] = (struct gdt_entry){0};
     }
     tss[cpu_idx] = (struct tss64){0};
@@ -80,6 +94,8 @@ void gdt_init_cpu(uint32_t cpu_idx, uint64_t kernel_rsp0) {
     gdt_set_gate(cpu_idx, 4, 0xF2, 0xCF);
     /* 0x28: 64-bit TSS */
     gdt_set_tss(cpu_idx, 5, (uint64_t)&tss[cpu_idx], sizeof(struct tss64) - 1);
+    /* 0x38: This CPU's own data (P=1, DPL=0, S=1, Read/Write); x86_set_gs() says where */
+    gdt_set_gate(cpu_idx, GDT_CPU_DATA / 8, 0x92, 0xCF);
 
     struct gdtr gdtr_val = {
         .limit = sizeof(gdt[cpu_idx]) - 1,
@@ -92,8 +108,8 @@ void gdt_init_cpu(uint32_t cpu_idx, uint64_t kernel_rsp0) {
         "mov %%ax, %%ds\n\t"
         "mov %%ax, %%es\n\t"
         "mov %%ax, %%fs\n\t"
-        "mov %%ax, %%gs\n\t"
         "mov %%ax, %%ss\n\t"
+        "mov %1, %%gs\n\t"
         "pushq $0x08\n\t"
         "leaq 1f(%%rip), %%rax\n\t"
         "pushq %%rax\n\t"
@@ -102,7 +118,7 @@ void gdt_init_cpu(uint32_t cpu_idx, uint64_t kernel_rsp0) {
         "mov $0x28, %%ax\n\t"
         "ltr %%ax\n\t"
         :
-        : "m"(gdtr_val)
+        : "m"(gdtr_val), "r"(GDT_CPU_DATA)
         : "rax", "memory"
     );
 }

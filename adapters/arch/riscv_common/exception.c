@@ -33,9 +33,6 @@ static const char *const exception_names[16] = {
     [15] = "Store page fault",
 };
 
-/* An address the kernel maps nothing at, which the EXO_KERNEL_FAULT_TEST build writes to. */
-#define EXO_KERNEL_FAULT_TEST_ADDR 0x0000003F00000000ULL
-
 /* What the CPU recorded about the trap whose frame is `tf`. stval is the address for the
  * misaligned, access and page faults; for the others it says nothing about memory. */
 static struct exo_fault describe_fault(uint64_t cause, const struct trapframe *tf) {
@@ -98,7 +95,7 @@ uint64_t riscv_trap(struct trapframe *tf) {
         tf->sepc += 4; /* the task resumes after its ecall instruction */
 #ifdef EXO_KERNEL_FAULT_TEST
         /* Fault in the kernel with the kernel lock held: tests/riscv_boot_qemu.py. */
-        *(volatile uint64_t *)EXO_KERNEL_FAULT_TEST_ADDR = 1;
+        *(volatile uintptr_t *)(uintptr_t)EXO_KERNEL_FAULT_TEST_ADDR = 1;
 #endif
         return exo_syscall_enter(tf);
     }

@@ -1,9 +1,9 @@
-#ifndef _ARCH_RISCV_COMMON_SYSCALL_FRAME_ARCH_H_
-#define _ARCH_RISCV_COMMON_SYSCALL_FRAME_ARCH_H_
+#ifndef _ARCH_RISCV_64_SYSCALL_FRAME_ARCH_H_
+#define _ARCH_RISCV_64_SYSCALL_FRAME_ARCH_H_
 
 #include <stdint.h>
 
-/* The RISC-V half of ports/outbound/syscall_frame.h, inline because every syscall goes
+/* The 64-bit RISC-V half of ports/outbound/syscall_frame.h, inline because every syscall goes
  * through it.
  *
  * ECALL convention, the one the RISC-V calling convention suggests: number in a7;
@@ -23,6 +23,9 @@ enum riscv_frame_slot {
     RISCV_FRAME_A3 = 12,
     RISCV_FRAME_A7 = 16,
 };
+#define RISCV_SYSCALL_SLOTS(IS) \
+    IS(RISCV_FRAME_A0, a0) IS(RISCV_FRAME_A1, a1) IS(RISCV_FRAME_A2, a2) IS(RISCV_FRAME_A3, a3) \
+    IS(RISCV_FRAME_A7, a7)
 
 static inline uint64_t riscv_frame_read(const struct trapframe *tf, enum riscv_frame_slot slot) {
     return ((const uint64_t *)tf)[slot];
@@ -53,4 +56,4 @@ static inline void arch_syscall_return_extra(struct trapframe *tf, unsigned inde
         riscv_frame_write(tf, (enum riscv_frame_slot)(RISCV_FRAME_A0 + index), value);
 }
 
-#endif /* !_ARCH_RISCV_COMMON_SYSCALL_FRAME_ARCH_H_ */
+#endif /* !_ARCH_RISCV_64_SYSCALL_FRAME_ARCH_H_ */

@@ -172,12 +172,12 @@ void shell_loader_run(const struct shell_start *with) {
     const uint64_t mmio_addr = 0x63000000ULL;
     uint8_t *saved = (uint8_t *)ELF_BUF_ADDR + 8192;
     uint8_t *readback = (uint8_t *)ELF_BUF_ADDR + 12288;
-    const uint8_t *code = (const uint8_t *)((uintptr_t)shell_loader_run & ~0xFFFULL);
+    const uint8_t *code = (const uint8_t *)((uintptr_t)shell_loader_run & ~(uintptr_t)0xFFF);
     /* A read into memory that is no frame of this task's (the adapter's own), and a
      * write out of some (this task's code): neither can be pinned for the disk, so both
      * go through the kernel's own buffer. */
     if (sys_cap_bind(no_frame_cap, mmio_addr, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0 ||
-        sys_disk_read(disk_cap, 0, 1, (void *)mmio_addr) != 0 ||
+        sys_disk_read(disk_cap, 0, 1, (void *)(uintptr_t)mmio_addr) != 0 ||
         ((volatile uint8_t *)(uintptr_t)mmio_addr)[510] != 0x55 ||
         ((volatile uint8_t *)(uintptr_t)mmio_addr)[511] != 0xAA ||
         sys_cap_revoke(no_frame_cap) != 0 ||

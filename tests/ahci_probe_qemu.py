@@ -6,18 +6,14 @@ import selectors
 import subprocess
 import tempfile
 import time
-from qemu_board import QEMU, cpu_options
+from qemu_board import QEMU, built, cpu_options, make, make_image
 
-TARGETS = [
-    "build/stage1.bin", "build/stage2.bin", "build/kernel.bin", "build/shell_disk.bin",
-    "build/hello.elf", "build/spinner.elf", "build/pong.elf", "build/ns.elf",
-    "build/fs_server.elf", "build/fs_router.elf",
-]
+PROGRAMS = built("hello.elf", "spinner.elf", "pong.elf", "ns.elf", "fs_server.elf", "fs_router.elf")
+TARGETS = built("stage1.bin", "stage2.bin", "kernel.bin", "shell_disk.bin") + PROGRAMS
 
 
 def build(flags):
-    subprocess.run(["make", f"EXTRA_CFLAGS={flags}", *TARGETS], check=True,
-                   stdout=subprocess.DEVNULL)
+    make(f"EXTRA_CFLAGS={flags}", *TARGETS, stdout=subprocess.DEVNULL)
 
 
 def run_guest(image, scratch, present, cpus, kvm):
@@ -81,10 +77,9 @@ def main():
             scratch = os.path.join(directory, "scratch.img")
             subprocess.run([
                 "python3", "tools/mkfs_exo.py", filesystem, "ports/outbound/exo_config.h",
-                "adapters/user/readme.txt", "build/hello.elf", "build/spinner.elf",
-                "build/pong.elf", "build/ns.elf", "build/fs_server.elf", "build/fs_router.elf",
+                "adapters/user/readme.txt", *PROGRAMS,
             ], check=True)
-            subprocess.run(["python3", "tools/mkboot_image.py", image, filesystem], check=True)
+            make_image(image, filesystem)
             with open(scratch, "wb") as target:
                 target.truncate(1024 * 1024)
             run_guest(image, scratch, False, args.cpus, args.kvm)

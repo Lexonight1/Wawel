@@ -13,8 +13,9 @@
 #include "ahci_dma.h"
 #include "block.h"
 #include "clock.h"
+#include "size_arch.h"
 
-extern uint64_t isr_stub_table[32];
+extern uintptr_t isr_stub_table[32];
 extern void isr32(void);
 extern void isr33(void);
 extern void isr43(void);
@@ -45,42 +46,31 @@ static const char *const exception_names[32] = {
     [19] = "SIMD Floating-Point (#XM)",
 };
 
-static void idt_set_gate(uint8_t vec, uint64_t handler, uint8_t type_attr) {
-    idt[vec].offset_low  = (uint16_t)(handler & 0xFFFF);
-    idt[vec].selector    = 0x08;
-    idt[vec].ist         = 0;
-    idt[vec].type_attr   = type_attr;
-    idt[vec].offset_mid  = (uint16_t)((handler >> 16) & 0xFFFF);
-    idt[vec].offset_high = (uint32_t)((handler >> 32) & 0xFFFFFFFF);
-    idt[vec].zero        = 0;
+/* What a gate looks like is the register width's (idt.h). */
+static void idt_set_gate(uint8_t vec, uintptr_t handler, uint8_t type_attr) {
+    idt_entry_set(&idt[vec], handler, 0x08, type_attr);
 }
 
 void idt_init(void) {
     for (int i = 0; i < 256; i++) {
-        idt[i].offset_low  = 0;
-        idt[i].selector    = 0;
-        idt[i].ist         = 0;
-        idt[i].type_attr   = 0;
-        idt[i].offset_mid  = 0;
-        idt[i].offset_high = 0;
-        idt[i].zero        = 0;
+        idt_entry_set(&idt[i], 0, 0, 0);
     }
 
     for (uint8_t i = 0; i < 32; i++) {
         idt_set_gate(i, isr_stub_table[i], 0x8E);
     }
-    idt_set_gate(32,   (uint64_t)isr32,  0x8E); /* PIT Timer IRQ 0 */
-    idt_set_gate(33,   (uint64_t)isr33,  0x8E); /* PS/2 Keyboard IRQ 1 */
-    idt_set_gate(AHCI_IRQ_VECTOR, (uint64_t)isr43, 0x8E);
-    idt_set_gate(LAPIC_VECTOR_RESCHEDULE, (uint64_t)isr240, 0x8E);
+    idt_set_gate(32,   (uintptr_t)isr32,  0x8E); /* PIT Timer IRQ 0 */
+    idt_set_gate(33,   (uintptr_t)isr33,  0x8E); /* PS/2 Keyboard IRQ 1 */
+    idt_set_gate(AHCI_IRQ_VECTOR, (uintptr_t)isr43, 0x8E);
+    idt_set_gate(LAPIC_VECTOR_RESCHEDULE, (uintptr_t)isr240, 0x8E);
 #ifdef EXO_MAILBOX_TEST
-    idt_set_gate(LAPIC_VECTOR_MAILBOX, (uint64_t)isr241, 0x8E);
+    idt_set_gate(LAPIC_VECTOR_MAILBOX, (uintptr_t)isr241, 0x8E);
 #endif
-    idt_set_gate(0x80, (uint64_t)isr128, 0xEE); /* Ring-3 Exokernel Hypercall */
+    idt_set_gate(0x80, (uintptr_t)isr128, 0xEE); /* Ring-3 Exokernel Hypercall */
 
     struct idtr idtr_val = {
         .limit = sizeof(idt) - 1,
-        .base  = (uint64_t)&idt[0],
+        .base  = (uintptr_t)&idt[0],
     };
 
     __asm__ volatile ("lidt %0" : : "m"(idtr_val));
@@ -94,10 +84,14 @@ static struct exo_fault describe_fault(const struct trapframe *tf) {
         .number = tf->vector,
         .name = tf->vector < 32 ? exception_names[tf->vector] : 0,
         .code = tf->err_code,
-        .pc = tf->rip,
+        .pc = trap_pc(tf),
         .has_address = tf->vector == 14, /* a page fault leaves the address in CR2 */
     };
-    if (fault.has_address) __asm__ volatile ("mov %%cr2, %0" : "=r"(fault.address));
+    if (fault.has_address) {
+        uintptr_t cr2;
+        __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+        fault.address = cr2;
+    }
     return fault;
 }
 
@@ -106,7 +100,7 @@ static uint64_t trap_dispatch_locked(struct trapframe *tf) {
 
     if (tf->vector == 3) {
         kprint("[TRAP] Caught Breakpoint (#BP) at RIP=");
-        kprint_hex(tf->rip);
+        kprint_hex(trap_pc(tf));
         kprint(" -> resuming!\n");
         return cur_rsp;
     }
@@ -147,11 +141,12 @@ static uint64_t trap_dispatch_locked(struct trapframe *tf) {
     if (tf->vector == 0x80) {
 #ifdef EXO_KERNEL_FAULT_TEST
         /* Fault in kernel mode with kernel_lock held: tests/kernel_fault_qemu.py. */
-        *(volatile uint64_t *)EXO_KERNEL_FAULT_TEST_ADDR = 1;
+        *(volatile uint64_t *)(uintptr_t)EXO_KERNEL_FAULT_TEST_ADDR = 1;
 #endif
+        struct exo_fault fault;
+        if (!trap_syscall_arguments(tf, &fault)) return exo_user_fault(tf, &fault);
         return exo_syscall_enter(tf);
     }
-
 
     /* A CPU exception in user mode ends the task, not the system. */
     if ((tf->cs & 3) == 3) {
@@ -180,7 +175,7 @@ uint64_t trap_dispatch(struct trapframe *tf) {
     }
 
     exo_kernel_enter();
-    return trap_dispatch_locked(tf);
+    return trap_syscall_results(trap_dispatch_locked(tf));
 }
 
 /* Called by trap_entry.S once it has moved to the stack of what runs next. */
@@ -191,7 +186,7 @@ void trap_complete(void) {
 void idt_load_ap(void) {
     struct idtr idtr_val = {
         .limit = sizeof(idt) - 1,
-        .base  = (uint64_t)&idt[0],
+        .base  = (uintptr_t)&idt[0],
     };
     __asm__ volatile ("lidt %0" : : "m"(idtr_val) : "memory");
 }

@@ -5,10 +5,11 @@
 #include "mm/pmm.h"
 #include "mmu.h"
 #include "pci.h"
+#include "size_arch.h"
 
 #define AHCI_CLASS 0x01060100U
 #ifndef AHCI_PROBE_VADDR
-#define AHCI_PROBE_VADDR 0xFFFF800000000000ULL
+#define AHCI_PROBE_VADDR X86_AHCI_PROBE_VADDR
 #endif
 #define AHCI_PORT_BASE 0x100U
 #define AHCI_PORT_STRIDE 0x80U

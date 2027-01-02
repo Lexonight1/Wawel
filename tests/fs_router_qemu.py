@@ -47,6 +47,8 @@ def main():
     parser.add_argument("--time-test", action="store_true")
     parser.add_argument("--fpu-test", action="store_true",
                         help="fpu.elf and its copies each keep their own floating-point registers")
+    parser.add_argument("--segment-test", action="store_true",
+                        help="segment.elf calls the kernel with GS and its flags set against it")
     parser.add_argument("--large-test", action="store_true",
                         help="large.elf: a large image, a large stack and a large file, twice")
     parser.add_argument("--trace-test", action="store_true")
@@ -79,7 +81,7 @@ def main():
     pc_only = [option for option in (
         "kvm", "no_apic", "ahci", "ahci_irq", "ahci_no_ncq", "ahci_staging_test", "ahci_write_error",
         "ahci_syscall_error_test", "ide_scratch", "block_test", "large_block_test", "block_async_test",
-        "legacy_readonly", "invalid_disk") if getattr(args, option)]
+        "legacy_readonly", "invalid_disk", "segment_test") if getattr(args, option)]
     if pc_only and not PC:
         parser.error("for the PC only: " + ", ".join("--" + option.replace("_", "-") for option in pc_only))
     if args.ahci_irq and (not args.ahci or args.no_apic):
@@ -491,6 +493,14 @@ def main():
             if args.fpu_test:
                 start = run_program("fpu.elf", b"[FPU TEST] PASS", timeout=120)
                 print_tagged(start, b"[FPU TEST]")
+                return
+            if args.segment_test:
+                start = run_program("segment.elf", b"[SEGMENT TEST] PASS")
+                print_tagged(start, b"[SEGMENT TEST]")
+                if b"[SEGMENT TEST] printed with the direction flag set\n" not in output[start:].replace(b"\r", b""):
+                    raise RuntimeError("what the program had printed did not arrive as it was")
+                for _ in range(args.cpus + 1):
+                    run_shell("ls", b"ExoFS Files [via fs_server IPC]")
                 return
             if args.large_test:
                 for _ in range(2):

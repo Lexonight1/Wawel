@@ -109,7 +109,7 @@ void kmain(struct boot_info *info) {
     exo_entropy_mix(1);
     stack_chk_init();
 
-    kprint("\n=== Exokernel 64-bit Booted ===\n");
+    kprint("\n=== Exokernel Booted ===\n");
 
     exo_entropy_mix(2);
     arch_cpu_init();

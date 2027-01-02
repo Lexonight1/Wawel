@@ -4,7 +4,7 @@
 #include "machine.h"
 #include "sched/sched.h"
 
-/* f0 to f31 as the D extension has them, then the control and status register. */
+/* f0 to f31 as the D extension has them, of 64 bits on a 32-bit CPU too, then the control and status register. */
 struct fpu_registers {
     uint64_t f[32];
     uint64_t fcsr;
@@ -17,7 +17,7 @@ static const struct fpu_registers new_program; /* every register zero: round to 
     ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n"
 
 static void store(struct fpu_registers *to) {
-    uint64_t fcsr;
+    unsigned long fcsr;
     __asm__ volatile (".option push\n .option arch, +d\n"
                       EVERY_REGISTER "fsd f\\n, 8 * \\n(%1)\n .endr\n"
                       "frcsr %0\n .option pop"
@@ -29,7 +29,7 @@ static void fill(const struct fpu_registers *from) {
     __asm__ volatile (".option push\n .option arch, +d\n"
                       EVERY_REGISTER "fld f\\n, 8 * \\n(%0)\n .endr\n"
                       "fscsr %1\n .option pop"
-                      : : "r"(from), "r"(from->fcsr) : "memory");
+                      : : "r"(from), "r"((unsigned long)from->fcsr) : "memory");
 }
 
 /* The switch is sstatus.FS. A task's own is in its saved frame, which the return to the

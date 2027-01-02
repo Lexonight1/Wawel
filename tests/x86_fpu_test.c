@@ -1,4 +1,5 @@
-/* The PC's floating-point registers, on this host's CPU: what is kept for a task is what
+/* The PC's floating-point registers, on this host's CPU, as a program of 64 bits and as
+ * one of 32, which has eight of SSE's registers where the other has sixteen: what is kept for a task is what
  * it finds again, whatever another did in between, and nothing of it stays in the
  * registers. */
 #include <assert.h>
@@ -11,11 +12,19 @@
  * between, since a copy or a cleared structure goes through these very registers (and the
  * test is built with -mgeneral-regs-only for the same reason). */
 static inline __attribute__((always_inline)) void look(struct fpu_registers *at) {
-    __asm__ volatile ("fxsave64 %0" : "=m"(*at));
+    __asm__ volatile (X86_FXSAVE " %0" : "=m"(*at));
 }
 
-/* What the area holds of a task: the x87's eight registers and the sixteen of SSE. */
-#define REGISTER_BYTES (8 * 16 + 16 * 16)
+/* What the area holds of a task: the x87's eight registers and those of SSE. */
+#define SSE_REGISTERS (sizeof(uintptr_t) == 8 ? 16 : 8)
+#define REGISTER_BYTES (8U * 16 + SSE_REGISTERS * 16)
+#ifdef __x86_64__
+#define LOAD_THE_OTHER_EIGHT \
+        "movdqu 128(%0), %%xmm8;  movdqu 144(%0), %%xmm9;  movdqu 160(%0), %%xmm10; movdqu 176(%0), %%xmm11\n" \
+        "movdqu 192(%0), %%xmm12; movdqu 208(%0), %%xmm13; movdqu 224(%0), %%xmm14; movdqu 240(%0), %%xmm15\n"
+#else
+#define LOAD_THE_OTHER_EIGHT
+#endif
 
 /* A task computes: every SSE register its own, two numbers on the x87's stack, and
  * another rounding for both. */
@@ -28,8 +37,7 @@ static void compute(uint8_t seed) {
     __asm__ volatile (
         "movdqu 0(%0), %%xmm0;    movdqu 16(%0), %%xmm1;   movdqu 32(%0), %%xmm2;   movdqu 48(%0), %%xmm3\n"
         "movdqu 64(%0), %%xmm4;   movdqu 80(%0), %%xmm5;   movdqu 96(%0), %%xmm6;   movdqu 112(%0), %%xmm7\n"
-        "movdqu 128(%0), %%xmm8;  movdqu 144(%0), %%xmm9;  movdqu 160(%0), %%xmm10; movdqu 176(%0), %%xmm11\n"
-        "movdqu 192(%0), %%xmm12; movdqu 208(%0), %%xmm13; movdqu 224(%0), %%xmm14; movdqu 240(%0), %%xmm15\n"
+        LOAD_THE_OTHER_EIGHT
         "ldmxcsr %1; fninit; fldcw %2; fildll %3; fldpi"
         : : "r"(value), "m"(mxcsr), "m"(control), "m"(number), "m"(value));
 }
@@ -79,6 +87,6 @@ int main(void) {
     require_same(&state, &second);
     arch_fpu_save(MAX_TASKS - 1);
 
-    puts("x86 floating-point registers: PASS");
+    printf("x86 floating-point registers, %u of SSE: PASS\n", (unsigned)SSE_REGISTERS);
     return 0;
 }

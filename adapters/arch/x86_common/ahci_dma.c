@@ -5,11 +5,12 @@
 #include "mm/pmm.h"
 #include "mmu.h"
 #include "pci.h"
+#include "size_arch.h"
 #include "smp.h"
 #include "lapic.h"
 #include "clock.h"
 
-#define AHCI_DMA_VADDR 0xFFFF800001000000ULL
+#define AHCI_DMA_VADDR X86_AHCI_DMA_VADDR
 #define AHCI_CONTROLLER_STRIDE 0x4000ULL
 #define AHCI_MAX_CONTROLLERS 8U
 /* Polled waits are bounded by the kernel clock. Host tests shorten them. */

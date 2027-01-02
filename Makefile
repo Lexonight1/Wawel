@@ -70,7 +70,7 @@ print-user-toolchain:
 $(BUILD):
 	mkdir -p $(BUILD)
 
-.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-cap-account test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-virtio-task-queue test-riscv-mmu test-riscv-memory-map test-fdt test-spawn test-compiler-support test-tsc test-acpi test-syscall-frame test-fs-ring test-console-ring test-console-log test-console-text test-console-switch test-ring-races test-fs-router-pool test-fs-server-async test-fs-server-blocks test-fs-power-loss test-pbkdf2 test-sign-in test-driver-supervise test-ns test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-sched-fpu test-x86-fpu test-x86-context test-sched-family test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-spawn fuzz-exofs-mount fuzz-syscall dev-image run-dev
+.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-cap-account test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-virtio-task-queue test-riscv-mmu test-riscv-syscall-frame test-riscv-memory-map test-fdt test-spawn test-compiler-support test-tsc test-acpi test-syscall-frame test-arch-template test-fs-ring test-console-ring test-console-log test-console-text test-console-switch test-ring-races test-fs-router-pool test-fs-server-async test-fs-server-blocks test-fs-power-loss test-pbkdf2 test-sign-in test-driver-supervise test-ns test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-sched-fpu test-x86-fpu test-x86-context test-x86-32 test-x86-trap-entry test-sched-family test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-spawn fuzz-exofs-mount fuzz-syscall dev-image run-dev
 force_cflags:
 
 # Host tests: Linux programs built from the kernel's own sources.
@@ -137,7 +137,10 @@ test-dma-pin: | $(BUILD)
 	$(call host_test,dma_pin_test,tests/dma_pin_test.c core/cap/cap.c)
 	$(call host_test,dma_pin_range_test,tests/dma_pin_range_test.c core/cap/cap.c)
 
+# The PC's page tables: the 64-bit CPU's, then, as a program of 32 bits, the 32-bit one's.
+X86_32_TEST = -m32 -Iadapters/arch/x86_32/include
 test-mmu: | $(BUILD)
+	$(call host_test,x86_32_mmu_test,$(X86_32_TEST) -include tests/x86_32_mmu_host_stubs.h tests/x86_32_mmu_test.c)
 	$(call host_test,mmu_highhalf_test,-include tests/mmu_host_stubs.h tests/mmu_highhalf_test.c adapters/arch/x86_64/mmu.c)
 
 # The frame allocator with the PC's RAM window, then with RAM that starts at 2 GiB.
@@ -173,9 +176,20 @@ test-virtio-kbd: | $(BUILD)
 test-virtio-gpu: | $(BUILD)
 	$(call host_test,virtio_gpu_test,tests/virtio_gpu_test.c)
 
-# The RISC-V page tables (Sv39), with the register and the TLB flushes replaced.
+# The RISC-V page tables, with the register and the TLB flushes replaced: the 64-bit
+# CPU's, then, as a program of 32 bits, the 32-bit one's.
+RISCV_MMU_TEST = -Iadapters/arch/riscv_common/include -include tests/riscv_mmu_host_stubs.h tests/riscv_mmu_test.c
 test-riscv-mmu: | $(BUILD)
-	$(call host_test,riscv_mmu_test,-Iadapters/arch/riscv_common/include -include tests/riscv_mmu_host_stubs.h tests/riscv_mmu_test.c)
+	$(if $(HOST_32),$(error test-riscv-mmu builds both sizes by itself: run it without BITS=32))
+	$(call host_test,riscv_mmu_test,-Iadapters/arch/riscv_64/include $(RISCV_MMU_TEST))
+	$(call host_test,riscv_32_mmu_test,-m32 -Iadapters/arch/riscv_32/include $(RISCV_MMU_TEST))
+
+# Which saved register a syscall's number, arguments and results are in, in both sizes.
+RISCV_FRAME_TEST = -Iadapters/arch/riscv_common/include tests/riscv_syscall_frame_test.c
+test-riscv-syscall-frame: | $(BUILD)
+	$(if $(HOST_32),$(error test-riscv-syscall-frame builds both sizes by itself: run it without BITS=32))
+	$(call host_test,riscv_syscall_frame_test,-Iadapters/arch/riscv_64/include $(RISCV_FRAME_TEST))
+	$(call host_test,riscv_32_syscall_frame_test,-m32 -Iadapters/arch/riscv_32/include $(RISCV_FRAME_TEST))
 
 # The 64-bit ARM page tables, with the register, the TLB flushes and where a frame is
 # reached replaced.
@@ -246,6 +260,10 @@ test-acpi: | $(BUILD)
 test-syscall-frame: | $(BUILD)
 	$(call host_test,syscall_frame_test,tests/syscall_frame_test.c)
 
+# The template for a new CPU: made into one, blanks out, built in both sizes.
+test-arch-template:
+	python3 tests/arch_template_test.py
+
 test-fs-router-pool: | $(BUILD)
 	$(call host_test,fs_router_pool_test,tests/fs_router_pool_test.c)
 
@@ -295,15 +313,34 @@ test-sched-slices: | $(BUILD)
 test-sched-fpu: | $(BUILD)
 	$(call host_test,sched_fpu_test,$(HOST_GC) tests/sched_fpu_test.c core/cap/cap.c)
 
-# The PC's floating-point registers themselves, this host's: the switch is stubbed.
+# The PC's floating-point registers themselves, this host's, in both sizes: the switch is
+# stubbed.
+X86_FPU_TEST = -mgeneral-regs-only -include tests/x86_fpu_host_stubs.h tests/x86_fpu_test.c
 test-x86-fpu: | $(BUILD)
-	$(if $(HOST_32),$(error test-x86-fpu tests the code of the 64-bit PC: run it without BITS=32))
-	$(call host_test,x86_fpu_test,-mgeneral-regs-only -include tests/x86_fpu_host_stubs.h tests/x86_fpu_test.c)
+	$(if $(HOST_32),$(error test-x86-fpu builds both sizes by itself: run it without BITS=32))
+	$(call host_test,x86_fpu_test,$(X86_FPU_TEST))
+	$(call host_test,x86_32_fpu_test,$(X86_32_TEST) $(X86_FPU_TEST))
 
-# What a task of the 64-bit PC begins with.
+# What a task of the PC begins with, in both sizes.
 test-x86-context: | $(BUILD)
-	$(if $(HOST_32),$(error test-x86-context tests the code of the 64-bit PC: run it without BITS=32))
+	$(if $(HOST_32),$(error test-x86-context builds both sizes by itself: run it without BITS=32))
 	$(call host_test,x86_context_test,tests/x86_context_test.c)
+	$(call host_test,x86_32_context_test,$(X86_32_TEST) tests/x86_32_context_test.c)
+
+# The PC's trap entry itself, in both sizes: $(call trap_entry_object,<size>,<program>).
+trap_entry_object = $(NASM) -f elf$(1) -DX86_BITS=$(1) adapters/arch/x86_$(1)/trap_entry.S -o $(BUILD)/$(2)_entry.o
+test-x86-trap-entry: | $(BUILD)
+	$(if $(HOST_32),$(error test-x86-trap-entry builds both sizes by itself: run it without BITS=32))
+	$(call trap_entry_object,64,x86_trap_entry_test)
+	$(call host_test,x86_trap_entry_test,-no-pie -z noexecstack tests/x86_trap_entry_test.c $(BUILD)/x86_trap_entry_test_entry.o)
+	$(call trap_entry_object,32,x86_32_trap_entry_test)
+	$(call host_test,x86_32_trap_entry_test,$(X86_32_TEST) -no-pie -z noexecstack tests/x86_trap_entry_test.c $(BUILD)/x86_32_trap_entry_test_entry.o)
+
+# The 32-bit PC's syscall convention, the program's half against the kernel's, and its
+# segment descriptors.
+test-x86-32: | $(BUILD)
+	$(call host_test,x86_32_syscall_test,-O2 $(X86_32_TEST) tests/x86_32_syscall_test.c)
+	$(call host_test,x86_32_gdt_test,$(X86_32_TEST) -include tests/x86_32_gdt_host_stubs.h tests/x86_32_gdt_test.c)
 
 test-sched-family: | $(BUILD)
 	$(call host_test,sched_family_test,$(HOST_GC) tests/sched_family_test.c core/cap/cap.c)
@@ -374,8 +411,10 @@ CFLAGS_stack_chk = -fno-stack-protector
 $(BUILD)/%.o: %.c | $(BUILD)
 	$(CC) $(CFLAGS) $(CFLAGS_$*) -c $< -o $@
 
+# ARCH_DRIVER_FINISH is what a machine does to a driver's object once it is compiled.
 $(BUILD)/%.o: adapters/user/drivers/%.c | $(BUILD)
 	$(CC) $(DRIVER_CFLAGS) -c $< -o $@
+	$(ARCH_DRIVER_FINISH)
 
 # --- Kernel Binary ---
 KERNEL_SOURCES = $(wildcard $(addsuffix /*.c,$(KERNEL_DIRS)) $(addsuffix /*.S,$(ARCH_DIRS)) \
@@ -428,7 +467,7 @@ check-dependencies:
 # Order-only: the checks run on every build without forcing a relink. The makefiles
 # are prerequisites because the order of the objects is theirs: the same objects in
 # another order are another kernel, and nothing else would say so.
-$(BUILD)/kernel.elf: $(KERNEL_OBJS) $(ASM_OBJS) $(ARCH_LINKER_SCRIPT) $(filter Makefile %.mk,$(MAKEFILE_LIST)) | check-unique-objects check-driver-symbols check-cast-align check-dependencies
+$(BUILD)/kernel.elf: $(KERNEL_OBJS) $(ASM_OBJS) $(ARCH_LINKER_SCRIPT) $(wildcard $(addsuffix /kernel.ld,$(ARCH_DIRS))) $(filter Makefile %.mk,$(MAKEFILE_LIST)) | check-unique-objects check-driver-symbols check-cast-align check-dependencies
 	$(LD) -z noexecstack -T $(ARCH_LINKER_SCRIPT) $(KERNEL_OBJS) $(ASM_OBJS) -o $@
 
 $(BUILD)/kernel.bin: $(BUILD)/kernel.elf Makefile
@@ -444,11 +483,8 @@ $(BUILD)/kernel.bin: $(BUILD)/kernel.elf Makefile
 $(BUILD)/shell_%.o: adapters/user/shell/%.c | $(BUILD)
 	$(CC) $(SHELL_CFLAGS) -c $< -o $@
 
-# What an architecture links into every Ring-3 program besides the program's own objects
-# (ARCH_USER_LIBS in its arch.mk): the functions its compiler calls of its own accord.
-$(BUILD)/user_compiler_support.o: kernel/compiler_support.c $(BUILD)/.cflags | $(BUILD)
-	$(CC) $(SHELL_CFLAGS) -c $< -o $@
-
+# ARCH_USER_LIBS, from the machine's arch.mk, is what it links into every Ring-3 program
+# besides the program's own objects: the functions its compiler calls of its own accord.
 $(BUILD)/shell.elf: $(SHELL_OBJS) $(ARCH_USER_LIBS) adapters/user/user.ld
 	$(LD) -s --gc-sections -z noexecstack -T adapters/user/user.ld $(SHELL_OBJS) $(ARCH_USER_LIBS) -o $@
 	@sz=$$(wc -c < $@); \

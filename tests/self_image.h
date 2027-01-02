@@ -26,7 +26,7 @@ static bool self_image_load(exo_task_t ns, const char *name, uint32_t *size) {
     do {
         uint32_t got = 0;
         if (exo_fs_rpc(fs, USER_SCRATCH_VADDR, FS_OP_READ, name,
-                       offset, 0, NULL, (void *)(SELF_IMAGE_VADDR + offset),
+                       offset, 0, NULL, (void *)(uintptr_t)(SELF_IMAGE_VADDR + offset),
                        SELF_IMAGE_PAGES * ARCH_PAGE_SIZE - offset, &got, &total) != 0 ||
             total > SELF_IMAGE_PAGES * ARCH_PAGE_SIZE || (got == 0 && offset < total))
             return false;
@@ -39,7 +39,7 @@ static bool self_image_load(exo_task_t ns, const char *name, uint32_t *size) {
 /* Another copy of this program, from what self_image_load() read, as user `uid` or the
  * caller's own (EXO_OWN_IDENTITY). */
 static exo_task_t self_image_spawn(uint32_t size, const char *name, uint64_t uid) {
-    struct exo_image image = exo_memory_image((const void *)SELF_IMAGE_VADDR, size);
+    struct exo_image image = exo_memory_image((const void *)(uintptr_t)SELF_IMAGE_VADDR, size);
     return exo_spawn(&image, SELF_IMAGE_VADDR + SELF_IMAGE_PAGES * ARCH_PAGE_SIZE, name, uid, 0);
 }
 

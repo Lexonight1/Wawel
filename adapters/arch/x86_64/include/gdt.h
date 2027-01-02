@@ -8,6 +8,8 @@
 #define GDT_USER_CODE   0x18
 #define GDT_USER_DATA   0x20
 #define GDT_TSS         0x28
+/* This CPU's own data, for the kernel alone: trap_entry.S loads GS with it. */
+#define GDT_CPU_DATA    0x38
 
 /* User selectors include RPL = 3 */
 #define USER_CS (GDT_USER_CODE | 3)

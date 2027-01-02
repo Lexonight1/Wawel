@@ -10,23 +10,23 @@ import os
 import selectors
 import subprocess
 import time
-from qemu_board import QEMU, cpu_options
+from qemu_board import ARCH, IMAGE, QEMU, cpu_options, make
 
 FLAG = "-DEXO_KERNEL_FAULT_TEST"
+# EXO_KERNEL_FAULT_TEST_ADDR, in the machine's size_arch.h
+ADDRESS = {"x86_64": b"0xFFFF900000000000", "x86_32": b"0x00000000BFFFF000"}[ARCH]
 EXPECTED = (b"*** KERNEL RING-0 EXCEPTION ***", b"Page Fault (#PF)",
-            b"address=0xFFFF900000000000", b"System halted.")
+            b"address=" + ADDRESS, b"System halted.")
 
 
 def build(flags):
-    command = ["make", "build/os.img"] if not flags else ["make", f"EXTRA_CFLAGS={flags}",
-                                                           "build/os.img"]
-    subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+    make(f"EXTRA_CFLAGS={flags}", IMAGE, stdout=subprocess.DEVNULL)
 
 
 def run_guest(cpus, kvm):
     command = [
         QEMU, "-smp", str(cpus),
-        "-drive", "format=raw,file=build/os.img,snapshot=on",
+        "-drive", f"format=raw,file={IMAGE},snapshot=on",
         "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot",
     ]
     command += cpu_options(kvm)

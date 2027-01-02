@@ -174,7 +174,7 @@ def boot_reaches_the_shell(volume, memory, cpu_model, kernel=KERNEL, how="loaded
     """Every line of a boot, in order, to the prompt."""
     cpu, protection, clock_rate = cpu_model
     with Guest(f"boot_vol={volume}", memory, cpu, kernel=kernel, disks=[IMAGE], cpus=cpus) as guest:
-        for line in (b"=== Exokernel 64-bit Booted ===", b"[CPU] 64-bit ARM, main ID register 0x",
+        for line in (b"=== Exokernel Booted ===", b"[CPU] 64-bit ARM, main ID register 0x",
                      protection, PAGING, clock_rate, found(1), SELECTED, online(cpus),
                      BACKEND + IRQ_BACKEND, INPUT_SERIAL, NO_DISPLAY, b"[fs_router.elf] Router ready", PROMPT):
             guest.wait_for(line)

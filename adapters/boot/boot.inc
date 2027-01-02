@@ -17,6 +17,16 @@ BOOT_SECTOR_BUFFER equ 0x6000
 PML4_ADDR        equ 0x9000     ; 4-level page tables at 0x9000..0xBFFF
 PDPT_ADDR        equ 0xA000
 PD_ADDR          equ 0xB000
+PD_THIRD_ADDR    equ 0xC000     ; A 32-bit kernel's: for the third and the fourth gigabyte
+PD_FOURTH_ADDR   equ 0xD000
+
+; What CPUID says a CPU has: leaf 1 and leaf 0x80000001, both in EDX
+CPU_MSR          equ 1 << 5
+CPU_PAE          equ 1 << 6
+CPU_FXSR         equ 1 << 24
+CPU_SSE          equ 1 << 25
+CPU_NX           equ 1 << 20
+CPU_LONG_MODE    equ 1 << 29
 
 BOOT_MAGIC       equ 0x324F5845 ; "EXO2": boot_info includes boot volume identity
 

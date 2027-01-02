@@ -1,5 +1,5 @@
-#ifndef _ARCH_X86_64_CR3_H_
-#define _ARCH_X86_64_CR3_H_
+#ifndef _ARCH_X86_COMMON_CR3_H_
+#define _ARCH_X86_COMMON_CR3_H_
 
 #include <stdint.h>
 

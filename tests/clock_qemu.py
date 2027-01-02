@@ -10,7 +10,7 @@ import os
 import selectors
 import subprocess
 import time
-from qemu_board import QEMU, cpu_options
+from qemu_board import IMAGE, QEMU, cpu_options, make
 
 MARKERS = (b"[CLOCK TEST] start", b"[CLOCK TEST] delayed", b"[CLOCK TEST] timed out")
 EXPECTED_SECONDS = 1.0
@@ -18,14 +18,12 @@ TOLERANCE = (0.97, 1.20)  # never early; late by at most what a busy host adds
 
 
 def build(flags):
-    command = ["make", "build/os.img"] if not flags else ["make", f"EXTRA_CFLAGS={flags}",
-                                                           "build/os.img"]
-    subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+    make(f"EXTRA_CFLAGS={flags}", IMAGE, stdout=subprocess.DEVNULL)
 
 
 def run_guest(cpus, kvm):
     command = [QEMU, "-smp", str(cpus),
-               "-drive", "format=raw,file=build/os.img,snapshot=on",
+               "-drive", f"format=raw,file={IMAGE},snapshot=on",
                "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot"]
     command += cpu_options(kvm)
     output, seen = bytearray(), []

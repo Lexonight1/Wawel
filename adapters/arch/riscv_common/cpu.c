@@ -27,7 +27,7 @@ uint64_t riscv_ram_alias;
 #endif
 
 /* The kernel's own root page table: what every CPU runs on when it runs no task. */
-static uint64_t kernel_root[512] __attribute__((aligned(4096)));
+static page_entry_t kernel_root[PT_ENTRIES] __attribute__((aligned(4096)));
 
 static __attribute__((noreturn)) void cpu_fatal(const char *reason) {
     kprint(reason);
@@ -48,7 +48,7 @@ static int boot_cpu_node(const struct fdt *fdt) {
 bool riscv_has_fpu;
 
 /* Does a "riscv,isa" string name the D extension? Its one-letter extensions follow
- * "rv64" and end at the first underscore ("rv64imafdc_zicntr"); g stands for several, d
+ * "rv64" or "rv32" and end at the first underscore ("rv64imafdc_zicntr"); g stands for several, d
  * among them. */
 static bool isa_has_double(const uint8_t *isa, uint32_t len) {
     for (uint32_t i = 4; i < len && isa[i] && isa[i] != '_'; i++)
@@ -89,14 +89,14 @@ void arch_cpu_init(void) {
     riscv_kernel_root_init(kernel_root, ram_end);
     mmu_switch_space(arch_ptr_phys(kernel_root));
     if (mmu_current_space() != arch_ptr_phys(kernel_root))
-        cpu_fatal("[BOOT] FATAL: this CPU has no Sv39 paging.\n");
+        cpu_fatal("[BOOT] FATAL: this CPU has no " PAGING_NAME " paging.\n");
 #ifdef EXO_RAM_ALIAS_TEST
     /* From here RAM is reached through its alias alone: the tree is opened again there. */
     riscv_ram_alias = RISCV_RAM_ALIAS;
     fdt_opened = false;
     kprint("[RAM ALIAS TEST] RAM is unmapped at its own addresses outside the kernel's image.\n");
 #endif
-    kprint("[CPU] Paging on (Sv39): RAM and devices at their own addresses, user addresses empty\n");
+    kprint("[CPU] Paging on (" PAGING_NAME "): RAM and devices at their own addresses, user addresses empty\n");
 }
 
 /* In .bss, which kmain() clears: the boot CPU is index 0 without anything having been
@@ -151,7 +151,7 @@ __attribute__((noreturn)) void riscv_secondary_main(void) {
 static bool start_hart(uint64_t hart) {
     struct riscv_cpu *cpu = &riscv_cpus[cpu_count];
     *cpu = (struct riscv_cpu){
-        .idle_stack_top = (uint64_t)(uintptr_t)&idle_stacks[cpu_count][sizeof(idle_stacks[0])],
+        .idle_stack_top = (uintptr_t)&idle_stacks[cpu_count][sizeof(idle_stacks[0])],
         .hart = hart, .index = cpu_count,
     };
     if (sbi_call3(SBI_HART_STATE, SBI_HART_START, hart, arch_ptr_phys(riscv_secondary_entry),

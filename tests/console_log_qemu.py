@@ -23,7 +23,7 @@ BEGIN = b"[log] begin\r\n"
 END = re.compile(rb"\[log\] end ([0-9a-f]+) ([0-9a-f]+)\r\n")
 REFUSED = b"log: refused."
 # The kernel's first line. What the port carries before it is the firmware's.
-KERNEL_BEGINS = b"=== Exokernel 64-bit Booted ==="
+KERNEL_BEGINS = b"=== Exokernel Booted ==="
 
 
 def log_text(console):

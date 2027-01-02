@@ -18,13 +18,15 @@
 #define CHECKS        50      /* of a worker, before it gives up its turn */
 #define WAIT_LIMIT    40000
 
+/* All but the first are read and written by several tasks at once, with atomic operations:
+ * one machine word each, since a 32-bit CPU has none on 8 bytes. */
 struct shared {
-    uint64_t magic;
-    uint64_t claimed;
-    uint64_t stop;               /* the generation whose workers are to exit, counted from 1 */
-    uint64_t not_new;            /* a worker found something in its registers at the start */
-    uint64_t not_kept;           /* or lost what it had written */
-    uint64_t checks[WORKERS];    /* how often each has looked */
+    uint64_t magic;               /* written before the frame is anyone else's */
+    uintptr_t claimed;
+    uintptr_t stop;               /* the generation whose workers are to exit, counted from 1 */
+    uintptr_t not_new;            /* a worker found something in its registers at the start */
+    uintptr_t not_kept;           /* or lost what it had written */
+    uintptr_t checks[WORKERS];    /* how often each has looked */
 };
 
 static struct shared *const shared = (struct shared *)SHARED_VADDR;
@@ -62,9 +64,9 @@ static bool as_new(void) {
 }
 
 static __attribute__((noreturn)) void work(void) {
-    uint64_t number = __atomic_fetch_add(&shared->claimed, 1, __ATOMIC_ACQ_REL);
+    uintptr_t number = __atomic_fetch_add(&shared->claimed, 1, __ATOMIC_ACQ_REL);
     if (!as_new()) __atomic_store_n(&shared->not_new, 1, __ATOMIC_RELEASE);
-    for (uint64_t seed = number * 1000 + 1;; seed++) {
+    for (uint64_t seed = (uint64_t)number * 1000 + 1;; seed++) {
         write_pattern(seed);
         for (int i = 0; i < CHECKS; i++) {
             if (!holds_pattern(seed)) __atomic_store_n(&shared->not_kept, 1, __ATOMIC_RELEASE);
@@ -106,7 +108,7 @@ void _start(void) {
     cap_id_t frame = sys_cap_mint_frame(CAP_RIGHT_ALL);
     if (frame == EXO_INVALID_CAP ||
         sys_cap_bind(frame, SHARED_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0) sys_exit(1);
-    __atomic_store_n(&shared->magic, SHARED_MAGIC, __ATOMIC_RELEASE);
+    shared->magic = SHARED_MAGIC;
     uint32_t size = 0;
     if (!self_image_load(ns, "fpu.elf", &size)) fail("could not read fpu.elf");
 
@@ -115,7 +117,7 @@ void _start(void) {
     write_pattern(seed);
     for (int generation = 0; generation < GENERATIONS; generation++) {
         exo_task_t worker[WORKERS];
-        uint64_t before[WORKERS];
+        uintptr_t before[WORKERS];
         for (int i = 0; i < WORKERS; i++) {
             before[i] = __atomic_load_n(&shared->checks[i], __ATOMIC_ACQUIRE);
             worker[i] = self_image_spawn(size, "fpu-worker", EXO_OWN_IDENTITY);
@@ -130,7 +132,7 @@ void _start(void) {
                 write_pattern(++seed);
             }
         /* They end with their patterns in the registers, on turns lent for it. */
-        __atomic_store_n(&shared->stop, (uint64_t)generation + 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&shared->stop, (uintptr_t)generation + 1, __ATOMIC_RELEASE);
         for (int i = 0; i < WORKERS; i++) {
             for (int tries = 0; sys_task_alive(worker[i]) == 1; tries++) {
                 if (tries == WAIT_LIMIT) fail("a worker did not end");

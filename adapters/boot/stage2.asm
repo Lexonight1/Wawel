@@ -1,4 +1,11 @@
+; boot/stage2.asm - From the BIOS to the kernel: the memory map, the kernel's image, the
+; page tables it starts on, and the CPU mode it runs in. X86_BITS, from the machine's
+; arch.mk, says which: 64 for long mode, 32 for protected mode with the same PAE paging.
 %include "boot.inc"
+
+%ifndef X86_BITS
+%error "X86_BITS is not given: 32 or 64"
+%endif
 
 [BITS 16]
 [ORG STAGE2_LOAD_ADDR]
@@ -33,8 +40,8 @@ stage2_start:
     call detect_e820
     jc .e820_fail
 
-    call check_long_mode
-    jc .no_lm
+    call check_cpu
+    jc .wrong_cpu
 
     mov si, boot_volume_id
     mov di, BOOT_INFO_ADDR + boot_info.boot_volume_id
@@ -104,7 +111,7 @@ stage2_start:
 
     call setup_page_tables
 
-    PRINT16 msg_lm
+    PRINT16 msg_enter
 
     cli
     lgdt [gdt_stage2.ptr]
@@ -130,8 +137,8 @@ stage2_start:
 .size_fail:
     PRINT16 msg_size_err
     jmp .halt
-.no_lm:
-    PRINT16 msg_nolm
+.wrong_cpu:
+    PRINT16 msg_cpu_err
 .halt:
     cli
     hlt
@@ -168,14 +175,28 @@ detect_e820:
     stc
     ret
 
-check_long_mode:
+; Carry set if this CPU cannot run the kernel: one of 64 bits needs long mode; one of 32
+; needs PAE paging and its bit for pages that are not executable, and the instructions
+; that save the floating-point registers, SSE's among them.
+check_cpu:
+%if X86_BITS == 32
+    mov eax, 1
+    cpuid
+    and edx, CPU_PAE | CPU_MSR | CPU_FXSR | CPU_SSE
+    cmp edx, CPU_PAE | CPU_MSR | CPU_FXSR | CPU_SSE
+    jne .no
+%endif
     mov eax, 0x80000000
     cpuid
     cmp eax, 0x80000001
     jb .no
     mov eax, 0x80000001
     cpuid
-    test edx, (1 << 29)
+%if X86_BITS == 32
+    test edx, CPU_NX
+%else
+    test edx, CPU_LONG_MODE
+%endif
     jz .no
     clc
     ret
@@ -183,7 +204,21 @@ check_long_mode:
     stc
     ret
 
+; The first gigabyte at its own addresses, in pages of 2 MiB. In 32-bit mode the root is
+; the table of four entries, which hold no permissions, and the kernel's other two
+; gigabytes, the third and the fourth, get a directory each with nothing in it: the CPU
+; reads the root's entries once, so none can be added later (x86_32/mmu.c).
 setup_page_tables:
+%if X86_BITS == 32
+    mov edi, PDPT_ADDR
+    xor eax, eax
+    mov ecx, (4 * 4096) / 4
+    rep stosd
+
+    mov dword [PDPT_ADDR], PD_ADDR | 0x01
+    mov dword [PDPT_ADDR + 2 * 8], PD_THIRD_ADDR | 0x01
+    mov dword [PDPT_ADDR + 3 * 8], PD_FOURTH_ADDR | 0x01
+%else
     mov edi, PML4_ADDR
     xor eax, eax
     mov ecx, (3 * 4096) / 4
@@ -191,6 +226,7 @@ setup_page_tables:
 
     mov dword [PML4_ADDR], PDPT_ADDR | 0x03
     mov dword [PDPT_ADDR], PD_ADDR | 0x03
+%endif
 
     mov edi, PD_ADDR
     mov eax, 0x00000083
@@ -218,6 +254,36 @@ pm32_entry:
     or eax, (1 << 5)
     mov cr4, eax
 
+%if X86_BITS == 32
+    mov eax, PDPT_ADDR
+    mov cr3, eax
+
+    ; Enable Paging (CR0.PG = bit 31)
+    mov eax, cr0
+    or eax, (1 << 31)
+    mov cr0, eax
+
+    cld
+    mov esp, 0x90000
+
+    ; Copy loaded kernel from 0x10000 to 0x100000
+    mov esi, KERNEL_LOAD_ADDR
+    mov edi, KERNEL_ENTRY
+    mov ecx, [kernel_sectors]
+    shl ecx, 7                  ; sectors * 512 / 4
+    rep movsd
+
+    ; kmain(info), with the stack at a multiple of 16 before the call
+    sub esp, 12
+    push dword BOOT_INFO_ADDR
+    mov eax, KERNEL_ENTRY
+    call eax
+
+.halt32:
+    cli
+    hlt
+    jmp .halt32
+%else
     ; Load PML4 physical base into CR3
     mov eax, PML4_ADDR
     mov cr3, eax
@@ -261,6 +327,7 @@ long_mode_entry:
     cli
     hlt
     jmp .halt64
+%endif
 
 align 8
 gdt_stage2:
@@ -273,10 +340,19 @@ gdt_stage2:
     dw $ - gdt_stage2 - 1
     dd gdt_stage2
 
+%if X86_BITS == 32
+msg_s2:       db "Stage 2: Detecting memory & CPU...", 13, 10, 0
+msg_enter:    db "Stage 2: Entering 32-bit Protected Mode...", 13, 10, 0
+%else
 msg_s2:       db "Stage 2: Detecting memory & Long Mode...", 13, 10, 0
-msg_lm:       db "Stage 2: Entering 64-bit Long Mode...", 13, 10, 0
+msg_enter:    db "Stage 2: Entering 64-bit Long Mode...", 13, 10, 0
+%endif
 msg_e820_err: db "Stage 2: E820 memory map failed!", 13, 10, 0
 msg_disk_err: db "Stage 2: Disk read failed!", 13, 10, 0
 msg_size_err: db "Stage 2: Invalid kernel size or insufficient low memory!", 13, 10, 0
-msg_nolm:     db "Stage 2: 64-bit Long Mode not supported!", 13, 10, 0
+%if X86_BITS == 32
+msg_cpu_err:  db "Stage 2: CPU lacks PAE, NX or SSE!", 13, 10, 0
+%else
+msg_cpu_err:  db "Stage 2: 64-bit Long Mode not supported!", 13, 10, 0
+%endif
 times (STAGE2_SECTORS * 512) - ($ - $$) db 0

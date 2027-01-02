@@ -1,5 +1,8 @@
 [BITS 64]
 
+; gdt.h
+CPU_DATA equ 0x38
+
 extern trap_dispatch
 extern trap_complete
 extern arch_cpu_idle_stack_top
@@ -78,9 +81,16 @@ trap_common:
     push r14
     push r15
 
+    ; What the task may have left behind that the kernel's own code would trip over. Its
+    ; flags: the direction string instructions go in, and AC, which opens the user-access
+    ; window. And GS, which any program may load, and where a CPU finds its own number.
+    push 2                  ; every flag clear (bit 1 is always set)
+    popfq
+    mov eax, CPU_DATA
+    mov gs, eax
+
     mov r12, [rsp + 120]
     mov rdi, rsp
-    cld
     call trap_dispatch
     cmp r12, 0xF1
     je .unlocked

@@ -7,7 +7,7 @@ ring's producer, the console task (task 3: init is the first task and starts the
 driver, then the console task). The console task does the same to the ring it reads, whose
 producer is the keyboard driver (task 2), and exits; the driver revokes its capabilities
 and exits. Fails unless the kernel reports both tasks ending without an error.
-Runs build/os.img as it is, at 4 CPUs under TCG."""
+Runs the machine's os.img as it is, at 4 CPUs under TCG."""
 import json
 import os
 import selectors
@@ -16,9 +16,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from qemu_board import QEMU, cpu_options
+from qemu_board import IMAGE, QEMU, cpu_options
 
-IMAGE = "build/os.img"
 EXPECTED = (b"Terminating Task 0x0000000000000003 (clean SYS_EXIT",   # the console task
             b"Terminating Task 0x0000000000000002 (clean SYS_EXIT")   # the keyboard driver
 

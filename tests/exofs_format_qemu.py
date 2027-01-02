@@ -6,6 +6,7 @@ import sys
 import tempfile
 import zlib
 from ipc_sender_qemu import compile_user_app
+from qemu_board import built, make_image
 
 
 def build_legacy(source):
@@ -64,8 +65,8 @@ def main():
             subprocess.run([
                 "python3", "tools/mkfs_exo.py", "--format", str(version), filesystem,
                 "ports/outbound/exo_config.h",
-                "adapters/user/readme.txt", "build/hello.elf", "build/spinner.elf",
-                "build/pong.elf", "build/ns.elf", "build/fs_server.elf", "build/fs_router.elf",
+                "adapters/user/readme.txt",
+                *built("hello.elf", "spinner.elf", "pong.elf", "ns.elf", "fs_server.elf", "fs_router.elf"),
                 legacy_probe,
             ], check=True)
             with open(filesystem, "rb") as source:
@@ -88,7 +89,7 @@ def main():
             image = os.path.join(directory, name + ".img")
             with open(filesystem, "wb") as target:
                 target.write(content)
-            subprocess.run(["python3", "tools/mkboot_image.py", image, filesystem], check=True)
+            make_image(image, filesystem)
             with open(image, "rb") as source:
                 before = source.read()
             command = ["python3", "tests/fs_router_qemu.py", "--image", image,

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """The whole system on RISC-V: QEMU's virt machine, from the firmware to the shell.
 
-The suite builds the RISC-V system (make ARCH=riscv_64: the kernel as build/riscv_64/
-kernel.elf, which the firmware loads, and the disk build/riscv_64/os.img) and boots it
-under TCG, with one CPU and with four. It checks:
+The suite builds the RISC-V system (make ARCH=riscv_64, or with ARCH=riscv_32 in the
+environment the 32-bit one: the kernel as build/<arch>/kernel.elf, which the firmware
+loads, and the disk build/<arch>/os.img) and boots it under TCG, with one CPU and with four. It checks:
 
   * the boot itself, with different amounts of memory: random seed, clock rate and
     memory map from the device tree, paging, the virtio disk, the built-in drivers, and
@@ -28,7 +28,8 @@ under TCG, with one CPU and with four. It checks:
     tasks on four CPUs each get one;
   * a build that reaches RAM only through an alias and has it unmapped at its own
     addresses (-DEXO_RAM_ALIAS_TEST), where a physical address taken for a pointer is a
-    fault in the kernel: the sessions again, on the interrupt-driven and the polled disk;
+    fault in the kernel: the sessions again, on the interrupt-driven and the polled disk
+    (64-bit only: 32 bits of address have no room for a second view of RAM);
   * a build that faults in the kernel on purpose (-DEXO_KERNEL_FAULT_TEST), a build that
     passes messages between the CPUs (-DEXO_MAILBOX_TEST), and a build that times the
     kernel clock against the host's (-DEXO_CLOCK_TEST).
@@ -50,13 +51,20 @@ import mkdisk_image
 from mkfs_exo import parse_layout, write_sparse
 from guest_screen import COLUMNS, ROWS, picture_rows
 
-QEMU = "qemu-system-riscv64"
-KERNEL = "build/riscv_64/kernel.elf"
-IMAGE = "build/riscv_64/os.img"
+ARCH = os.environ.get("ARCH", "riscv_64")
+if ARCH not in ("riscv_64", "riscv_32"):
+    sys.exit(f"ARCH={ARCH}: this suite is about riscv_64 and riscv_32")
+BITS = 32 if ARCH == "riscv_32" else 64
+PAGING = b"Sv32" if BITS == 32 else b"Sv39"
+# Where a -DEXO_KERNEL_FAULT_TEST build writes (size_arch.h).
+UNMAPPED_ADDRESS = b"0x00000000F0000000" if BITS == 32 else b"0x0000003F00000000"
+QEMU = f"qemu-system-riscv{BITS}"
+KERNEL = f"build/{ARCH}/kernel.elf"
+IMAGE = f"build/{ARCH}/os.img"
 LAYOUT = parse_layout("ports/outbound/exo_config.h")
 FILESYSTEM_LBA = LAYOUT["EXOFS_BASE_LBA"]  # where the filesystem starts on every disk
-SHELL_SLOT = "build/riscv_64/shell_disk.bin"
-PROGRAMS = ["adapters/user/readme.txt"] + [f"build/riscv_64/{name}.elf" for name in
+SHELL_SLOT = f"build/{ARCH}/shell_disk.bin"
+PROGRAMS = ["adapters/user/readme.txt"] + [f"build/{ARCH}/{name}.elf" for name in
                                            ("hello", "ns", "fs_server", "fs_router")]
 # Console text that means something went wrong, whatever else was printed.
 ALARMS = (b"FAULT CONTAINMENT", b"KERNEL RING-0 EXCEPTION", b"SECURITY PANIC",
@@ -74,7 +82,7 @@ IRQ_ENABLED = b"[VIRTIO] Interrupt-driven disk enabled."
 IRQ_OBSERVED = b"[VIRTIO] IRQ completion observed."
 INPUT_SERIAL = b"[init] Console input: uart_driver."
 INPUT_KEYBOARD = b"[init] Console input: virtio_kbd."
-BANNER = b"=== Exokernel 64-bit Booted ==="
+BANNER = b"=== Exokernel Booted ==="
 RAM_ALIASED = b"[RAM ALIAS TEST] RAM is unmapped at its own addresses outside the kernel's image."
 FIRMWARE_CONSOLE = b"[BOOT] Console: the firmware's; the device tree names no serial port."
 NOT_A_KEYBOARD = b"[virtio keyboard] ERROR: The input device is not a keyboard this driver can drive."
@@ -91,7 +99,7 @@ BUSY_FLOOR = 2.5                # host CPUs that three busy guest CPUs must keep
 
 
 def build(flags=""):
-    subprocess.run(["make", "ARCH=riscv_64", f"EXTRA_CFLAGS={flags}"],
+    subprocess.run(["make", f"ARCH={ARCH}", f"EXTRA_CFLAGS={flags}"],
                    check=True, stdout=subprocess.DEVNULL)
 
 
@@ -417,9 +425,9 @@ def console_falls_back_to_the_firmware(directory, volume):
 def boot_reaches_the_shell(memory, volume, cpus=1):
     with Guest(f"boot_vol={volume}", memory, [IMAGE], cpus=cpus) as guest:
         # With several harts the firmware enters the kernel on whichever it picks.
-        for line in (BANNER, b"[CPU] RISC-V hart 0x", b", rv64",
+        for line in (BANNER, b"[CPU] RISC-V hart 0x", f", rv{BITS}".encode(),
                      b"[CPU] Supervisor access to user pages: off",
-                     b"[CPU] Paging on (Sv39)",
+                     b"[CPU] Paging on (" + PAGING + b")",
                      # QEMU's virt machine counts time at 10 MHz: ten ticks a microsecond.
                      b"[CLOCK] Counter cycles per microsecond: 0x000000000000000A",
                      b"[BLOCK] virtio disks found: 0x0000000000000001", SELECTED,
@@ -709,7 +717,7 @@ def kernel_fault_is_reported(volume, cpus):
     """The first syscall of the first task writes to an unmapped kernel address."""
     with Guest(f"boot_vol={volume}", disks=[IMAGE], alarms=(), cpus=cpus) as guest:
         for text in (b"*** KERNEL RING-0 EXCEPTION ***", b"(Store page fault)",
-                     b"address=0x0000003F00000000", b"System halted."):
+                     b"address=" + UNMAPPED_ADDRESS, b"System halted."):
             guest.wait_for(text)
         # Every other CPU stops too: nothing more is printed, and no shell comes up.
         if guest.printed_after(1.5).strip():
@@ -763,10 +771,13 @@ def main():
             for cpus in CPU_COUNTS:
                 shell_session(volume_of(IMAGE), cpus, POLLED_BACKEND)
                 written_file_survives_a_restart(directory, volume_of(IMAGE), cpus, POLLED_BACKEND)
-        build("-DEXO_RAM_ALIAS_TEST")
-        no_physical_address_is_a_pointer(volume_of(IMAGE), IRQ_BACKEND)
-        build("-DEXO_RAM_ALIAS_TEST -DEXO_BLOCK_POLL_ONLY")
-        no_physical_address_is_a_pointer(volume_of(IMAGE), POLLED_BACKEND)
+        if BITS == 64:
+            build("-DEXO_RAM_ALIAS_TEST")
+            no_physical_address_is_a_pointer(volume_of(IMAGE), IRQ_BACKEND)
+            build("-DEXO_RAM_ALIAS_TEST -DEXO_BLOCK_POLL_ONLY")
+            no_physical_address_is_a_pointer(volume_of(IMAGE), POLLED_BACKEND)
+        else:
+            print("NOT RUN on 32 bits: RAM through an alias (its addresses have no room for one)")
         build("-DEXO_KERNEL_FAULT_TEST")
         for cpus in CPU_COUNTS:
             kernel_fault_is_reported(volume_of(IMAGE), cpus)
@@ -776,7 +787,7 @@ def main():
         clock_agrees_with_the_host(volume_of(IMAGE))
     finally:
         build()
-    print("RISC-V system tests passed")
+    print(f"RISC-V system tests passed ({ARCH})")
 
 
 if __name__ == "__main__":

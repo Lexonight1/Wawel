@@ -11,9 +11,9 @@ static inline void x86_fpu_on(void) {
 }
 
 static inline void x86_fpu_off(void) {
-    uint64_t cr0;
+    uintptr_t cr0;
     __asm__ volatile ("mov %%cr0, %0" : "=r"(cr0));
-    __asm__ volatile ("mov %0, %%cr0" : : "r"(cr0 | CR0_TS) : "memory");
+    __asm__ volatile ("mov %0, %%cr0" : : "r"(cr0 | (uintptr_t)CR0_TS) : "memory");
 }
 
 #endif /* !_ARCH_X86_COMMON_FPU_SWITCH_H_ */

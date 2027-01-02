@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from qemu_board import QEMU, cpu_options
+from qemu_board import QEMU, built, cpu_options, make_image
 from mkfs_exo import parse_layout  # found through qemu_board
 
 STARTED = b"Starting shell.elf"
@@ -31,10 +31,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="exo-ack-timeout-") as directory:
         mute_shell = os.path.join(directory, "shell.bin")
         image = os.path.join(directory, "os.img")
-        shutil.copyfile("build/spinner.elf", mute_shell)
+        shutil.copyfile(built("spinner.elf")[0], mute_shell)
         os.truncate(mute_shell, SHELL_SLOT_BYTES)
-        subprocess.run(["python3", "tools/mkboot_image.py", image, "build/fs.img",
-                        "--shell", mute_shell], check=True)
+        make_image(image, built("fs.img")[0], shell=mute_shell)
         command = [QEMU, "-smp", str(args.cpus),
                    "-drive", f"format=raw,file={image},snapshot=on",
                    "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot"]

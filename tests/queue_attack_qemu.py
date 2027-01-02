@@ -56,7 +56,7 @@ def main():
                         help="count the guest's time in instructions and report what a request costs")
     args = parser.parse_args()
     if PC:
-        sys.exit("a PC has no device whose queue the kernel keeps: run with ARCH=riscv_64 or ARCH=arm_64")
+        sys.exit("a PC has no device whose queue the kernel keeps: run with ARCH=riscv_64, riscv_32 or arm_64")
     require_build_flag("EXO_QUEUE_ATTACK_TEST")
     if args.icount:
         require_build_flag("EXO_QUEUE_COST")

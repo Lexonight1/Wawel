@@ -32,6 +32,9 @@ static inline uint64_t arch_ptr_phys(const void *ptr) {
  * addresses is unmapped but for the kernel's image, so a cast where arch_phys_ptr() was
  * meant is a fault in the kernel. A pointer into the image is its own physical address;
  * one from arch_phys_ptr() is not: arch_ptr_phys() tells them apart by where they lie. */
+#if UINTPTR_MAX == UINT32_MAX
+#error "EXO_RAM_ALIAS_TEST is for riscv_64: 32 bits of address have no room for a second view of RAM"
+#endif
 #define RISCV_RAM_ALIAS 0x2000000000ULL
 extern uint64_t riscv_ram_alias; /* 0 until paging is on, RISCV_RAM_ALIAS after */
 

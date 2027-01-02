@@ -19,8 +19,8 @@ _start:
     csrw    stvec, t0
     la      sp, riscv_boot_stack_top
     la      t0, riscv_boot_info
-    sd      a0, 0(t0)
-    sd      a1, 8(t0)
+    STORE   a0, 0(t0)
+    STORE   a1, WORD(t0)
     la      tp, riscv_cpus          /* in the kernel tp is this CPU's structure: the boot CPU's is the first */
     csrw    sscratch, zero          /* and sscratch is 0 (cpu_local.h) */
     mv      a0, t0
@@ -39,7 +39,7 @@ riscv_secondary_entry:
     csrw    stvec, t0
     mv      tp, a1
     csrw    sscratch, zero
-    ld      sp, CPU_IDLE_STACK(tp)
+    LOAD    sp, CPU_IDLE_STACK(tp)
     call    riscv_secondary_main
 1:  wfi
     j       1b

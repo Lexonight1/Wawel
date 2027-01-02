@@ -12,17 +12,17 @@ SECTIONS {
 
     .text : {
         *(.text.entry)
-        *(EXCLUDE_FILE(*kbd_driver.o *shell_loader.o *ahci_probe.o *init_task.o *init_pc.o *console_task.o) .text*)
+        *(EXCLUDE_FILE(*kbd_driver.o *shell_loader.o *ahci_probe.o *init_task.o *init_pc.o *console_task.o *driver_support.o) .text*)
     } :rx
 
     .rodata : {
-        *(EXCLUDE_FILE(*kbd_driver.o *shell_loader.o *ahci_probe.o *init_task.o *init_pc.o *console_task.o) .rodata*)
+        *(EXCLUDE_FILE(*kbd_driver.o *shell_loader.o *ahci_probe.o *init_task.o *init_pc.o *console_task.o *driver_support.o) .rodata*)
     } :rx
 
     . = ALIGN(4096);
 
     .data : {
-        *(EXCLUDE_FILE(*kbd_driver.o *shell_loader.o *ahci_probe.o *init_task.o *init_pc.o *console_task.o) .data*)
+        *(EXCLUDE_FILE(*kbd_driver.o *shell_loader.o *ahci_probe.o *init_task.o *init_pc.o *console_task.o *driver_support.o) .data*)
     } :rw
 
     . = ALIGN(4096);
@@ -35,6 +35,7 @@ SECTIONS {
         *init_pc.o(.text* .rodata*)
         *ahci_probe.o(.text* .rodata*)
         *console_task.o(.text* .rodata*)
+        *driver_support.o(.text* .rodata*) /* a 32-bit machine's */
     } :urx
 
     . = ALIGN(4096);
@@ -44,7 +45,7 @@ SECTIONS {
     .bss : AT(_user_phys_end) {
         _bss_start = .;
         *(COMMON)
-        *(EXCLUDE_FILE(*kbd_driver.o *shell_loader.o *ahci_probe.o *init_task.o *init_pc.o *console_task.o) .bss*)
+        *(EXCLUDE_FILE(*kbd_driver.o *shell_loader.o *ahci_probe.o *init_task.o *init_pc.o *console_task.o *driver_support.o) .bss*)
         _bss_end = .;
     } :rw
 
@@ -57,6 +58,7 @@ SECTIONS {
         *init_pc.o(.data* .bss*)
         *ahci_probe.o(.data* .bss*)
         *console_task.o(.data* .bss*)
+        *driver_support.o(.data* .bss*) /* a 32-bit machine's */
     } :rw
     ASSERT(SIZEOF(.user_rw) == 0, "Built-in Ring-3 drivers must not have writable globals")
 

@@ -24,17 +24,17 @@ static inline void wrmsr(uint32_t msr, uint64_t val) {
 }
 
 static inline uint64_t read_cr0(void) {
-    uint64_t cr0;
+    uintptr_t cr0;
     __asm__ volatile ("mov %%cr0, %0" : "=r"(cr0));
     return cr0;
 }
 
 static inline void write_cr0(uint64_t cr0) {
-    __asm__ volatile ("mov %0, %%cr0" : : "r"(cr0) : "memory");
+    __asm__ volatile ("mov %0, %%cr0" : : "r"((uintptr_t)cr0) : "memory");
 }
 
 static inline void write_cr4(uint64_t cr4) {
-    __asm__ volatile ("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    __asm__ volatile ("mov %0, %%cr4" : : "r"((uintptr_t)cr4) : "memory");
 }
 
 uint64_t arch_entropy_counter(void) {
@@ -43,14 +43,11 @@ uint64_t arch_entropy_counter(void) {
     return ((uint64_t)high << 32) | low;
 }
 
-/* RDRAND is CPUID.1:ECX bit 30. It reports an empty result with the carry flag clear,
+/* A register full from RDRAND. It reports an empty result with the carry flag clear,
  * which can happen under load, so it is retried before the generator counts as failed. */
-bool arch_entropy_hardware(uint64_t *out) {
-    uint32_t eax, ebx, ecx, edx;
-    cpuid(1, 0, &eax, &ebx, &ecx, &edx);
-    if (!(ecx & (1U << 30))) return false;
+static inline bool rdrand(uintptr_t *out) {
     for (int i = 0; i < 16; i++) {
-        uint64_t value;
+        uintptr_t value;
         unsigned char ok;
         __asm__ volatile ("rdrand %0; setc %1" : "=r"(value), "=qm"(ok));
         if (ok) {
@@ -59,6 +56,18 @@ bool arch_entropy_hardware(uint64_t *out) {
         }
     }
     return false;
+}
+
+/* RDRAND is CPUID.1:ECX bit 30. */
+bool arch_entropy_hardware(uint64_t *out) {
+    uint32_t eax, ebx, ecx, edx;
+    cpuid(1, 0, &eax, &ebx, &ecx, &edx);
+    if (!(ecx & (1U << 30))) return false;
+    uintptr_t half[sizeof(uint64_t) / sizeof(uintptr_t)];
+    for (unsigned i = 0; i < sizeof(half) / sizeof(half[0]); i++)
+        if (!rdrand(&half[i])) return false;
+    *out = half[0] | (sizeof(half) > sizeof(half[0]) ? (uint64_t)half[sizeof(half) / sizeof(half[0]) - 1] << 32 : 0);
+    return true;
 }
 
 /* A register's four bytes as text, lowest byte first: how CPUID spells the vendor and the
@@ -137,19 +146,24 @@ static void fpu_init(void) {
     x86_fpu_off();
 }
 
-void cpu_enable_protections(const struct cpu_info *info) {
+/* What every CPU has on before it runs a task, the boot CPU and a started one alike: no
+ * execution where a page forbids it, read-only pages read-only for the kernel too,
+ * alignment checked for a program that asks for it, and neither execution nor an access
+ * outside the user-access window where a page is a task's. */
+static void protect_this_cpu(const struct cpu_info *info) {
+    if (info->has_nx) wrmsr(0xC0000080U, rdmsr(0xC0000080U) | (1ULL << 11));
+    write_cr0(read_cr0() | CR0_WP | CR0_AM);
     fpu_init();
-    if (info->has_nx) {
-        uint64_t efer = rdmsr(0xC0000080u);
-        efer |= (1ULL << 11);
-        wrmsr(0xC0000080u, efer);
-    }
 
     uint64_t cr4 = x86_read_cr4();
     if (info->has_smep) cr4 |= CR4_SMEP;
     if (info->has_smap) cr4 |= CR4_SMAP;
     write_cr4(cr4);
     if (info->has_smap) arch_user_access_end();
+}
+
+void cpu_enable_protections(const struct cpu_info *info) {
+    protect_this_cpu(info);
 
     kprint("Hardware Protections:");
     if (info->has_nx)   kprint(" [EFER.NXE ON]");
@@ -169,30 +183,17 @@ void cpu_write_msr(uint32_t msr, uint64_t value) {
 void cpu_init_ap(void) {
     struct cpu_info info;
     cpu_detect(&info);
-
-    if (info.has_nx) {
-        uint64_t efer = rdmsr(0xC0000080U);
-        wrmsr(0xC0000080U, efer | (1ULL << 11));
-    }
-
-    write_cr0(read_cr0() | CR0_WP | CR0_AM);
-    fpu_init();
-
-    uint64_t cr4 = x86_read_cr4();
-    if (info.has_smep) cr4 |= CR4_SMEP;
-    if (info.has_smap) cr4 |= CR4_SMAP;
-    write_cr4(cr4);
-    if (info.has_smap) arch_user_access_end();
+    protect_this_cpu(&info);
 }
 
 uint64_t arch_irq_save(void) {
-    uint64_t rflags;
-    __asm__ volatile("pushfq; popq %0; cli" : "=r"(rflags) :: "memory");
-    return rflags;
+    uintptr_t eflags;
+    __asm__ volatile("pushf; pop %0; cli" : "=r"(eflags) :: "memory");
+    return eflags;
 }
 
 void arch_irq_restore(uint64_t flags) {
-    __asm__ volatile("pushq %0; popfq" :: "r"(flags) : "memory", "cc");
+    __asm__ volatile("push %0; popf" :: "r"((uintptr_t)flags) : "memory", "cc");
 }
 
 void arch_cpu_pause(void) {

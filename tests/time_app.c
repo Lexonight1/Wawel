@@ -24,20 +24,19 @@
  * the counts then measure that, not the turns: 3.9 : 2.4 : 1 at 4 CPUs, each turn worth a
  * fifth of what it is at 1 CPU (found 2026-12-27, the first time this ran on four). */
 struct count {
-    uint64_t value;
-    uint64_t alone[7];
+    _Alignas(64) uintptr_t value;
 };
 
-/* The frame the parent shares with its workers. Every field is read and written with an
- * atomic operation: the tasks run on different CPUs. Nothing but the counts is written
- * while the turns are measured. */
+/* The frame the parent shares with its workers. Every field but the first is read and
+ * written with an atomic operation: the tasks run on different CPUs. So each is one
+ * machine word; a 32-bit CPU has no atomic operation on 8 bytes. Nothing but the counts is
+ * written while the turns are measured. */
 struct shared {
-    uint64_t magic;
-    uint64_t claimed;          /* how many workers have taken a number */
-    uint64_t stop;             /* set by the parent: the workers exit */
-    uint64_t ready[WORKERS];   /* set by a worker once slices[] is written and it counts */
-    uint64_t slices[WORKERS];  /* the time slices each worker found it holds */
-    uint64_t alone[7];
+    uint64_t magic;             /* written before the frame is anyone else's */
+    uintptr_t claimed;          /* how many workers have taken a number */
+    uintptr_t stop;             /* set by the parent: the workers exit */
+    uintptr_t ready[WORKERS];   /* set by a worker once slices[] is written and it counts */
+    uintptr_t slices[WORKERS];  /* the time slices each worker found it holds */
     struct count count[WORKERS];
 };
 _Static_assert(sizeof(struct count) == 64 && sizeof(struct shared) <= ARCH_PAGE_SIZE,
@@ -66,11 +65,11 @@ static uint64_t own_slices(void) {
 /* A worker: take a number, say what time it holds, and count until told to stop. It
  * never gives its turn up, so it runs for as long as each turn it is lent lasts. */
 static __attribute__((noreturn)) void work(void) {
-    uint64_t number = __atomic_fetch_add(&shared->claimed, 1, __ATOMIC_ACQ_REL);
+    uintptr_t number = __atomic_fetch_add(&shared->claimed, 1, __ATOMIC_ACQ_REL);
     if (number >= WORKERS) sys_exit(1);
-    __atomic_store_n(&shared->slices[number], own_slices(), __ATOMIC_RELEASE);
+    __atomic_store_n(&shared->slices[number], (uintptr_t)own_slices(), __ATOMIC_RELEASE);
     __atomic_store_n(&shared->ready[number], 1, __ATOMIC_RELEASE);
-    for (uint64_t counted = 1; !__atomic_load_n(&shared->stop, __ATOMIC_ACQUIRE); counted++)
+    for (uintptr_t counted = 1; !__atomic_load_n(&shared->stop, __ATOMIC_ACQUIRE); counted++)
         __atomic_store_n(&shared->count[number].value, counted, __ATOMIC_RELEASE);
     sys_exit(0);
 }
@@ -122,7 +121,7 @@ void _start(void) {
     cap_id_t frame = sys_cap_mint_frame(CAP_RIGHT_ALL);
     if (frame == EXO_INVALID_CAP ||
         sys_cap_bind(frame, SHARED_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0) sys_exit(1);
-    __atomic_store_n(&shared->magic, SHARED_MAGIC, __ATOMIC_RELEASE);
+    shared->magic = SHARED_MAGIC;
 
     /* What this program holds and may do: one slice, no pool, and no yield that is not
      * to another task that can run. */
@@ -150,7 +149,7 @@ void _start(void) {
     }
 
     /* The measurement: what each worker counts over ROUNDS rounds of lent turns. */
-    uint64_t before[WORKERS], counted[WORKERS];
+    uintptr_t before[WORKERS], counted[WORKERS];
     for (int i = 0; i < WORKERS; i++) before[i] = __atomic_load_n(&shared->count[i].value, __ATOMIC_ACQUIRE);
     for (int round = 0; round < ROUNDS; round++)
         for (size_t turn = 0; turn < sizeof(turns); turn++)
@@ -178,7 +177,7 @@ void _start(void) {
     /* 3:2:1, within a quarter: a turn lent just after a tick is a whole tick long, and
      * on several CPUs one now and then is cut short. */
     if (counted[2] == 0) fail("the third worker never ran");
-    uint64_t first = counted[0] * 10 / counted[2], second = counted[1] * 10 / counted[2];
+    uint64_t first = counted[0] * 10ULL / counted[2], second = counted[1] * 10ULL / counted[2];
     if (first < 22 || first > 38 || second < 15 || second > 25) fail("the shares are not 3:2:1");
 
     /* A task nobody gives time to: the kernel is to say so when the machine goes quiet.

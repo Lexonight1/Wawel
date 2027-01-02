@@ -1,12 +1,12 @@
 """The machine the QEMU suites boot: one place for what depends on it.
 
 Which machine is said the way the Makefile is told, by ARCH in the environment: a PC
-(x86_64, the default) under qemu-system-x86_64, or the emulator's virt machine for
-RISC-V (ARCH=riscv_64) or for 64-bit ARM (ARCH=arm_64). A suite takes from here the
+(x86_64, the default, or ARCH=x86_32 with its CPU in 32-bit mode), or the emulator's virt machine for
+RISC-V (ARCH=riscv_64, ARCH=riscv_32) or for 64-bit ARM (ARCH=arm_64). A suite takes from here the
 emulator's name, the machine's build directory, how its disk image is put together and
 the options that boot it, and adds what only that suite needs. What a suite types
 reaches the guest as key presses (the emulator's "sendkey"): a PS/2 keyboard on the PC,
-a virtio keyboard on the two virt machines.
+a virtio keyboard on the virt machines.
 """
 import os
 import subprocess
@@ -16,11 +16,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import mkdisk_image  # noqa: E402  (found through the line above)
 
 ARCH = os.environ.get("ARCH", "x86_64")
-if ARCH not in ("x86_64", "riscv_64", "arm_64"):
-    sys.exit(f"ARCH={ARCH}: the suites know x86_64, riscv_64 and arm_64")
-PC = ARCH == "x86_64"
-QEMU = "qemu-system-" + {"arm_64": "aarch64", "riscv_64": "riscv64"}.get(ARCH, ARCH)  # the emulator's own name for the CPU
-BUILD = "build" if PC else f"build/{ARCH}"
+if ARCH not in ("x86_64", "x86_32", "riscv_64", "riscv_32", "arm_64"):
+    sys.exit(f"ARCH={ARCH}: the suites know x86_64, x86_32, riscv_64, riscv_32 and arm_64")
+PC = ARCH in ("x86_64", "x86_32")
+# The emulator's own name for the CPU.
+QEMU = "qemu-system-" + {"arm_64": "aarch64", "riscv_64": "riscv64", "riscv_32": "riscv32", "x86_32": "i386"}.get(ARCH, ARCH)
+BUILD = "build" if ARCH == "x86_64" else f"build/{ARCH}"
 IMAGE = f"{BUILD}/os.img"
 
 
@@ -34,20 +35,23 @@ def make(*arguments, **options):
     return subprocess.run(["make", f"ARCH={ARCH}", *arguments], check=True, **options)
 
 
-def make_image(image, filesystem):
+def make_image(image, filesystem, shell=f"{BUILD}/shell_disk.bin"):
     """Put the machine's disk image together around a filesystem image: with the boot
     loader and the kernel on a PC, with the shell alone where the firmware loads the
     kernel."""
     if PC:
-        subprocess.run(["python3", "tools/mkboot_image.py", image, filesystem], check=True)
+        subprocess.run(["python3", "tools/mkboot_image.py", image, filesystem,
+                        "--build", BUILD, "--shell", shell], check=True)
     else:
         subprocess.run(["python3", "tools/mkdisk_image.py", image, filesystem,
-                        "--shell", f"{BUILD}/shell_disk.bin"], check=True)
+                        "--shell", shell], check=True)
 
 
 def cpu_options(kvm=False, apic=True):
     """The machine, the accelerator and the CPU model. On a PC under TCG the model gets
-    RDRAND added, because the kernel refuses to boot without a hardware random generator;
+    RDRAND added, because the kernel refuses to boot without a hardware random generator,
+    and a 32-bit one NX, which the emulator's has not and that kernel needs: it has no
+    long mode, so nothing that kernel does can come to rest on one.
     `apic=False` gives a CPU without a local APIC, which the kernel runs on one CPU. The
     virt machines run under TCG only: this host cannot run such a guest under KVM. The
     ARM one gets the CPU model with every feature the emulator knows, which is the one
@@ -58,7 +62,8 @@ def cpu_options(kvm=False, apic=True):
         return ["-machine", "virt"] + (["-cpu", "max"] if ARCH == "arm_64" else [])
     if kvm:
         return ["-enable-kvm", "-cpu", "host"]
-    return ["-cpu", "qemu64,+rdrand" if apic else "qemu64,-apic,+rdrand"]
+    model = "qemu64,+rdrand" if ARCH == "x86_64" else "qemu32,+rdrand,+nx"
+    return ["-cpu", model if apic else f"{model},-apic"]
 
 
 def boot_options(image, snapshot="on", display=True):

@@ -1,8 +1,8 @@
-"""Broken versions of 64-bit arithmetic on a CPU of 32 bits (kernel/compiler_support_32.c).
+"""Broken versions of 64-bit arithmetic on a CPU of 32 bits (adapters/arch/arch_common/compiler_support_32.c).
 
 Run it: python3 tests/broken_versions.py tests/broken_versions/compiler_support.py"""
 TARGET = "test-compiler-support"
-C = 'kernel/compiler_support_32.c'
+C = 'adapters/arch/arch_common/compiler_support_32.c'
 BROKEN = [
     (C, 'a left shift loses what crosses the halves',
      'high << count | low >> (32 - count), low << count', 'high << count, low << count'),

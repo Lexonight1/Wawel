@@ -13,9 +13,8 @@ import bench_host
 from ipc_sender_qemu import compile_user_app
 import qemu_board as board
 
-TARGETS = ["build/stage1.bin", "build/stage2.bin", "build/kernel.bin", "build/shell_disk.bin",
-           "build/hello.elf", "build/spinner.elf", "build/pong.elf", "build/ns.elf",
-           "build/fs_server.elf", "build/fs_router.elf"]
+TARGETS = board.built("stage1.bin", "stage2.bin", "kernel.bin", "shell_disk.bin",
+                      "hello.elf", "spinner.elf", "pong.elf", "ns.elf", "fs_server.elf", "fs_router.elf")
 VARIANTS = {
     "before": "-DEXO_BENCH -DEXO_ATA_HOLD_BKL",
     "after": "-DEXO_BENCH",
@@ -37,8 +36,7 @@ def workload_fingerprint():
 
 
 def build(flags):
-    subprocess.run(["make", "-B", f"EXTRA_CFLAGS={flags}", *TARGETS], check=True,
-                   stdout=subprocess.DEVNULL)
+    board.make("-B", f"EXTRA_CFLAGS={flags}", *TARGETS, stdout=subprocess.DEVNULL)
 
 
 def parse_host_cycles(output):
@@ -148,10 +146,10 @@ def make_image(directory, client="bench"):
     image = os.path.join(directory, "os.img")
     subprocess.run([
         "python3", "tools/mkfs_exo.py", "--shards", "2", filesystem,
-        "ports/outbound/exo_config.h", "adapters/user/readme.txt", "build/hello.elf",
-        "build/ns.elf", "build/fs_server.elf", "build/fs_router.elf", *apps,
+        "ports/outbound/exo_config.h", "adapters/user/readme.txt",
+        *board.built("hello.elf", "ns.elf", "fs_server.elf", "fs_router.elf"), *apps,
     ], check=True)
-    subprocess.run(["python3", "tools/mkboot_image.py", image, filesystem], check=True)
+    board.make_image(image, filesystem)
     return image
 
 

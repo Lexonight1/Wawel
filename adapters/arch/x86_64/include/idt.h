@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "inbound/trap_policy.h"
 #include "syscall_frame_arch.h"
 
 struct __attribute__((packed)) idt_entry {
@@ -14,6 +15,17 @@ struct __attribute__((packed)) idt_entry {
     uint32_t offset_high;
     uint32_t zero;
 };
+
+static inline void idt_entry_set(struct idt_entry *gate, uint64_t handler, uint16_t selector,
+                                 uint8_t type_attr) {
+    gate->offset_low  = (uint16_t)(handler & 0xFFFF);
+    gate->selector    = selector;
+    gate->ist         = 0;
+    gate->type_attr   = type_attr;
+    gate->offset_mid  = (uint16_t)((handler >> 16) & 0xFFFF);
+    gate->offset_high = (uint32_t)((handler >> 32) & 0xFFFFFFFF);
+    gate->zero        = 0;
+}
 
 struct __attribute__((packed)) idtr {
     uint16_t limit;
@@ -37,8 +49,21 @@ X86_FRAME_SLOT_IS(X86_FRAME_RDI, rdi);
 X86_FRAME_SLOT_IS(X86_FRAME_RSI, rsi);
 X86_FRAME_SLOT_IS(X86_FRAME_RDX, rdx);
 X86_FRAME_SLOT_IS(X86_FRAME_RAX, rax);
-/* Unmapped kernel-half address the EXO_KERNEL_FAULT_TEST build writes to. */
-#define EXO_KERNEL_FAULT_TEST_ADDR 0xFFFF900000000000ULL
+
+static inline uint64_t trap_pc(const struct trapframe *tf) {
+    return tf->rip;
+}
+
+/* A syscall's arguments and results are all in the frame's registers: nothing to fetch
+ * from the task's memory before the call, and nothing to leave there after it. */
+static inline bool trap_syscall_arguments(struct trapframe *tf, struct exo_fault *fault) {
+    (void)tf; (void)fault;
+    return true;
+}
+static inline uint64_t trap_syscall_results(uint64_t frame) {
+    return frame;
+}
+
 void idt_load_ap(void);
 
 void idt_init(void);

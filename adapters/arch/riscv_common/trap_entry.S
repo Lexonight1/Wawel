@@ -33,22 +33,22 @@ riscv_trap_entry:
     bnez    tp, 1f
     /* From the kernel: the swap put its tp into sscratch and 0 into tp. */
     csrr    tp, sscratch
-    sd      sp, CPU_SCRATCH(tp)
+    STORE   sp, CPU_SCRATCH(tp)
     addi    sp, sp, -FRAME_SIZE
     j       2f
 1:  /* From a task: tp is this CPU's structure now, and sscratch holds the task's tp. */
-    sd      sp, CPU_SCRATCH(tp)
-    ld      sp, CPU_KERNEL_SP(tp)
+    STORE   sp, CPU_SCRATCH(tp)
+    LOAD    sp, CPU_KERNEL_SP(tp)
     addi    sp, sp, -FRAME_SIZE
-2:  FRAME_REGISTERS sd
-    ld      t0, CPU_SCRATCH(tp)
-    sd      t0, FRAME_X(2)(sp)          /* the interrupted sp */
+2:  FRAME_REGISTERS STORE
+    LOAD    t0, CPU_SCRATCH(tp)
+    STORE   t0, FRAME_X(2)(sp)          /* the interrupted sp */
     csrrw   t0, sscratch, zero          /* the interrupted tp; and the kernel runs with sscratch 0 */
-    sd      t0, FRAME_X(4)(sp)
+    STORE   t0, FRAME_X(4)(sp)
     csrr    t0, sepc
-    sd      t0, FRAME_SEPC(sp)
+    STORE   t0, FRAME_SEPC(sp)
     csrr    t0, sstatus
-    sd      t0, FRAME_SSTATUS(sp)
+    STORE   t0, FRAME_SSTATUS(sp)
 
     mv      a0, sp
     call    riscv_trap
@@ -60,16 +60,16 @@ riscv_trap_entry:
 
 /* Resume the frame sp points at. */
 riscv_resume_frame:
-    ld      t0, FRAME_SSTATUS(sp)
+    LOAD    t0, FRAME_SSTATUS(sp)
     csrw    sstatus, t0
-    ld      t1, FRAME_SEPC(sp)
+    LOAD    t1, FRAME_SEPC(sp)
     csrw    sepc, t1
     andi    t0, t0, SSTATUS_SPP_BIT
     bnez    t0, 1f
     csrw    sscratch, tp                /* back to a task: leave this CPU's structure for the next trap */
-1:  FRAME_REGISTERS ld
-    ld      tp, FRAME_X(4)(sp)
-    ld      sp, FRAME_X(2)(sp)
+1:  FRAME_REGISTERS LOAD
+    LOAD    tp, FRAME_X(4)(sp)
+    LOAD    sp, FRAME_X(2)(sp)
     sret
 
 4:  /* The kernel lock was never taken: resume the frame, with the mark taken off. */

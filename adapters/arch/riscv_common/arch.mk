@@ -1,9 +1,9 @@
 # The RISC-V virt machine, entered in supervisor mode by OpenSBI with a device tree: what
 # its CPUs share of the build. The machine's own arch.mk includes this file; see the PC's
-# (x86_common) for what each variable is.
+# (x86_common) for what each variable is. One toolchain builds both sizes.
 
 CC      = riscv64-linux-gnu-gcc
-LD      = riscv64-linux-gnu-ld
+LD      = riscv64-linux-gnu-ld $(ARCH_SIZE_LDFLAGS)
 OBJCOPY = riscv64-linux-gnu-objcopy
 
 # Code generation, for the kernel and for user programs alike: no floating point, code

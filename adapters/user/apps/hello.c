@@ -2,7 +2,7 @@
 
 static void app_main(void) {
     sys_print("\n[hello.elf (Ring 3)] Hello from a standalone ELF binary loaded via ExoFS!\n");
-    sys_print("[hello.elf (Ring 3)] Running in isolated CR3 with randomized stack canary.\n\n");
+    sys_print("[hello.elf (Ring 3)] Running in an address space of its own with randomized stack canary.\n\n");
 }
 
 __attribute__((section(".text.entry"), noreturn, no_stack_protector))

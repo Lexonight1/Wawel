@@ -14,7 +14,9 @@ static uint64_t period;      /* in ticks of the time CSR */
 static bool tick_enabled;
 
 static void ask_for_next(void) {
-    sbi_call(SBI_TIME, SBI_TIME_SET_TIMER, machine_counter() + period, 0);
+    uint64_t when = machine_counter() + period;
+    /* On a 32-bit CPU the upper half is an argument of its own. */
+    sbi_call(SBI_TIME, SBI_TIME_SET_TIMER, (unsigned long)when, sizeof(long) < sizeof(when) ? when >> 32 : 0);
 }
 
 /* The rate of the time CSR is the device tree's to say. */
