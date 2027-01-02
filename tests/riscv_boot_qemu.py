@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The whole system on RISC-V: QEMU's virt machine, from the firmware to the shell.
 
-The suite builds the RISC-V system (make ARCH=riscv64: the kernel as build/riscv64/
-kernel.elf, which the firmware loads, and the disk build/riscv64/os.img) and boots it
+The suite builds the RISC-V system (make ARCH=riscv_64: the kernel as build/riscv_64/
+kernel.elf, which the firmware loads, and the disk build/riscv_64/os.img) and boots it
 under TCG, with one CPU and with four. It checks:
 
   * the boot itself, with different amounts of memory: random seed, clock rate and
@@ -47,15 +47,16 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
 import mkdisk_image
+from mkfs_exo import parse_layout, write_sparse
 from guest_screen import COLUMNS, ROWS, picture_rows
 
 QEMU = "qemu-system-riscv64"
-KERNEL = "build/riscv64/kernel.elf"
-IMAGE = "build/riscv64/os.img"
-FILESYSTEM_LBA = 137       # EXOFS_BASE_LBA: where the filesystem starts on every disk
-FILESYSTEM_SECTORS = 256
-SHELL_SLOT = "build/riscv64/shell_disk.bin"
-PROGRAMS = ["adapters/user/readme.txt"] + [f"build/riscv64/{name}.elf" for name in
+KERNEL = "build/riscv_64/kernel.elf"
+IMAGE = "build/riscv_64/os.img"
+LAYOUT = parse_layout("ports/outbound/exo_config.h")
+FILESYSTEM_LBA = LAYOUT["EXOFS_BASE_LBA"]  # where the filesystem starts on every disk
+SHELL_SLOT = "build/riscv_64/shell_disk.bin"
+PROGRAMS = ["adapters/user/readme.txt"] + [f"build/riscv_64/{name}.elf" for name in
                                            ("hello", "ns", "fs_server", "fs_router")]
 # Console text that means something went wrong, whatever else was printed.
 ALARMS = (b"FAULT CONTAINMENT", b"KERNEL RING-0 EXCEPTION", b"SECURITY PANIC",
@@ -90,7 +91,7 @@ BUSY_FLOOR = 2.5                # host CPUs that three busy guest CPUs must keep
 
 
 def build(flags=""):
-    subprocess.run(["make", "ARCH=riscv64", f"EXTRA_CFLAGS={flags}"],
+    subprocess.run(["make", "ARCH=riscv_64", f"EXTRA_CFLAGS={flags}"],
                    check=True, stdout=subprocess.DEVNULL)
 
 
@@ -99,7 +100,7 @@ def volume_of(image):
     return mkdisk_image.read_volume_id(image).hex()
 
 
-def make_filesystem(path, files, volume=None, exofs_format=3):
+def make_filesystem(path, files, volume=None, exofs_format=4):
     """Format a filesystem image holding `files`; its bytes."""
     command = ["python3", "tools/mkfs_exo.py", "--format", str(exofs_format)]
     if volume:
@@ -110,21 +111,20 @@ def make_filesystem(path, files, volume=None, exofs_format=3):
         return source.read()
 
 
-def make_disk(directory, name, identity=None, filesystem_volume=None, exofs_format=3,
-              files=("adapters/user/readme.txt",), shell=bytes(64 * 512)):
+def make_disk(directory, name, identity=None, filesystem_volume=None, exofs_format=4,
+              files=("adapters/user/readme.txt",), shell=None):
     """A disk image; its path. `identity` is the ID in its identity sector, and without
     one it has no identity sector at all. `filesystem_volume` is the volume ID inside its
     filesystem, which the kernel does not look at. Without `shell` the shell's slot is
     empty: such a disk can be chosen but not booted from."""
     path = os.path.join(directory, name)
     filesystem = make_filesystem(path + ".fs", files, filesystem_volume, exofs_format)
-    if identity:
-        image = mkdisk_image.build_image(shell, filesystem, FILESYSTEM_LBA, FILESYSTEM_SECTORS,
-                                         volume_id=bytes.fromhex(identity))
-    else:
-        image = bytes((FILESYSTEM_LBA - 64) * 512) + shell + filesystem
-    with open(path, "wb") as target:
-        target.write(image)
+    image = bytearray(mkdisk_image.build_image(
+        shell or bytes(LAYOUT["SHELL_DISK_SECTORS"] * 512), filesystem, LAYOUT,
+        volume_id=bytes.fromhex(identity or "ff" * 16)))
+    if not identity:
+        image[mkdisk_image.IDENTITY_LBA * 512:(mkdisk_image.IDENTITY_LBA + 1) * 512] = bytes(512)
+    write_sparse(path, image)
     return path
 
 
@@ -425,7 +425,7 @@ def boot_reaches_the_shell(memory, volume, cpus=1):
                      b"[BLOCK] virtio disks found: 0x0000000000000001", SELECTED,
                      f"[SMP] CPUs online: 0x{cpus:016X}".encode(),
                      IRQ_ENABLED, BACKEND + IRQ_BACKEND.encode(), INPUT_SERIAL,
-                     b"[shell loader] Reading shell.elf from disk", IRQ_OBSERVED,
+                     b"[shell loader] Starting shell.elf from the disk", IRQ_OBSERVED,
                      b"[shell.elf] No display on this machine; console output only.",
                      b"[ns.elf] Name Service ready", b"[fs_server.elf] ExoFS server ready",
                      b"[fs_router.elf] Router ready", PROMPT):

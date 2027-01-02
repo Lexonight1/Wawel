@@ -21,7 +21,7 @@ and the driver staying away, and the shell's prompt all the same.
 Build first, and build normally again afterwards:
 
     make EXTRA_CFLAGS=-DEXO_DRIVER_RESTART_TEST=1 && python3 tests/driver_restart_qemu.py --cpus 4 --kvm && make
-    make ARCH=riscv64 EXTRA_CFLAGS=-DEXO_DRIVER_RESTART_TEST=2 && ARCH=riscv64 python3 tests/driver_restart_qemu.py --cpus 4
+    make ARCH=riscv_64 EXTRA_CFLAGS=-DEXO_DRIVER_RESTART_TEST=2 && ARCH=riscv_64 python3 tests/driver_restart_qemu.py --cpus 4
 """
 import subprocess
 import sys

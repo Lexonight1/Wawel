@@ -11,7 +11,7 @@ static inline void arch_user_access_begin(void);
 static inline void arch_user_access_end(void);
 
 /* The architecture defines both, inline: they bracket every copy to or from a user
- * program. The header is adapters/arch/<arch>/user_access_arch.h, found on the include
+ * program. The header is user_access_arch.h (under adapters/arch), found on the include
  * path. Host tests shadow this file with empty functions (tests/sync_stubs). */
 #include "user_access_arch.h"
 

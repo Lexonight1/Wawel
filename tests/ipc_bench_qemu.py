@@ -2,7 +2,7 @@
 """Log what a syscall and an IPC round trip cost (tests/ipc_bench_app.c).
 
 On a PC the unit is the guest's cycles, which under KVM are the host's. On the RISC-V
-machine (ARCH=riscv64) there is no KVM on this host, and time under an emulator measures
+machine (ARCH=riscv_64) there is no KVM on this host, and time under an emulator measures
 the emulator; there the unit is instructions. The emulator is told to count the guest's
 time by the instructions it executes (-icount), and the guest's counter, read before and
 after each operation, then says how many that was. Such a number compares two kernels'

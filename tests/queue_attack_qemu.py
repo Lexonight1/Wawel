@@ -17,16 +17,16 @@ itself must be refused the device's registers.
 The machine is the virt machine of RISC-V or ARM, started with a second GPU; a PC has no
 such device. Build first, and build normally again afterwards:
 
-    make ARCH=riscv64 EXTRA_CFLAGS=-DEXO_QUEUE_ATTACK_TEST && ARCH=riscv64 python3 tests/queue_attack_qemu.py --cpus 4 && make ARCH=riscv64
-    make ARCH=aarch64 EXTRA_CFLAGS=-DEXO_QUEUE_ATTACK_TEST && ARCH=aarch64 python3 tests/queue_attack_qemu.py --cpus 4 && make ARCH=aarch64
+    make ARCH=riscv_64 EXTRA_CFLAGS=-DEXO_QUEUE_ATTACK_TEST && ARCH=riscv_64 python3 tests/queue_attack_qemu.py --cpus 4 && make ARCH=riscv_64
+    make ARCH=arm_64 EXTRA_CFLAGS=-DEXO_QUEUE_ATTACK_TEST && ARCH=arm_64 python3 tests/queue_attack_qemu.py --cpus 4 && make ARCH=arm_64
 
 With --icount, on a RISC-V build that also has -DEXO_QUEUE_COST, it says what a request
 costs the task that makes it, in instructions: the emulator counts the guest's time by the
 instructions it executes, and the task reads the counter around the call that puts a
 request in and around the call that takes it back (as tests/ipc_bench_qemu.py does):
 
-    make ARCH=riscv64 EXTRA_CFLAGS="-DEXO_QUEUE_ATTACK_TEST -DEXO_QUEUE_COST" && \\
-        ARCH=riscv64 python3 tests/queue_attack_qemu.py --cpus 1 --icount && make ARCH=riscv64
+    make ARCH=riscv_64 EXTRA_CFLAGS="-DEXO_QUEUE_ATTACK_TEST -DEXO_QUEUE_COST" && \\
+        ARCH=riscv_64 python3 tests/queue_attack_qemu.py --cpus 1 --icount && make ARCH=riscv_64
 """
 import argparse
 import os
@@ -56,12 +56,12 @@ def main():
                         help="count the guest's time in instructions and report what a request costs")
     args = parser.parse_args()
     if PC:
-        sys.exit("a PC has no device whose queue the kernel keeps: run with ARCH=riscv64 or ARCH=aarch64")
+        sys.exit("a PC has no device whose queue the kernel keeps: run with ARCH=riscv_64 or ARCH=arm_64")
     require_build_flag("EXO_QUEUE_ATTACK_TEST")
     if args.icount:
         require_build_flag("EXO_QUEUE_COST")
-        if ARCH != "riscv64" or args.cpus != 1:
-            sys.exit("--icount is for ARCH=riscv64 at --cpus 1: one thread of the emulator counts instructions")
+        if ARCH != "riscv_64" or args.cpus != 1:
+            sys.exit("--icount is for ARCH=riscv_64 at --cpus 1: one thread of the emulator counts instructions")
 
     qemu = subprocess.Popen(
         [QEMU, "-smp", str(args.cpus), "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot",

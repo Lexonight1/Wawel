@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "cap.h"
+#include "exo_shared_cap.h"
 
 #define CONSOLE_RING_SIZE 256
 
@@ -23,7 +24,7 @@ struct console_ring {
      * producer look at `shutdown`, the consumer sends it any capability. */
     uint32_t   shutdown;         /* Set to 1 by the consumer when it exits */
     exo_task_t producer_tid;     /* 0 until the producer is ready */
-    cap_id_t   consumer_bell;
+    struct exo_shared_cap consumer_bell;
     char       buf[CONSOLE_RING_SIZE];
 };
 
@@ -62,10 +63,10 @@ static inline exo_task_t console_ring_producer(const struct console_ring *ring) 
     return __atomic_load_n(&ring->producer_tid, __ATOMIC_ACQUIRE);
 }
 static inline void console_ring_name_bell(struct console_ring *ring, cap_id_t bell) {
-    __atomic_store_n(&ring->consumer_bell, bell, __ATOMIC_RELEASE);
+    exo_shared_cap_name(&ring->consumer_bell, bell);
 }
 static inline cap_id_t console_ring_bell(const struct console_ring *ring) {
-    return __atomic_load_n(&ring->consumer_bell, __ATOMIC_ACQUIRE);
+    return exo_shared_cap_read(&ring->consumer_bell);
 }
 static inline void console_ring_shut_down(struct console_ring *ring) {
     __atomic_store_n(&ring->shutdown, 1, __ATOMIC_RELEASE);

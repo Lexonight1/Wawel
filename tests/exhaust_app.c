@@ -48,7 +48,7 @@ void _start(void) {
 
     /* 1. Tasks: copies of itself until the kernel refuses one. */
     uint32_t spawned = 0;
-    while (spawned < ATTEMPTS && sys_spawn_elf((const void *)SELF_IMAGE_VADDR, image_size, "exhaust-copy"))
+    while (spawned < ATTEMPTS && self_image_spawn(image_size, "exhaust-copy", EXO_OWN_IDENTITY))
         spawned++;
 
     /* 2. The mailbox of the shell, which started this program and takes nothing out of

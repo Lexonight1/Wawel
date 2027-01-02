@@ -3,7 +3,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include "../adapters/devicetree/fdt.c"
+#include "../adapters/arch/arch_common/fdt.c"
 #include "fdt_builder.h"
 #include "memory_map.h"
 #include "machine.h"

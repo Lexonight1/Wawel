@@ -16,7 +16,7 @@ two builds measured one after the other differ by that drift. Each build is meas
 its own copy of tests/ipc_bench_qemu.py, so a revision from before a change to the
 benchmark is still measured the way it was written to be.
 
-On a PC it needs KVM. With ARCH=riscv64 it counts instructions, at 1 CPU (TESTING.md).
+On a PC it needs KVM. With ARCH=riscv_64 it counts instructions, at 1 CPU (TESTING.md).
 Arguments it does not know go to tests/ipc_bench_qemu.py.
 """
 import argparse
@@ -31,11 +31,20 @@ import qemu_board as board
 BENCH = ["python3", "tests/ipc_bench_qemu.py", *(["--kvm"] if board.PC else [])]
 
 
+def name_in(directory):
+    """What the tree in `directory` calls this machine: until 2027-01-02 the two virt
+    machines were riscv64 and arm64, without the underscore."""
+    if os.path.isdir(os.path.join(directory, "adapters", "arch", board.ARCH)):
+        return board.ARCH
+    return board.ARCH.replace("_", "")
+
+
 def build(directory):
     """The normal build of the tree in `directory`; stops the run if it fails or if the
     directory was last built with a test flag that the build did not replace."""
-    subprocess.run(["make", f"ARCH={board.ARCH}"], cwd=directory, check=True, stdout=subprocess.DEVNULL)
-    with open(os.path.join(directory, board.BUILD, ".cflags"), encoding="utf-8") as flags:
+    arch = name_in(directory)
+    subprocess.run(["make", f"ARCH={arch}"], cwd=directory, check=True, stdout=subprocess.DEVNULL)
+    with open(os.path.join(directory, board.BUILD.replace(board.ARCH, arch), ".cflags"), encoding="utf-8") as flags:
         if "-DEXO_" in flags.read():
             sys.exit(f"{directory}: the build has a test flag; this compares normal builds")
 
@@ -68,7 +77,7 @@ def main():
                 print(f"round {round_number} of {args.rounds}: {side} ({commit if side == 'older' else 'this tree'})",
                       flush=True)
                 subprocess.run([*BENCH, "--runs", str(args.runs), "--log", log, *extra], cwd=directory, check=True,
-                               stdout=subprocess.DEVNULL)
+                               env={**os.environ, "ARCH": name_in(directory)}, stdout=subprocess.DEVNULL)
                 side_logs.append(log)
         subprocess.run(["python3", "tests/ipc_bench_compare.py", "--base", *sides["older"][1],
                         "--new", *sides["newer"][1]], check=True)

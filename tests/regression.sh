@@ -65,12 +65,20 @@ for target in $(awk -F: '/^test-[a-z0-9-]*:/ {t=$1} /^\t.*call host_test/ {print
     run "san-${target#test-}" make -j1 "$target" SANITIZE=1
 done
 
+# The same as programs of 32 bits, the width of a 32-bit machine; not the one that tests
+# the code of the 64-bit PC itself. The host needs the 32-bit C library.
+echo "## host tests in 32 bits"
+for target in $(awk -F: '/^test-[a-z0-9-]*:/ {t=$1} /^\t.*call host_test/ {print t}' Makefile | uniq); do
+    [ "$target" = test-x86-fpu ] || run "b32-${target#test-}" make -j1 "$target" BITS=32
+done
+
 # A report here is a fault in the kernel's code or in the fuzz target, never a flake:
 # the input that caused it is in build/fuzz/<name>/.
 echo "## fuzzing"
 for target in $(grep -o '^fuzz-[a-z0-9-]*' Makefile); do
     run "$target" make -j1 "$target"
 done
+run "fuzz-spawn-32" make -j1 fuzz-spawn BITS=32
 
 # Each host test against broken copies of the code it tests (tests/broken_versions.py):
 # a list goes out of date without a word when the code moves under it, or when a later
@@ -102,10 +110,10 @@ build_for() {
         report FAIL $((SECONDS - start)) "build_$arch" "${2:-normal}: see $LOGS/build.log"
     fi
 }
-rv() { on riscv64 "$@"; }
-rv_build() { build_for riscv64 "${1:-}"; }
-arm() { on aarch64 "$@"; }
-arm_build() { build_for aarch64 "${1:-}"; }
+rv() { on riscv_64 "$@"; }
+rv_build() { build_for riscv_64 "${1:-}"; }
+arm() { on arm_64 "$@"; }
+arm_build() { build_for arm_64 "${1:-}"; }
 echo "## the suites on RISC-V"
 rv rv_router_1       $ROUTER --cpus 1 --normal-build
 rv rv_router_4       $ROUTER --cpus 4 --normal-build
@@ -117,7 +125,11 @@ rv rv_srv_attack_4   python3 tests/server_attack_qemu.py --cpus 4
 rv rv_exhaust_1      python3 tests/exhaust_qemu.py --cpus 1
 rv rv_exhaust_4      python3 tests/exhaust_qemu.py --cpus 4
 rv rv_time_slice_1   python3 tests/time_slice_qemu.py --cpus 1
+rv rv_fpu_1          python3 tests/fpu_qemu.py --cpus 1
+rv rv_large_1        python3 tests/large_qemu.py --cpus 1
 rv rv_time_slice_4   python3 tests/time_slice_qemu.py --cpus 4
+rv rv_fpu_4          python3 tests/fpu_qemu.py --cpus 4
+rv rv_large_4        python3 tests/large_qemu.py --cpus 4
 rv rv_pool_1         python3 tests/fs_pool_qemu.py --cpus 1
 rv rv_pool_4         python3 tests/fs_pool_qemu.py --cpus 4
 rv rv_sharded_1      python3 tests/exofs_sharded_qemu.py --cpus 1
@@ -203,6 +215,12 @@ run exhaust_tcg      python3 tests/exhaust_qemu.py --cpus 1 --no-apic
 run time_slice_kvm   python3 tests/time_slice_qemu.py --cpus 4 --kvm
 run time_slice_tcg   python3 tests/time_slice_qemu.py --cpus 1 --no-apic
 run time_slice_tcg4  python3 tests/time_slice_qemu.py --cpus 4
+run fpu_kvm          python3 tests/fpu_qemu.py --cpus 4 --kvm
+run large_kvm        python3 tests/large_qemu.py --cpus 4 --kvm
+run fpu_tcg          python3 tests/fpu_qemu.py --cpus 1 --no-apic
+run large_tcg        python3 tests/large_qemu.py --cpus 1 --no-apic
+run fpu_tcg4         python3 tests/fpu_qemu.py --cpus 4
+run large_tcg4       python3 tests/large_qemu.py --cpus 4
 # These three build with their own test flag and restore the normal build.
 run kernel_fault     python3 tests/kernel_fault_qemu.py --cpus 4
 run clock_kvm        python3 tests/clock_qemu.py --cpus 4 --kvm
@@ -215,6 +233,8 @@ build -DEXO_AHCI_NO_NCQ
 run sharded_no_ncq   python3 tests/exofs_sharded_qemu.py --cpus 4 --ahci --ahci-irq --ahci-no-ncq --ide-scratch
 build -DEXO_AHCI_MSI_TEST
 run ahci_msi         python3 tests/ahci_kernel_probe_qemu.py --cpus 4 --msi-test
+build -DEXO_AHCI_STAGING_TEST
+run ahci_staging     $ROUTER --normal-build --cpus 4 --kvm --ahci --ahci-irq --ahci-staging-test
 build -DEXO_FS_CRASH_TEST
 run crash_kvm        python3 tests/fs_crash_qemu.py --cpus 4 --kvm
 run crash_1cpu       python3 tests/fs_crash_qemu.py --cpus 1 --no-apic
@@ -248,7 +268,7 @@ run no_display_tcg   $ROUTER --cpus 1 --no-apic --normal-build --no-display
 # The ARM system, in a build directory of its own too: its own suite, then the PC's suites
 # on it as on the RISC-V machine, typed on a virtio keyboard with the display attached.
 echo "## ARM"
-run aarch64_boot     python3 tests/aarch64_boot_qemu.py
+run arm64_boot     python3 tests/arm64_boot_qemu.py
 echo "## the suites on ARM"
 arm arm_router_1     $ROUTER --cpus 1 --normal-build
 arm arm_router_4     $ROUTER --cpus 4 --normal-build
@@ -260,7 +280,11 @@ arm arm_srv_attack_4 python3 tests/server_attack_qemu.py --cpus 4
 arm arm_exhaust_1    python3 tests/exhaust_qemu.py --cpus 1
 arm arm_exhaust_4    python3 tests/exhaust_qemu.py --cpus 4
 arm arm_time_slice_1 python3 tests/time_slice_qemu.py --cpus 1
+arm arm_fpu_1        python3 tests/fpu_qemu.py --cpus 1
+arm arm_large_1      python3 tests/large_qemu.py --cpus 1
 arm arm_time_slice_4 python3 tests/time_slice_qemu.py --cpus 4
+arm arm_fpu_4        python3 tests/fpu_qemu.py --cpus 4
+arm arm_large_4      python3 tests/large_qemu.py --cpus 4
 arm arm_pool_1       python3 tests/fs_pool_qemu.py --cpus 1
 arm arm_pool_4       python3 tests/fs_pool_qemu.py --cpus 4
 arm arm_sharded_1    python3 tests/exofs_sharded_qemu.py --cpus 1
@@ -303,12 +327,12 @@ run boots_ahci_tcg   python3 tests/boot_loop_qemu.py 60 --ahci --ahci-irq
 build
 # A normal kernel has nothing of the flight recorder in it: not a function, not a byte of
 # its ring. A hook that was not compiled out would show here as a symbol.
-if readelf -sW build/kernel.elf build/riscv64/kernel.elf build/aarch64/kernel.elf | grep -q 'exo_trace\| ring$'; then
+if readelf -sW build/kernel.elf build/riscv_64/kernel.elf build/arm_64/kernel.elf | grep -q 'exo_trace\| ring$'; then
     report FAIL 0 trace_off "a normal kernel holds a symbol of the flight recorder"
 else
     report PASS 0 trace_off "no kernel of a normal build holds anything of the flight recorder"
 fi
-if grep -q -- '-DEXO_' build/.cflags build/riscv64/.cflags build/aarch64/.cflags; then
+if grep -q -- '-DEXO_' build/.cflags build/riscv_64/.cflags build/arm_64/.cflags; then
     report FAIL 0 normal_build "a .cflags under build/ still has a test flag"
 else
     report PASS 0 normal_build "restored, no test flag in any of the three build directories"

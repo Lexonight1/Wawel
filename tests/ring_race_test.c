@@ -58,6 +58,31 @@ static void console_consumer(void *shared) {
     console_ring_shut_down(ring);
 }
 
+/* A capability's ID in shared memory, one named after another as fast as they can be: the
+ * reader must never see half of one with half of another. Each ID's high half is made
+ * from its low one, and some low halves are 0, as a real ID's can be. */
+static cap_id_t race_id(uint32_t i) {
+    uint32_t low = (i % 4096) << 16;
+    return (cap_id_t)((low ^ 0x5A5A0000) >> 1) << 32 | low;
+}
+
+static void *shared_cap_namer(void *shared) {
+    for (uint32_t i = 0; i < 10 * ITEMS; i++) exo_shared_cap_name(shared, race_id(i));
+    exo_shared_cap_name(shared, 1);
+    return 0;
+}
+
+static void shared_cap_reader(void *shared) {
+    cap_id_t id;
+    unsigned seen = 0;
+    while ((id = exo_shared_cap_read(shared)) != 1) {
+        if (id == EXO_INVALID_CAP) continue;
+        assert(id == race_id((uint32_t)id >> 16));
+        seen++;
+    }
+    assert(seen);
+}
+
 /* The filesystem's two rings: slot numbers from the router to a worker and back. */
 static void *fs_ring_producer(void *shared) {
     struct exo_fs_ring *ring = shared;
@@ -165,18 +190,20 @@ static uint64_t console_log_race(void) {
 
 int main(void) {
     static struct console_ring console;
+    static struct exo_shared_cap shared_cap;
     static struct exo_fs_ring fs_ring;
     static struct exo_fs_pool_ring fs_pool;
     static struct block_cq cq;
     struct block_cq_producer unused;
 
     run_both_ends(console_producer, console_consumer, &console);
+    run_both_ends(shared_cap_namer, shared_cap_reader, &shared_cap);
     run_both_ends(fs_ring_producer, fs_ring_consumer, &fs_ring);
     run_both_ends(fs_pool_producer, fs_pool_consumer, &fs_pool);
     block_cq_init(&cq, &unused);
     run_both_ends(block_cq_producer, block_cq_consumer, &cq);
     uint64_t missed = console_log_race();
-    printf("ring race tests passed: four rings with two threads each, the console log with "
+    printf("ring race tests passed: four rings and a capability ID with two threads each, the console log with "
            "two writers and a reader (who was told of %llu characters it missed), no data race\n",
            (unsigned long long)missed);
     return 0;

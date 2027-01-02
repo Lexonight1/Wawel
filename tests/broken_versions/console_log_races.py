@@ -15,8 +15,8 @@ BROKEN = [
      '    return __atomic_fetch_add(&claimed, 1, __ATOMIC_RELAXED);',
      '    return claimed++;'),
     (RING, 'the end is read with a plain load',
-     '    uint64_t end = __atomic_load_n(&claimed, __ATOMIC_ACQUIRE);',
-     '    uint64_t end = claimed;'),
+     '    end_seen += __atomic_load_n(&claimed, __ATOMIC_ACQUIRE) - (uint32_t)end_seen;',
+     '    end_seen += claimed - (uint32_t)end_seen;'),
     (RING, 'the reader takes a slot whatever its tag',
-     '        if (slot >> 8 != lap_tag(at)) break;\n', ''),
+     '        if (slot >> 8 != lap_tag((uint32_t)at)) break;\n', ''),
 ]

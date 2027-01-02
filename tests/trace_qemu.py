@@ -10,7 +10,7 @@ on which CPU and for how long, which is what the recorder is for.
 Build first, and build normally again afterwards:
 
     make EXTRA_CFLAGS=-DEXO_TRACE && python3 tests/trace_qemu.py --cpus 4 --kvm && make
-    make ARCH=riscv64 EXTRA_CFLAGS=-DEXO_TRACE && ARCH=riscv64 python3 tests/trace_qemu.py --cpus 4
+    make ARCH=riscv_64 EXTRA_CFLAGS=-DEXO_TRACE && ARCH=riscv_64 python3 tests/trace_qemu.py --cpus 4
 
 What is checked for any read-out is in tests/trace_report.py (check()), which also reads
 a saved console: python3 tests/trace_report.py serial.log."""

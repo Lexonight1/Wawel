@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../adapters/arch/riscv64/mmu.c"
+#include "../adapters/arch/riscv_common/mmu.c"
 
 static unsigned allocated, frames_left = 1000;
 

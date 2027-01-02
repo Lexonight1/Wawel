@@ -1,4 +1,4 @@
-/* Host test of the PC's memory map (adapters/arch/x86_64/memory_map.c): what the frame
+/* Host test of the PC's memory map (adapters/arch/x86_common/memory_map.c): what the frame
  * allocator is told, and in what order, from a BIOS E820 table. */
 #include <assert.h>
 #include <stdio.h>

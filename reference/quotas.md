@@ -149,7 +149,7 @@ receiver and no other sender's. The page also says why an error code was not cho
   a task holds.
 * **Frames** come from one allocator (`core/mm/pmm.c`): a frame for each `CAP_FRAME` a
   task mints, a task's stack and image, and its page tables. Nothing counts them either.
-* **Tasks** are 16 slots (`MAX_TASKS`, `core/sched/sched.h`), and `SYS_SPAWN_ELF` asks
+* **Tasks** are 16 slots (`MAX_TASKS`, `core/sched/sched.h`), and spawning a program asks
   for no capability: any task may fill the table. A spawned task holds a slot whether or
   not it is ever given time.
 * **A capability's owner is changed by the giver alone**: `SYS_CAP_GRANT`, and

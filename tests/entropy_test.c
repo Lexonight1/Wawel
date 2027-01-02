@@ -116,7 +116,7 @@ static void test_stack_canary(void) {
     reboot();
     stack_chk_init();
     uintptr_t first = __stack_chk_guard;
-    assert(first != 0x595E9FBD1B72A300ULL && (first & 0xFF) == 0 && hardware_calls == 2);
+    assert(first != (uintptr_t)0x595E9FBD1B72A300ULL && (first & 0xFF) == 0 && hardware_calls == 2);
     stack_chk_init();
     assert(__stack_chk_guard != first && (__stack_chk_guard & 0xFF) == 0);
 }

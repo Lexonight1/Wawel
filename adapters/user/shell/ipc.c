@@ -79,7 +79,7 @@ void cmd_ipc(const char *args) {
     }
 
     uint64_t seq = ipc_next_seq++;
-    struct exo_ipc_msg *pkt = (struct exo_ipc_msg *)vaddr;
+    struct exo_ipc_msg *pkt = (struct exo_ipc_msg *)(uintptr_t)vaddr;
     pkt->reply_cap = reply_cap;
     pkt->seq = seq;
     int len = 0;

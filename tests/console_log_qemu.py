@@ -11,7 +11,7 @@ command must be refused, and print nothing of the log.
 Build first, and build normally again afterwards:
 
     make EXTRA_CFLAGS=-DEXO_CONSOLE_LOG_TEST && python3 tests/console_log_qemu.py --cpus 4 --kvm && make
-    make ARCH=riscv64 EXTRA_CFLAGS=-DEXO_CONSOLE_LOG_TEST && ARCH=riscv64 python3 tests/console_log_qemu.py --cpus 4
+    make ARCH=riscv_64 EXTRA_CFLAGS=-DEXO_CONSOLE_LOG_TEST && ARCH=riscv_64 python3 tests/console_log_qemu.py --cpus 4
 """
 import re
 import subprocess

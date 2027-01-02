@@ -9,7 +9,7 @@
 struct boot_info;
 
 /* Physical memory as this machine has it. The architecture defines, in
- * adapters/arch/<arch>/memory_map_arch.h, found on the include path, the window of
+ * memory_map_arch.h (under adapters/arch), found on the include path, the window of
  * physical addresses the frame allocator manages:
  *
  *   ARCH_RAM_BASE   the lowest, page-aligned and above 0 (0 is "no frame")

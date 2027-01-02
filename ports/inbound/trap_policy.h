@@ -32,6 +32,13 @@ struct exo_fault {
  * the console under "FAULT CONTAINMENT" and ends the task; the system carries on. */
 uint64_t exo_user_fault(struct trapframe *tf, const struct exo_fault *fault);
 
+/* The task whose saved frame is `tf` took the exception its CPU raises for a
+ * floating-point instruction while the registers are off: give it the registers and have
+ * it try again. If it had them already, or there are none to give, the instruction is one
+ * this CPU refuses, and that is the task's fault as above. So an architecture may come
+ * here with any exception such an instruction could have raised, without reading it. */
+uint64_t exo_fpu_first_use(struct trapframe *tf, const struct exo_fault *fault);
+
 /* A CPU exception in kernel mode: the kernel's own state cannot be trusted. Reports it
  * under "KERNEL RING-0 EXCEPTION" and stops every CPU. Call it WITHOUT the kernel lock:
  * the faulting CPU may be holding it, and waiting for it would hang with no report.

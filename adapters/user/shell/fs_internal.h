@@ -5,11 +5,13 @@
 #include "exo_config.h"
 #include "exo_fs.h"
 #include "exo_ns.h"
+#include "exo_file.h"
 
-#define EXOFS_BUF_ADDR USER_FS_BUF_VADDR
+/* The piece of a file the shell read last, and where a page of a program it starts is
+ * filled. */
+#define FILE_PAGE_ADDR    USER_FS_BUF_VADDR
+#define SPAWN_WINDOW_ADDR (USER_FS_BUF_VADDR + ARCH_PAGE_SIZE)
 
 exo_task_t exofs_get_server(void);
-bool map_exofs_buf(cap_id_t *caps);
-void unmap_exofs_buf(cap_id_t *caps);
 
 #endif /* !_USER_SHELL_FS_INTERNAL_H_ */

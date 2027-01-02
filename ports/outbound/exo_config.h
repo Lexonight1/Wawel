@@ -8,7 +8,8 @@
  * every architecture, and every one uses 4 KiB pages. */
 #define ARCH_PAGE_SIZE         4096
 #define USER_CODE_BASE         0x40000000ULL
-#define USER_STACK_VADDR       0x50000000ULL
+#define USER_STACK_VADDR       0x50000000ULL /* the top page of a stack, which every task starts with */
+#define USER_STACK_MAX_PAGES   256           /* with what a program adds below (exo_stack_grow()) */
 #define USER_CONSOLE_RING_VADDR    0x60000000ULL
 #define USER_LOADER_BUF_VADDR     0x61000000ULL
 #define USER_FS_BUF_VADDR      0x70000000ULL
@@ -32,21 +33,28 @@
 #define KERNEL_HEAD_SECTORS    64
 #define KERNEL_MAX_SECTORS     1024
 #define KERNEL_MAX_BYTES       (KERNEL_MAX_SECTORS * SECTOR_SIZE)
-#define SHELL_DISK_LBA         (KERNEL_LBA + KERNEL_HEAD_SECTORS)
-#define SHELL_DISK_SECTORS     64
-#define SHELL_MAX_BYTES        (SHELL_DISK_SECTORS * SECTOR_SIZE)
-#define EXOFS_BASE_LBA         (SHELL_DISK_LBA + SHELL_DISK_SECTORS)
+/* The filesystem's first area: its superblock and tables, and all of a filesystem of an
+ * older format. Its place is fixed: boot loaders and older disks count on it. The rest of
+ * the kernel follows it, 960 sectors at most. */
+#define EXOFS_BASE_LBA         137
 #define EXOFS_SECTORS          256
 #define EXOFS_END_LBA          (EXOFS_BASE_LBA + EXOFS_SECTORS)
+/* The shell, as init reads it: behind the longest kernel there can be. */
+#define SHELL_DISK_LBA         1408
+#define SHELL_DISK_SECTORS     640
+#define SHELL_MAX_BYTES        (SHELL_DISK_SECTORS * SECTOR_SIZE)
+/* The filesystem's second area: the files' bytes, in blocks of a page. 16 MiB. */
+#define EXOFS_DATA_LBA         2048
+#define EXOFS_BLOCK_SECTORS    8
+#define EXOFS_BLOCKS           4096
+#define EXOFS_DATA_END_LBA     (EXOFS_DATA_LBA + EXOFS_BLOCKS * EXOFS_BLOCK_SECTORS)
 #define DISK_MAX_SECTORS_PER_IO 64
 
-#define EXOFS_MAX_FILES        15
+#define EXOFS_MAX_FILES        64
+#define EXOFS_OLD_MAX_FILES    15   /* in the formats that are only read (EXOFS1 to EXOFS003) */
 #define EXOFS_MAX_SHARDS       8
 #define EXOFS_MAX_NAME         20
-#define EXOFS_BUF_PAGES        8
 #define SYS_IO_MAX_BYTES       512
-/* The largest ELF image SYS_SPAWN_ELF accepts: what the shell's load buffer holds. */
-#define SPAWN_ELF_MAX_BYTES    (EXOFS_BUF_PAGES * ARCH_PAGE_SIZE)
 #define IPC_MAX_TEXT           256
 /* Interrupt lines the kernel keeps books for (a count and a doorbell each): more than any
  * machine's controller numbers them, a PC's 16, a PLIC's 1,023 sources, a GIC's 1,020. */

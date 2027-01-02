@@ -17,7 +17,7 @@ If that changes, this file will say what the terms are.
 
 ## What is welcome
 
-- **A bug report.** Open an issue. Say which machine (`x86_64`, `riscv64` or `aarch64`),
+- **A bug report.** Open an issue. Say which machine (`x86_64`, `riscv_64` or `arm_64`),
   the QEMU version, the command you ran and what the console printed. `TESTING.md` lists
   every test command.
 - **A question or an idea**, also as an issue. Describe the problem; please do not attach

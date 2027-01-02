@@ -7,12 +7,14 @@
 #include <stdlib.h>
 
 #include "../core/sched/sched.c"
+#include "no_fpu.h"
 
 uint8_t _user_phys_start[1], _user_phys_end[1];   /* a built-in image of no pages */
 
 static uint32_t this_cpu;
 static uint64_t current_space = 1;
 static unsigned frames_out, spaces_out, interrupts_sent;
+static uint64_t entered_at, entered_stack;   /* what a task's first frame was last made with */
 
 uint32_t arch_cpu_id(void) { return this_cpu; }
 uint32_t arch_cpu_count(void) { return 2; }
@@ -20,7 +22,8 @@ void arch_send_ipi(uint32_t cpu, enum exo_ipi kind) { (void)cpu; (void)kind; int
 void arch_tick_set(bool enabled) { (void)enabled; }
 void arch_set_kernel_stack(uint64_t top) { (void)top; }
 uint64_t arch_init_user_context(uint64_t kstack_top, uint64_t entry, uint64_t stack_top) {
-    (void)entry; (void)stack_top;
+    entered_at = entry;
+    entered_stack = stack_top;
     return kstack_top - 64;
 }
 uint64_t mmu_current_space(void) { return current_space; }
@@ -122,8 +125,8 @@ static exo_task_t start(void) {
 
 /* A task `spawner` spawns, with `caps` of room and `can_spawn` tasks of its own. */
 static exo_task_t child(exo_task_t spawner, uint32_t caps, uint32_t can_spawn) {
-    exo_task_t id = sched_create_elf_task("child", 0x40000000, 0, 0, spawner, 1);
-    assert(id && sched_activate_task(id));
+    exo_task_t id = sched_create_empty_task("child", 0, 0, spawner);
+    assert(id && sched_start_task(spawner, id, 0x40000000));
     assert(sched_give_allowance(spawner, id, caps, can_spawn));
     return id;
 }
@@ -137,37 +140,77 @@ static void test_spawning(void) {
     assert(of(init)->task_room == MAX_TASKS - 2);
     check_books();
 
-    /* A spawned task has room for what was made for it and nothing over, and may spawn
-     * nothing itself: both come out of its spawner's. */
+    /* A spawned task has room for its stack and nothing over, and may spawn nothing
+     * itself: both come out of its spawner's. */
     uint32_t room = exo_cap_room(init);
-    exo_task_t made = sched_create_elf_task("prog", 0x40000000, 1000, 0, init, 5);
+    exo_task_t made = sched_create_empty_task("prog", 1000, 2000, init);
     assert(made && of(made)->parent == init && of(made)->task_room == 0);
-    assert(exo_cap_room(made) == 4 && exo_cap_room(init) == room - 5);
+    assert(of(made)->uid == 1000 && of(made)->gid == 2000);
+    assert(exo_cap_room(made) == 0 && exo_cap_room(init) == room - 1);
     assert(of(init)->task_room == MAX_TASKS - 3);
     assert(sched_is_child(init, made) && !sched_is_child(made, init) && !sched_is_child(second, made));
     assert(!sched_is_child(0, init));
     check_books();
     unsigned frames = frames_out;
-    assert(!sched_create_elf_task("none", 0x40000000, 0, 0, made, 1));       /* no task to spawn */
+    assert(!sched_create_empty_task("none", 0, 0, second));     /* room enough, and no task to spawn */
+    assert(!sched_create_empty_task("none", 0, 0, made));
     assert(!sched_create_user_task("none", entry, made));
-    assert(!sched_create_elf_task("none", 0x40000000, 0, 0, 77, 1));         /* no such spawner */
-    assert(!sched_create_elf_task("none", 0x40000000, 0, 0, init, ALL));     /* more than it has */
-    assert(frames_out == frames && exo_cap_room(init) == room - 5 && of(init)->task_room == MAX_TASKS - 3);
+    assert(!sched_create_empty_task("none", 0, 0, 77));         /* no such spawner */
+    assert(frames_out == frames && exo_cap_room(init) == room - 1 && of(init)->task_room == MAX_TASKS - 3);
     check_books();
-    /* However often a spawn is refused, nothing of it is left to be in the way of the next. */
-    for (int i = 0; i < 3 * MAX_TASKS; i++) assert(!sched_create_elf_task("none", 0x40000000, 0, 0, init, ALL));
-    exo_task_t after = sched_create_elf_task("prog", 0x40000000, 0, 0, init, 1);
-    assert(after);
-    sched_abort_task(after);
+    /* A spawner with a task to spawn and no room for the stack. However often a spawn is
+     * refused, nothing of it is left to be in the way of the next. */
+    assert(sched_give_allowance(init, second, 0, 1));
+    uint32_t left = exo_cap_room(second);
+    for (uint32_t i = 0; i < left; i++) assert(exo_cap_mint(second, CAP_ENDPOINT, second, CAP_RIGHT_READ));
+    for (int i = 0; i < 3 * MAX_TASKS; i++) assert(!sched_create_empty_task("none", 0, 0, second));
+    assert(of(second)->task_room == 1 && exo_cap_room(second) == 0);
+    exo_task_t after = sched_create_empty_task("prog", 0, 0, init);
+    assert(after && sched_drop_task(init, after));
     /* The stack cannot be made: nothing is left behind, and the room goes back. */
     out_of_frames = true;
-    assert(!sched_create_elf_task("none", 0x40000000, 0, 0, init, 3));
+    assert(!sched_create_empty_task("none", 0, 0, init));
     out_of_frames = false;
-    assert(exo_cap_room(init) == room - 5 && of(init)->task_room == MAX_TASKS - 3);
+    assert(exo_cap_room(init) == room - 1 && of(init)->task_room == MAX_TASKS - 4);
     check_books();
-    /* A task whose loading is given up gives back what it was made with. */
-    sched_abort_task(made);
-    assert(!of(made) && exo_cap_room(init) == room && of(init)->task_room == MAX_TASKS - 2);
+    /* A task that is given up before it ran gives back what it was made with. */
+    assert(sched_drop_task(init, made));
+    assert(!of(made) && exo_cap_room(init) == room && of(init)->task_room == MAX_TASKS - 3);
+    check_books();
+}
+
+/* A task its spawner is still putting together: it runs nothing, whatever time it has,
+ * and is its spawner's alone to fill, to start and to give up, until it is started. */
+static void test_putting_a_task_together(void) {
+    exo_task_t init = start();
+    exo_task_t other = child(init, 10, 1);
+    exo_task_t made = sched_create_empty_task("prog", 7, 8, init);
+    assert(sched_slice_take(made) == EXO_INVALID_CAP && sched_give_allowance(init, made, 1, 0));
+    assert(sched_slice_take(made) != EXO_INVALID_CAP);
+    assert(sched_schedule(0) == 0 && current_idx[0] < 0);
+
+    uint64_t space = sched_unstarted_space(init, made);
+    assert(space && space == of(made)->space);
+    assert(!sched_unstarted_space(other, made) && !sched_unstarted_space(0, made));
+    assert(!sched_unstarted_space(made, made) && !sched_unstarted_space(init, 77));
+    assert(!sched_unstarted_space(init, other));                     /* it has been started */
+    assert(!sched_start_task(other, made, 0x40001234) && !sched_start_task(0, made, 0x40001234));
+    assert(!sched_drop_task(other, made) && !sched_drop_task(0, made) && !sched_drop_task(init, other));
+    assert(of(made)->state == TASK_LOADING && of(other));
+
+    /* Started, it is entered where its spawner said, on its own stack, and is itself. */
+    assert(sched_start_task(init, made, 0x40001234));
+    assert(entered_at == 0x40001234 && entered_stack == USER_STACK_VADDR + PAGE_SIZE);
+    assert(of(made)->uid == 7 && of(made)->gid == 8);
+    assert(!sched_unstarted_space(init, made) && !sched_drop_task(init, made));
+    entered_at = 0;
+    assert(!sched_start_task(init, made, 0x40000000) && entered_at == 0);
+    assert(sched_schedule(0) != 0 && tasks[current_idx[0]].id == made);
+    check_books();
+
+    /* One that is not started ends with its spawner. */
+    exo_task_t half = sched_create_empty_task("half", 0, 0, other);
+    assert(half && sched_kill_task(0, other) && !of(other) && !of(half));
     check_books();
 }
 
@@ -216,7 +259,7 @@ static void test_the_table_is_shared_out(void) {
     /* Fifteen more tasks and the table is full: nobody may spawn another. */
     for (int i = 0; i < MAX_TASKS - 1; i++) child(init, 0, 0);
     assert(of(init)->task_room == 0);
-    assert(!sched_create_elf_task("none", 0x40000000, 0, 0, init, 1));
+    assert(!sched_create_empty_task("none", 0, 0, init));
     check_books();
 }
 
@@ -249,7 +292,7 @@ static void test_ending_out_of_order(void) {
     /* A and C are gone; B has ended and waits for its CPU, and is X's to hear from. */
     assert(!of(a) && !of(c) && of(b)->state == TASK_ZOMBIE && of(b)->parent == x);
     assert(interrupts_sent == sent + 1 && !sched_get_task(b));
-    assert(!sched_create_elf_task("none", 0x40000000, 0, 0, b, 1));   /* a task that has ended spawns nothing */
+    assert(!sched_create_empty_task("none", 0, 0, b));   /* a task that has ended spawns nothing */
     assert(exo_cap_room(x) == 60 - 40 - 1 + (40 - 10 - 1) + 1 + (2 + 1));   /* A's and C's, not B's */
     check_books();
     /* X ends before B is cleared away: B is the first task's to hear from. */
@@ -279,6 +322,7 @@ static void test_a_task_that_ends_itself(void) {
 
 int main(void) {
     test_spawning();
+    test_putting_a_task_together();
     test_allowance();
     test_the_table_is_shared_out();
     test_ending();

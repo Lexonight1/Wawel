@@ -2,7 +2,7 @@
 #include <assert.h>
 #include <stdint.h>
 #define EXO_TSC_UNIT_TEST
-#include "../adapters/arch/x86_64/tsc.c"
+#include "../adapters/arch/x86_common/clock.c"
 
 static uint64_t now;            /* simulated TSC */
 static uint64_t cycles_per_read; /* TSC cycles that pass per port read */

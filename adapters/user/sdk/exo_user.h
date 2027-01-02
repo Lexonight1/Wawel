@@ -24,7 +24,7 @@ static inline __attribute__((noreturn)) void sys_exit(uint64_t code) {
  * read-only data are user-mapped (the kernel's linker script), so they get no canary state. */
 #ifndef EXO_BUILTIN_DRIVER
 __attribute__((weak))
-uintptr_t __stack_chk_guard = 0x4A7C159E3779B900ULL;
+uintptr_t __stack_chk_guard = (uintptr_t)0x4A7C159E3779B900ULL;
 
 /* 64 random bits from the kernel's entropy pool, unrelated to any other task's. */
 static inline uint64_t sys_entropy(void) {
@@ -247,18 +247,25 @@ static inline int64_t sys_task_alive(exo_task_t tid) {
     return (int64_t)exo_syscall1(SYS_TASK_ALIVE, tid);
 }
 
-/* `name` is what the task is called in a task listing (its first 15 characters); 0 for
- * the kernel's default. */
-static inline exo_task_t sys_spawn_elf(const void *elf_buf, size_t elf_size, const char *name) {
+/* A new, empty task of the caller's and what makes a program of it; exo_spawn()
+ * (exo_spawn.h) does all of it from an ELF image. `name` is what the task is called in a
+ * task listing (its first 15 characters); 0 for the kernel's default. */
+static inline exo_task_t sys_task_create(const char *name, uint64_t uid, uint64_t gid) {
     size_t name_len = 0;
     while (name && name[name_len]) name_len++;
-    return (exo_task_t)exo_syscall4(SYS_SPAWN_ELF, (uint64_t)(uintptr_t)elf_buf, elf_size,
-                                    (uint64_t)(uintptr_t)name, name_len);
+    return (exo_task_t)exo_syscall4(SYS_TASK_CREATE, (uint64_t)(uintptr_t)name, name_len, uid, gid);
 }
 
-static inline exo_task_t sys_spawn_as(const void *elf_buf, size_t elf_size,
-                                      uint64_t uid, uint64_t gid) {
-    return (exo_task_t)exo_syscall4(SYS_SPAWN_AS, (uint64_t)(uintptr_t)elf_buf, elf_size, uid, gid);
+static inline int64_t sys_task_map(exo_task_t task, cap_id_t frame, uint64_t vaddr, uint16_t rights) {
+    return (int64_t)exo_syscall4(SYS_TASK_MAP, task, frame, vaddr, rights);
+}
+
+static inline int64_t sys_task_start(exo_task_t task, uint64_t entry) {
+    return (int64_t)exo_syscall2(SYS_TASK_START, task, entry);
+}
+
+static inline int64_t sys_task_drop(exo_task_t task) {
+    return (int64_t)exo_syscall1(SYS_TASK_DROP, task);
 }
 
 static inline int64_t sys_ps(cap_id_t inspect_cap, struct exo_task_info *out, size_t max_entries) {
@@ -279,6 +286,21 @@ static inline bool exo_own_allowance(uint32_t *caps, uint32_t *tasks) {
     if (sys_ps(EXO_INVALID_CAP, &self, 1) != 1) return false;
     *caps = self.cap_room;
     *tasks = self.task_room;
+    return true;
+}
+
+/* `pages` more of stack, below the one page a task is started with; called once, first
+ * thing, by a program that needs them. They are frames of the program's own, out of its
+ * room. What lies below stays unmapped, so a stack that runs over is still a fault.
+ * False if there is no room for all of them: use no more than one page then. */
+static inline bool exo_stack_grow(uint32_t pages) {
+    if (pages > USER_STACK_MAX_PAGES - 1) return false;
+    for (uint32_t i = 1; i <= pages; i++) {
+        cap_id_t frame = sys_cap_mint_frame(CAP_RIGHT_READ | CAP_RIGHT_WRITE);
+        if (frame == EXO_INVALID_CAP ||
+            sys_cap_bind(frame, USER_STACK_VADDR - (uint64_t)i * ARCH_PAGE_SIZE,
+                         CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0) return false;
+    }
     return true;
 }
 

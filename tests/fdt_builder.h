@@ -1,5 +1,5 @@
 /* For host tests that need a device tree: build one token by token. Include this after
- * the reader (adapters/devicetree/fdt.c or fdt.h plus its token values).
+ * the reader (adapters/arch/arch_common/fdt.c or fdt.h plus its token values).
  *
  *     fdt_build_start();
  *     begin(""); prop_cells("#address-cells", (uint32_t[]){2}, 1); ... end();

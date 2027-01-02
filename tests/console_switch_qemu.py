@@ -36,8 +36,8 @@ The second disk is made without an account. There the sign-in console must say s
 build's password must sign nobody in, and F12 must never show the log.
 
     python3 tests/console_switch_qemu.py --cpus 4 --kvm
-    ARCH=riscv64 python3 tests/console_switch_qemu.py --cpus 4
-    ARCH=aarch64 python3 tests/console_switch_qemu.py --cpus 4
+    ARCH=riscv_64 python3 tests/console_switch_qemu.py --cpus 4
+    ARCH=arm_64 python3 tests/console_switch_qemu.py --cpus 4
 """
 import os
 import re

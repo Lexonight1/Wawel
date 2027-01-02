@@ -1,10 +1,14 @@
 #include <stdbool.h>
 #include "shell_loader.h"
 #include "exo_config.h"
-#include "user/sdk/exo_user.h"
+#include "user/sdk/exo_spawn.h"
 
 #define ELF_BUF_ADDR       USER_LOADER_BUF_VADDR
-#define ELF_BUF_PAGES      8
+#define ELF_BUF_PAGES      4
+/* The second page holds the piece of the shell's image read last, and each page of the
+ * shell is filled at an address behind them all. */
+#define IMAGE_PAGE_ADDR    (ELF_BUF_ADDR + ARCH_PAGE_SIZE)
+#define SPAWN_WINDOW_ADDR  (ELF_BUF_ADDR + ELF_BUF_PAGES * ARCH_PAGE_SIZE)
 #define SHELL_ACK_TIMEOUT_MS 5000U
 
 static void u_strcpy(char *dst, const char *src) {
@@ -115,7 +119,8 @@ void shell_loader_run(const struct shell_start *with) {
     cap_id_t no_frame_cap = with->no_frame;
 #endif
 
-    /* 2. Mint & bind 8 pages (32 KiB) at 0x61000000..0x61008000 with full error checking */
+    /* 2. A few pages of its own at 0x61000000: its messages, what it reads, and the disk
+     *    tests' buffers in their builds. */
     cap_id_t elf_caps[ELF_BUF_PAGES];
     for (int i = 0; i < ELF_BUF_PAGES; i++) {
         elf_caps[i] = sys_cap_mint_frame(CAP_RIGHT_READ | CAP_RIGHT_WRITE);
@@ -167,7 +172,7 @@ void shell_loader_run(const struct shell_start *with) {
     const uint64_t mmio_addr = 0x63000000ULL;
     uint8_t *saved = (uint8_t *)ELF_BUF_ADDR + 8192;
     uint8_t *readback = (uint8_t *)ELF_BUF_ADDR + 12288;
-    const uint8_t *image = (const uint8_t *)((uintptr_t)shell_loader_run & ~0xFFFULL);
+    const uint8_t *code = (const uint8_t *)((uintptr_t)shell_loader_run & ~0xFFFULL);
     /* A read into memory that is no frame of this task's (the adapter's own), and a
      * write out of some (this task's code): neither can be pinned for the disk, so both
      * go through the kernel's own buffer. */
@@ -177,13 +182,13 @@ void shell_loader_run(const struct shell_start *with) {
         ((volatile uint8_t *)(uintptr_t)mmio_addr)[511] != 0xAA ||
         sys_cap_revoke(no_frame_cap) != 0 ||
         sys_disk_read(disk_cap, EXOFS_END_LBA - 1, 1, saved) != 0 ||
-        sys_disk_write(disk_cap, EXOFS_END_LBA - 1, 1, image) != 0 ||
+        sys_disk_write(disk_cap, EXOFS_END_LBA - 1, 1, code) != 0 ||
         sys_disk_read(disk_cap, EXOFS_END_LBA - 1, 1, readback) != 0) {
         sys_print("[AHCI STAGING TEST] FAIL\n");
         return;
     }
     for (unsigned i = 0; i < SECTOR_SIZE; i++) {
-        if (readback[i] != image[i]) {
+        if (readback[i] != code[i]) {
             sys_print("[AHCI STAGING TEST] FAIL\n");
             return;
         }
@@ -194,18 +199,10 @@ void shell_loader_run(const struct shell_start *with) {
     }
     sys_print("[AHCI STAGING TEST] PASS\n");
 #endif
-    u_strcpy(log, "[shell loader] Reading shell.elf from disk (LBA 73, 64 sectors)...\n");
+    u_strcpy(log, "[shell loader] Starting shell.elf from the disk...\n");
     sys_print(log);
 
-    /* 3. Read shell.elf off disk via delegated CAP_DISK */
-    uint8_t *elf_buf = (uint8_t *)ELF_BUF_ADDR;
-    if (sys_disk_read(disk_cap, SHELL_DISK_LBA, SHELL_DISK_SECTORS, elf_buf) != 0) {
-        u_strcpy(log, "[shell loader] ERROR: Failed to read shell.elf from disk!\n");
-        sys_print(log);
-        return;
-    }
-
-    /* 4. Mint unforgeable ACK token + one-shot CAP_REPLY bound to our task */
+    /* 3. Mint unforgeable ACK token + one-shot CAP_REPLY bound to our task */
     cap_id_t ack_cap   = sys_cap_mint_frame(CAP_RIGHT_READ | CAP_RIGHT_GRANT);
     cap_id_t reply_cap = sys_cap_mint_reply();
     if (ack_cap == EXO_INVALID_CAP || reply_cap == EXO_INVALID_CAP) {
@@ -214,19 +211,30 @@ void shell_loader_run(const struct shell_start *with) {
         return;
     }
 
-    /* 5. Spawn standalone shell.elf into its own address space */
-    exo_task_t shell_tid = sys_spawn_elf(elf_buf, SHELL_DISK_SECTORS * 512, "shell.elf");
+    /* 4. Start shell.elf, read off the disk a page at a time through the delegated
+     *    CAP_DISK. It runs once it is given a time slice, below. */
+    struct exo_sectors run;
+    run.disk = disk_cap;
+    run.lba = SHELL_DISK_LBA;
+    run.count = SHELL_DISK_SECTORS;
+    run.page = (uint8_t *)IMAGE_PAGE_ADDR;
+    run.held = 0;
+    struct exo_image image;
+    image.read = exo_sectors_read;
+    image.from = &run;
+    image.size = SHELL_DISK_SECTORS * SECTOR_SIZE;
+    exo_task_t shell_tid = exo_spawn(&image, SPAWN_WINDOW_ADDR, "shell.elf", EXO_OWN_IDENTITY, 0);
     if (shell_tid == 0) {
-        u_strcpy(log, "[shell loader] ERROR: Invalid ELF image on disk!\n");
+        u_strcpy(log, "[shell loader] ERROR: shell.elf cannot be read from the disk or started!\n");
         sys_print(log);
         return;
     }
 
-    /* 5b. Everything this task may still hold and spawn, but for a little it keeps, since
-     *     the shell starts the programs; a time slice, without which the shell would never
-     *     run; and the slices nobody holds, for the shell to hand out. The last two are
-     *     made the shell's own, not put in its mailbox; it finds the second among its
-     *     capabilities by type. */
+    /* 5. Everything this task may still hold and spawn, but for a little it keeps, since
+     *    the shell starts the programs; a time slice, without which the shell would never
+     *    run; and the slices nobody holds, for the shell to hand out. The last two are
+     *    made the shell's own, not put in its mailbox; it finds the second among its
+     *    capabilities by type. */
     uint32_t caps = 0, tasks = 0;
     if (!exo_own_allowance(&caps, &tasks) || caps <= EXO_INIT_KEEPS_CAPS ||
         sys_allowance_give(shell_tid, caps - EXO_INIT_KEEPS_CAPS, tasks) != 0 ||

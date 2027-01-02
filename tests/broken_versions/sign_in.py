@@ -7,7 +7,7 @@ ACCOUNT = 'adapters/user/sdk/exo_account.h'
 SIGN = 'adapters/user/drivers/console_sign_in.h'
 PRESENT = ('    return account->iterations >= EXO_ACCOUNT_MIN_ITERATIONS &&\n'
            '           account->iterations <= EXO_ACCOUNT_MAX_ITERATIONS;')
-VALID = '    bool valid = superblock->version == EXOFS_V3_VERSION && exofs_validate_superblock(superblock);'
+VALID = '    bool valid = superblock->version >= EXOFS_V3_VERSION && exofs_validate_superblock(superblock);'
 PBKDF2 = '    exo_pbkdf2_sha256(password, length, account->salt, EXO_ACCOUNT_SALT_BYTES, account->iterations, made);'
 WAIT = '    uint32_t doublings = failures > 7 ? 6 : failures - 1;'
 TOO_SOON = ('    } else if (now < state->not_before) {\n'
@@ -33,7 +33,7 @@ BROKEN = [
     (ACCOUNT, "an older format's bytes are taken for an account",
      VALID, '    bool valid = exofs_validate_superblock(superblock);'),
     (ACCOUNT, 'an account is taken from a sector whose checksum is wrong',
-     VALID, '    bool valid = superblock->version == EXOFS_V3_VERSION;'),
+     VALID, '    bool valid = superblock->version >= EXOFS_V3_VERSION;'),
     (ACCOUNT, 'no disk has an account',
      VALID, '    bool valid = false;'),
     (ACCOUNT, 'the salt is not read',

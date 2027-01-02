@@ -201,6 +201,22 @@ exo_task_t exo_cap_holder(cap_id_t id, enum cap_type type) {
     return cap_table[slot].owner;
 }
 
+/* Map what `cap` names, a frame or a device's registers, at `vaddr` of `space`, and note
+ * in the capability where it is. */
+static bool map_cap(struct exo_cap *cap, uint64_t space, uint64_t vaddr, uint16_t map_rights) {
+    uint64_t pte_flags = MMU_MAP_USER;
+    if (map_rights & CAP_RIGHT_WRITE) pte_flags |= MMU_MAP_WRITE;
+    if (map_rights & CAP_RIGHT_EXEC) pte_flags |= MMU_MAP_EXEC;
+    if (cap->type == CAP_MMIO) pte_flags |= MMU_MAP_NOCACHE;
+
+    /* A device's registers need not start a page: the capability names where they are,
+     * and what is bound is the page they are in. A frame's capability names its page. */
+    if (!mmu_map_page(space, vaddr, cap->resource & ~(uint64_t)(PAGE_SIZE - 1), pte_flags)) return false;
+    cap->bound_space = space;
+    cap->bound_vaddr = vaddr;
+    return true;
+}
+
 bool exo_cap_bind_page(exo_task_t caller, cap_id_t id, uint64_t target_space,
                        uint64_t vaddr, uint16_t map_rights) {
     int slot = cap_id_to_slot(id);
@@ -212,20 +228,22 @@ bool exo_cap_bind_page(exo_task_t caller, cap_id_t id, uint64_t target_space,
     if (cap->type != CAP_FRAME && cap->type != CAP_MMIO) return false;
     if ((cap->rights & map_rights) != map_rights) return false;
     if (cap->bound_space != 0) return false;
+    return map_cap(cap, target_space, vaddr, map_rights);
+}
 
-    uint64_t pte_flags = MMU_MAP_USER;
-    if (map_rights & CAP_RIGHT_WRITE) pte_flags |= MMU_MAP_WRITE;
-    if (map_rights & CAP_RIGHT_EXEC) pte_flags |= MMU_MAP_EXEC;
-    if (cap->type == CAP_MMIO) pte_flags |= MMU_MAP_NOCACHE;
+bool exo_cap_place(exo_task_t caller, cap_id_t id, exo_task_t child, uint64_t child_space,
+                   uint64_t vaddr, uint16_t map_rights) {
+    const struct exo_cap *held = exo_cap_lookup(caller, id, map_rights | CAP_RIGHT_GRANT);
+    if (!held || held->type != CAP_FRAME || held->bound_space != 0 || !charge(child)) return false;
 
-    /* A device's registers need not start a page: the capability names where they are,
-     * and what is bound is the page they are in. A frame's capability names its page. */
-    if (!mmu_map_page(target_space, vaddr, cap->resource & ~(uint64_t)(PAGE_SIZE - 1), pte_flags)) {
+    struct exo_cap *cap = &cap_table[cap_id_to_slot(id)];
+    if (!map_cap(cap, child_space, vaddr, map_rights)) {
+        credit(child);
         return false;
     }
-
-    cap->bound_space  = target_space;
-    cap->bound_vaddr = vaddr;
+    credit(caller);
+    cap->owner = child;
+    cap->rights = map_rights;
     return true;
 }
 

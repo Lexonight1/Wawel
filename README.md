@@ -19,13 +19,13 @@ Wawel is a small operating system kernel, written from scratch in C and assembly
 
 ```bash
 make run                 # the PC, in a QEMU window (needs KVM); the kernel's console is on this terminal
-make ARCH=riscv64 run    # RISC-V, on this terminal
-make ARCH=aarch64 run    # ARM, on this terminal
+make ARCH=riscv_64 run    # RISC-V, on this terminal
+make ARCH=arm_64 run    # ARM, on this terminal
 ```
 
 Type `help` at the `exo>` prompt. On a machine with a display, F11 shows the sign-in console (the password of an image the build makes is `wawel`), F12 then shows the kernel's console log, and F10 goes back to the shell. What you need installed is under [Building & Running](#building--running).
 
-Wawel is source-available, not open source: it may be read and run for a noncommercial purpose, and not passed on or changed, without a licence from its author. See [Licence](#licence). It runs under QEMU only and is not in production use. Bug reports are welcome; patches are not accepted for now ([CONTRIBUTING.md](CONTRIBUTING.md)), and a security hole is reported privately ([SECURITY.md](SECURITY.md)).
+Wawel is source-available, not open source: it may be read and run for a noncommercial purpose, and not passed on or changed, without a licence from its author. See [Licence](#licence). It runs under QEMU only and is not in production use. The version of 2027-01-02 has passed its tests on the host and has not been booted yet: the emulator's test suites were last run on the version of 2026-12-30. Bug reports are welcome; patches are not accepted for now ([CONTRIBUTING.md](CONTRIBUTING.md)), and a security hole is reported privately ([SECURITY.md](SECURITY.md)).
 
 The rest of this file is reference: how the source is laid out, the design's main points, the memory and disk layout, the system calls, the ports, the shell's commands and the AHCI driver. The rules the code is built to, each with its reason, its date and the test that holds it, and what is known not to work yet, are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -38,23 +38,26 @@ The rest of this file is reference: how the source is laid out, the design's mai
 │   ├── block/                  # Block backend registry & boot-disk selection
 │   ├── cap/                    # Generation-tagged capability table, rights, revocation & DMA pins
 │   ├── console/                # The console log: the last 16 KiB of console text, written without a lock
-│   ├── elf/                    # ELF64 validation and isolated address-space loader
 │   ├── exofs/                  # Filesystem format, validation, shard geometry and access policy
 │   ├── mm/                     # Physical frame bitmap allocator (PMM)
 │   ├── sched/                  # Preemptive round-robin scheduler, blocking states & zombie reaper
-│   └── smp/                    # Experimental per-core mailboxes
+│   ├── smp/                    # The kernel lock, and experimental per-core mailboxes
+│   └── trace/                  # The flight recorder, in a build with -DEXO_TRACE only
 ├── ports/                      # Boundary contracts & hypercall ABI
 │   ├── inbound/                # INT 0x80 hypercall dispatchers (mem, cap/IPC, sync IPC, notify, io, async block)
 │   └── outbound/               # Hardware contracts (block.h, block_cq.h, smp.h, mmu.h, memory_map.h, console.h, exo_config.h)
 ├── adapters/                   # Concrete hardware & Ring-3 implementations
-│   ├── arch/x86_64/            # CPU protections, GDT, IDT, PIC, PIT, SMP, MMU, PCI, ATA PIO, AHCI, trap.S
+│   ├── arch/x86_64/            # What is the 64-bit PC's own: GDT, IDT, MMU, trap entry (likewise riscv_64/, arm_64/)
+│   ├── arch/x86_common/        # What the PC's CPUs share: protections, PIC, PIT, SMP, PCI, ATA PIO, AHCI (likewise riscv_common/, arm_common/)
+│   ├── arch/arch_common/       # What several families share: the device tree
+│   ├── virtio/                 # The virtio disk, and the queues of devices that tasks drive (RISC-V, ARM)
 │   ├── boot/                   # Two-stage BIOS MBR bootloader (stage1.asm, stage2.asm)
 │   └── user/
-│       ├── sdk/                # Ring-3 SDK headers (exo_user.h, exo_util.h, exo_ipc.h, exo_ns.h, exo_fs*.h)
+│       ├── sdk/                # Ring-3 SDK headers (exo_user.h, exo_ipc.h, exo_ns.h, exo_fs*.h, ...) and the program loader (exo_spawn.h)
 │       ├── drivers/            # Built-in Ring-3 tasks: init (which loads the shell), the device drivers
 │       ├── shell/              # Interactive Ring-3 shell & ExoFS client
 │       └── apps/               # Standalone ELF64 programs (hello, spinner, pong, ns, fs_server, fs_router)
-├── kernel/                     # Composition root (main.c, console.c, stack_chk.c)
+├── kernel/                     # Composition root (main.c, console.c, stack_chk.c), and what compilers call (compiler_support*.c)
 ├── tests/                      # Host unit tests, QEMU guest tests & guest test apps (see TESTING.md)
 ├── tools/                      # Image builders (mkfs_exo.py, mkboot_image.py)
 └── Makefile                    # Shared build; adapters/arch/<arch>/arch.mk and linker.ld are the machine's
@@ -64,19 +67,19 @@ The rest of this file is reference: how the source is laid out, the design's mai
 
 ## Architecture Highlights
 
-* **Hardware Protections (`adapters/arch/x86_64/`)**: Enables `EFER.NXE` (No-Execute), `CR4.SMEP`, `CR4.SMAP` (with explicit `STAC`/`CLAC` user-buffer access brackets), `CR0.WP`, and randomized stack canaries (`-fstack-protector-strong`) seeded via hardware `RDRAND` (fail-closed by default; override with `-DALLOW_WEAK_ENTROPY` for lab testing).
+* **Hardware Protections (`adapters/arch/x86_common/cpu.c`)**: Enables `EFER.NXE` (No-Execute), `CR4.SMEP`, `CR4.SMAP` (with explicit `STAC`/`CLAC` user-buffer access brackets), `CR0.WP`, and randomized stack canaries (`-fstack-protector-strong`) seeded via hardware `RDRAND` (fail-closed by default; override with `-DALLOW_WEAK_ENTROPY` for lab testing).
 * **Preemptive Multitasking & Fault Containment (`core/sched/`)**: Driven by 100 Hz PIT interrupts on the BSP, which sends reschedule IPIs to online APs. Per-task isolated `CR3` page tables, separate Ring-0 trap stacks, Ring-3 exception containment, and deferred task reclamation keep tasks safe as they move between CPUs.
-* **SMP Task Scheduling (`ports/outbound/smp.h`, `adapters/arch/x86_64/smp.c`)**: Discovers local APIC CPUs through ACPI, starts APs with INIT/SIPI, and schedules independent Ring-3 tasks across CPUs. A big-kernel lock serializes kernel trap/syscall handling; tasks communicate through capability IPC rather than shared-address-space threads. Systems without a local APIC continue on the BSP.
+* **SMP Task Scheduling (`ports/outbound/smp.h`, `adapters/arch/x86_common/smp.c`)**: Discovers local APIC CPUs through ACPI, starts APs with INIT/SIPI, and schedules independent Ring-3 tasks across CPUs. A big-kernel lock serializes kernel trap/syscall handling; tasks communicate through capability IPC rather than shared-address-space threads. Systems without a local APIC continue on the BSP.
 * **Experimental Per-Core Mailboxes (`core/smp/mailbox.h`, built only with `-DEXO_MAILBOX_TEST`)**: Bounded inboxes and a dedicated IPI provide an initial inter-core messaging mechanism. Each source has one slot per target; a full or offline target is reported to the sender. A registered handler runs on the target without the big-kernel lock, so it must not touch state protected by that lock. Self-messages require polling with interrupts disabled. This is not yet a multikernel or a replacement for existing capability IPC.
 * **Zero-Copy Capability IPC & Name Service (`ports/inbound/syscall_ipc.c`, `adapters/user/apps/ns.c`)**: Tasks exchange shared `CAP_FRAME` buffers and one-shot `CAP_REPLY` capabilities via FIFO mailboxes. The kernel records sender task, UID and GID when each message is enqueued; the name service only accepts registrations and removals from the named service itself.
 * **Allowances (`core/cap/cap.c`, `core/sched/sched.c`)**: What a task may consume is what its spawner gave it out of its own: room in the 1,024-slot capability table and tasks it may spawn, of 16. The kernel counts and the first task and the shell decide (a program gets room for 64 capabilities and up to 4 tasks). A reply capability is on the count of the task it answers to, so a client pays for its own requests; a capability becomes another task's only from its spawner, by a message or by a reply; a task's children end with it; and one sender has one slot of a mailbox at a time, with one of the four kept for replies. `tests/exhaust_qemu.py` runs a program that takes all it can.
 * **Synchronous IPC (`ports/inbound/syscall_sync.c`)**: A task can create a `CAP_ENDPOINT` bound to itself, then explicitly delegate a copy to a client. `sys_ipc_sendrec` sends a kernel-staged 64-byte payload and blocks until a server receives it and responds with its one-shot synchronous reply capability. The kernel stamps task, UID and GID on requests and replies. `sys_ipc_receive` can select a sender or `EXO_IPC_ANY`; queued senders are FIFO. Wait chains are checked for cycles, and peer exit or reply-capability revocation wakes affected waiters with `EXO_IPC_EPIPE`. The API has no timeout, so a live server can still leave a caller waiting. Existing mailbox IPC and services are unchanged.
 * **Experimental Notifications and Mailbox Doorbells (`ports/inbound/syscall_notify.c`)**: A task can mint an event or mailbox doorbell bound to itself and delegate a write-only copy. Doorbell tokens coalesce in a kernel bitmap independent of the four capability-mailbox slots. Mailbox waits atomically check tokens and optionally queued capabilities; peer exit also produces a doorbell token. Selective capability waits wake if the expected peer exits. A task can have up to 32 live doorbell identities and 32 notification identities.
-* **Ring-3 Drivers & `ExoFS` (`adapters/user/drivers/`, `adapters/user/shell/`)**: `kbd_driver` handles `IRQ 1` in Ring 3 and writes keystrokes to a shared ring buffer; init reads `shell.elf` from the disk itself (`shell_loader.c`), starts it, completes a one-shot `CAP_REPLY` handshake, and delegates `CAP_DISK` (`LBA 137..392`) for persistent user-space filesystem operations. A driver that ends (a fault, a kill) is started again by init, up to three times in a boot; one that ends within two seconds of its start is left (`driver_supervise.h`).
-* **ExoFS Disk Formats**: Fresh images use `EXOFS002`, with a checksummed 512-byte superblock and 128-byte inode entries. Inodes are validated but do not have individual checksums. The formatter gives `.elf` files owner 0/mode `0644` and other initial files owner 1000/mode `0600`. New files receive their authenticated creator's UID/GID and mode `0600`. Legacy `EXOFS1` images mount read-only, with in-memory owner 0/mode `0444`; there is no upgrade utility yet. Metadata updates are not crash-atomic.
-* **Experimental Filesystem Router (`adapters/user/apps/fs_router.c`)**: The shell starts one Ring-3 router after the filesystem services. Each authorized worker shares a descriptor channel and 28 pre-mapped data pages with the router; coalesced mailbox doorbells wake idle peers. The router multiplexes requests, fans listings out across shards, and fails affected requests if a worker exits. The router stamps each request with the kernel-supplied UID/GID; direct filesystem IPC uses its own kernel-supplied credentials instead. Both paths enforce owner/group/other mode bits and filter directory listings. Unsharded images use one worker; opt-in sharded images route filenames to separate workers. MSI-enabled AHCI workers pipeline reads, but writes and metadata operations are ordering barriers; hardware I/O remains single-slot. Metadata updates are not crash-atomic.
+* **Ring-3 Drivers & `ExoFS` (`adapters/user/drivers/`, `adapters/user/shell/`)**: `kbd_driver` handles `IRQ 1` in Ring 3 and writes keystrokes to a shared ring buffer; init reads `shell.elf` from the disk itself (`shell_loader.c`), starts it, completes a one-shot `CAP_REPLY` handshake, and delegates `CAP_DISK` (writes only to the filesystem: `LBA 137..392` and `2048..34815`) for persistent user-space filesystem operations. A driver that ends (a fault, a kill) is started again by init, up to three times in a boot; one that ends within two seconds of its start is left (`driver_supervise.h`).
+* **ExoFS Disk Formats**: Fresh images use `EXOFS004`: a file lies in blocks of 4 KiB, in one piece or not, and is as large as its shard has room for (16 MiB with one shard). The superblock is written once, by the formatter. The inodes and the map of blocks are a table kept in two copies, each with a checksum over all of it: a change is written whole over the older copy, so that after a power loss the filesystem is as it was before the change or after it. A program's write of more than one block is several such changes. The formatter gives `.elf` files owner 0/mode `0644` and other initial files owner 1000/mode `0600`. New files receive their authenticated creator's UID/GID and mode `0600`. Images of `EXOFS003`, `EXOFS002` and `EXOFS1` mount read-only (the last with owner 0/mode `0444`, since it has neither); there is no upgrade utility yet.
+* **Experimental Filesystem Router (`adapters/user/apps/fs_router.c`)**: The shell starts one Ring-3 router after the filesystem services. Each authorized worker shares a descriptor channel and 28 pre-mapped data pages with the router; coalesced mailbox doorbells wake idle peers. The router multiplexes requests, fans listings out across shards, and fails affected requests if a worker exits. The router stamps each request with the kernel-supplied UID/GID; direct filesystem IPC uses its own kernel-supplied credentials instead. Both paths enforce owner/group/other mode bits and filter directory listings. Unsharded images use one worker; opt-in sharded images route filenames to separate workers. A worker on an interrupt-driven disk has several reads at the disk at once, and one write at a time, which the disk does by itself.
 
-The temporary bootstrap shell starts as UID 0 and drops to UID 1000 after services are ready. Children inherit credentials; only UID 0 may change them or spawn under another UID. There is no login or user-management service, so applications launched by the shell normally share UID 1000 and are **not isolated from each other**. Root services are trusted. These checks do not encrypt the disk or protect against physical access. After dropping privileges, the shell can inspect only its own task and capabilities, and can terminate only tasks with its UID.
+The temporary bootstrap shell starts as UID 0 and drops to UID 1000 after services are ready. Children inherit credentials; only UID 0 may change them or spawn under another UID. Signing in at F11 opens the log's window and changes no task's identity, and there is no user-management service, so applications launched by the shell normally share UID 1000 and are **not isolated from each other**. Root services are trusted. These checks do not encrypt the disk or protect against physical access. After dropping privileges, the shell can inspect only its own task and capabilities, and can terminate only tasks with its UID.
 
 `sys_cap_recv_identity` reports the sender task and the UID/GID captured at enqueue
 time; it does not trust fields in the request frame. An empty receive returns an
@@ -97,14 +100,15 @@ Defined centrally in `ports/outbound/exo_config.h`.
 | `0` | 1 | 512 B | Stage 1 MBR Boot Sector (`stage1.bin`) |
 | `1 .. 8` | 8 | 4 KiB | Stage 2 Long-Mode Loader (`stage2.bin`) |
 | `9 .. 72` | 64 | 32 KiB | First 32 KiB of the exokernel binary |
-| `73 .. 136` | 64 | 32 KiB | Standalone Ring-3 Shell (`shell.elf`) |
-| `137 .. 392` | 256 | 128 KiB | `ExoFS` Partition (`readme.txt`, `hello.elf`, `spinner.elf`, `pong.elf`, `ns.elf`, user files) |
-| `393 ..` | Variable | Up to 480 KiB | Remaining exokernel binary sectors, when needed |
+| `137 .. 392` | 256 | 128 KiB | `ExoFS` superblock and tables |
+| `393 .. 1352` | Variable | Up to 480 KiB | Remaining exokernel binary sectors, when needed |
+| `1408 .. 2047` | 640 | 320 KiB | Standalone Ring-3 Shell (`shell.elf`) |
+| `2048 .. 34815` | 32,768 | 16 MiB | `ExoFS` files, in blocks of 4 KiB (`readme.txt`, `hello.elf`, `spinner.elf`, `pong.elf`, `ns.elf`, user files) |
 
 `tools/mkboot_image.py` patches each image's Stage 2 header with the actual kernel sector count
 and a fresh random boot-volume ID. Stage 2 passes that ID and the first 16 bytes of the ExoFS
-superblock to the kernel; it halts if the BIOS cannot read the superblock. The existing ExoFS
-layout is unchanged. For a replacement image, `--boot-volume-id-from OLD_IMAGE` explicitly
+superblock to the kernel; it halts if the BIOS cannot read the superblock. A disk made
+before `EXOFS004` has its files behind its tables and mounts read-only. For a replacement image, `--boot-volume-id-from OLD_IMAGE` explicitly
 preserves an ID from an image with the new header; it does not copy guest data. Do not use
 the old and replacement images simultaneously: clones share an ID. Older boot images have
 no ID and are not modified automatically. The ID is not an authenticity guarantee.
@@ -116,10 +120,10 @@ Discovery is limited to legacy IDE and PCI at boot; it does not establish unique
 storage hidden from those probes or subsequently hot-plugged.
 Stage 2 loads the two kernel extents in up to 64-sector reads into low memory before copying
 them to 1 MiB. The kernel is limited to 512 KiB and may be rejected at boot if BIOS conventional
-memory or the EBDA leaves insufficient space. ExoFS and shell LBAs remain unchanged. Existing
+memory or the EBDA leaves insufficient space. Existing
 `dev-os.img` files are not updated automatically; preserve their filesystem data before rebuilding
 or replacing them, and do not install a larger kernel without the matching Stage 2 and tail.
-Newly generated images are at least 1 MiB so SeaBIOS can boot them through QEMU AHCI; existing
+New images are 17 MiB, most of it holes in the image file; existing
 smaller development images are not resized. Back up existing images and test any expansion on a copy.
 
 ### Virtual Address Space (Per-Task `CR3`)
@@ -128,7 +132,7 @@ smaller development images are not resized. Back up existing images and test any
 | :--- | :--- | :--- |
 | `0x00000000` – `0x3FFFFFFF` | — | Kernel identity map (`1 GiB`, Supervisor-only, `NX` on data) |
 | `0x40000000`+ | `USER_CODE_BASE` | User ELF `PT_LOAD` segments (`.text` `R-X`, `.data`/`.bss` `RW- NX`) |
-| `0x50000000` – `0x50001000` | `USER_STACK_VADDR` | User Ring-3 stack (`4 KiB`, `RW- NX`) |
+| `0x50000000` – `0x50001000` | `USER_STACK_VADDR` | User Ring-3 stack (`4 KiB`, `RW- NX`); a program may grow it downwards to 256 pages (`exo_stack_grow()`) |
 | `0x60000000` | `USER_CONSOLE_RING_VADDR` | Console input ring, filled by the input driver (PS/2 keyboard on a PC; `CAP_FRAME`). The console task maps the ring it fills for the shell one page above |
 | `0x61000000` | `USER_LOADER_BUF_VADDR` | Init's staging buffer for `shell.elf` |
 | `0x70000000` | `USER_FS_BUF_VADDR` | `ExoFS` sector read/write scratch buffer |
@@ -164,18 +168,16 @@ Disk read/write calls return 0 on success, -1 for invalid requests, and `EXO_DIS
 | `12` | `SYS_CAP_DUP` | `rdi = cap, rsi = dest, rdx = rights` | Duplicate an eligible shared resource or endpoint capability |
 | `13` | `SYS_MEM_INFO` | — | Return free 4 KiB PMM frame count |
 | `14` | `SYS_DISK_READ` | `rdi = disk, rsi = lba, rdx = cnt, r10 = buf` | Read sectors through the selected boot disk backend |
-| `15` | `SYS_SPAWN_ELF` | `rdi = elf_buf, rsi = elf_size, rdx = name, r10 = name_len` | Copy an ELF64 image of at most 32 KiB into the kernel, validate it and spawn it in an isolated `CR3`, named by its first 15 printable characters |
 | `17` | `SYS_PS` | `rdi = inspect, rsi = buf, rdx = max` | List active tasks (`CAP_INSPECT` required) |
 | `18` | `SYS_CAPS` | `rdi = inspect, rsi = buf, rdx = max` | Inspect global or caller-owned capability table |
 | `19` | `SYS_GETPID` | — | Return caller's task ID (`exo_task_t`) |
 | `20` | `SYS_CAP_REPLY` | `rdi = reply, rsi = payload, rdx = rights` | Return capability via one-shot `CAP_REPLY`; `-11` means recipient mailbox full |
 | `21` | `SYS_KILL` | `rdi = inspect, rsi = target_tid` | Terminate target task and reclaim resources (`CAP_INSPECT`) |
 | `22` | `SYS_WRITE` | `rdi = fd (1), rsi = buf, rdx = len` | Atomic length-bounded console write (`<= 512` B), reduced as `SYS_PRINT`'s text is |
-| `23` | `SYS_DISK_WRITE` | `rdi = disk, rsi = lba, rdx = cnt, r10 = buf` | Write sectors to `ExoFS` partition (`LBA 137..392`) |
+| `23` | `SYS_DISK_WRITE` | `rdi = disk, rsi = lba, rdx = cnt, r10 = buf` | Write sectors of the filesystem (`LBA 137..392` or `2048..34815`) |
 | `24` | `SYS_CAP_RECV_FROM` | `rdi = expected_cap (0 = any)` | Like `SYS_CAP_RECV`; also returns the sender task in `rdx` |
 | `25` | `SYS_CAP_RECV_IDENTITY` | `rdi = expected_cap (0 = any)` | Like `SYS_CAP_RECV`; returns sender task in `rdx` and its UID/GID in `r8`/`r9` |
 | `26` | `SYS_SET_IDENTITY` | `rdi = uid, rsi = gid` | Change the caller's credentials (UID 0 only) |
-| `27` | `SYS_SPAWN_AS` | `rdi = elf_buf, rsi = elf_size, rdx = uid, r10 = gid` | Spawn an ELF64 under another UID/GID (UID 0 only) |
 | `28` | `SYS_TASK_ALIVE` | `rdi = tid` | Return 1 if the task is active, otherwise 0 |
 | `29` | `SYS_IPC_SENDREC` | `rdi = endpoint, rsi = message` | Send a staged request and block for its reply |
 | `30` | `SYS_IPC_RECEIVE` | `rdi = sender (0 = any), rsi = message` | Receive a request or block until one arrives |
@@ -191,10 +193,16 @@ Disk read/write calls return 0 on success, -1 for invalid requests, and `EXO_DIS
 | `43` | `SYS_BLOCK_SUBMIT` | `rdi = disk, rsi = user_block_req` | Queue an asynchronous block request |
 | `56`–`61` | `SYS_QUEUE_BEGIN`, `_CONFIG`, `_GO`, `_SUBMIT`, `_TAKE`, `_END` | `rdi = queue_cap`, then the call's own | Drive a device through its queue, which the kernel keeps (`CAP_DEVICE_QUEUE`; RISC-V and ARM): begin, the device's own registers, go, put a request in, take one back, end. The registers in this table are the PC's; the PC has no such device and answers `-1` |
 | `62` | `SYS_ALLOWANCE` | `rdi = a task the caller spawned`, `rsi = capabilities`, `rdx = tasks` | Give that task part of what the caller may still hold in the capability table and of the tasks it may still spawn. A task is spawned with room for what the kernel made for it and nothing more |
+| `63` | `SYS_TASK_CREATE` | `rdi = name, rsi = name_len, rdx = uid, r10 = gid` | Make a task of the caller's with a stack and nothing else, which does not run yet; its name is the first 15 printable characters. `uid = -1` is the caller's own identity, any other is UID 0's to give |
+| `64` | `SYS_TASK_MAP` | `rdi = task, rsi = frame_cap, rdx = vaddr, r10 = rights` | Give a page of the caller's to a task it made and has not started, mapped at `vaddr` |
+| `65` | `SYS_TASK_START` | `rdi = task, rsi = entry` | Start such a task; it runs once it holds a time slice or is lent a turn |
+| `66` | `SYS_TASK_DROP` | `rdi = task` | End such a task, which never ran |
 | `55` | `SYS_CONSOLE_READ` | `rdi = inspect_cap, rsi = position_ptr, rdx = buf, r10 = max` | Read console text back out of the kernel's console log (UID 0 with `CAP_INSPECT` only) |
 
 IDs `39` (`SYS_SET_AFFINITY`, `EXO_BENCH` builds) and `40`–`41` (`SYS_PCI_CONFIG_READ`,
-`SYS_AHCI_PROBE_MMIO`, `EXO_AHCI_PROBE_TEST` builds) exist only in those builds.
+`SYS_AHCI_PROBE_MMIO`, `EXO_AHCI_PROBE_TEST` builds) exist only in those builds. `15` and
+`27` started a program from an ELF image in the caller's memory; a program is now loaded by
+whoever starts it (`adapters/user/sdk/exo_spawn.h`), with calls `63` to `66`.
 
 ---
 
@@ -210,7 +218,7 @@ IDs `39` (`SYS_SET_AFFINITY`, `EXO_BENCH` builds) and `40`–`41` (`SYS_PCI_CONF
 ```bash
 make clean && make run
 ```
-*(To boot on CPUs or QEMU configurations without hardware `RDRAND`, pass `-DALLOW_WEAK_ENTROPY` in `CFLAGS`.)*
+*(To boot on CPUs or QEMU configurations without hardware `RDRAND`, build with `make EXTRA_CFLAGS=-DALLOW_WEAK_ENTROPY`.)*
 
 Building `build/fs.img` or `build/os.img` regenerates those files; back up any guest data first.
 For a separate persistent development disk, run `make dev-image` once and `make run-dev` to boot `dev-os.img`. It starts with a fresh filesystem and survives `make clean`. Re-running `make dev-image` never overwrites it, but also does **not** install later kernel or program builds; back up guest data before manually replacing the image.
@@ -219,11 +227,11 @@ For a separate persistent development disk, run `make dev-image` once and `make 
 
 ## The Same System on 64-bit RISC-V
 
-Everything above describes the PC. The same kernel, shell, filesystem services and programs also run on 64-bit RISC-V, on QEMU's `virt` machine with one to eight CPUs. Nothing under `core/`, `ports/` or `kernel/` is specific to either machine: the RISC-V machine is `adapters/arch/riscv64/` (C and GNU assembler), a device-tree reader (`adapters/devicetree/`) and virtio drivers (`adapters/virtio/`, `adapters/user/drivers/virtio_*`). It has run under QEMU only, and only under emulation (TCG).
+Everything above describes the PC. The same kernel, shell, filesystem services and programs also run on 64-bit RISC-V, on QEMU's `virt` machine with one to eight CPUs. Nothing under `core/`, `ports/` or `kernel/` is specific to either machine: the RISC-V machine is `adapters/arch/riscv_64/` and `adapters/arch/riscv_common/` (C and GNU assembler), a device-tree reader (`adapters/arch/arch_common/`) and virtio drivers (`adapters/virtio/`, `adapters/user/drivers/virtio_*`). It has run under QEMU only, and only under emulation (TCG).
 
 ```bash
-make ARCH=riscv64          # builds into build/riscv64/: kernel.elf, which the firmware loads, and os.img
-make ARCH=riscv64 run      # boots it with the shell on this terminal
+make ARCH=riscv_64          # builds into build/riscv_64/: kernel.elf, which the firmware loads, and os.img
+make ARCH=riscv_64 run      # boots it with the shell on this terminal
 ```
 
 It needs `riscv64-linux-gnu-gcc` with its binutils and `qemu-system-riscv64`, which brings the firmware (OpenSBI); the tests also need `fdtput` from the `dtc` package.
@@ -240,17 +248,17 @@ It needs `riscv64-linux-gnu-gcc` with its binutils and `qemu-system-riscv64`, wh
 | Display | VGA text memory, written by the console task | a virtio GPU: a Ring-3 driver draws 80×25 text cells, which the console task writes, with an 8×16 font, through a queue the kernel keeps |
 | Interrupt controller | PIC and local APICs | PLIC, and the firmware for timer and cross-CPU interrupts |
 
-`make ARCH=riscv64 run` starts the machine with a disk and a serial console only. A keyboard and a display are devices to add (`-device virtio-keyboard-device -device virtio-gpu-device`), as the tests do: `tests/riscv_boot_qemu.py` boots the machine 56 times in about a minute, and the PC's test suites run on it unchanged with `ARCH=riscv64` in the environment, for example `ARCH=riscv64 python3 tests/fs_router_qemu.py --cpus 4 --normal-build`. `TESTING.md` lists them.
+`make ARCH=riscv_64 run` starts the machine with a disk and a serial console only. A keyboard and a display are devices to add (`-device virtio-keyboard-device -device virtio-gpu-device`), as the tests do: `tests/riscv_boot_qemu.py` boots the machine 56 times in about a minute, and the PC's test suites run on it unchanged with `ARCH=riscv_64` in the environment, for example `ARCH=riscv_64 python3 tests/fs_router_qemu.py --cpus 4 --normal-build`. `TESTING.md` lists them.
 
 The display driver's font is Spleen 8x16 by Frederic Cambus, under the BSD 2-Clause licence, whose text is kept with the glyphs in `adapters/user/drivers/font_8x16.h`.
 
 ## And on 64-bit ARM
 
-The system also runs on 64-bit ARM, on QEMU's `virt` machine with one to eight CPUs: the port is `adapters/arch/aarch64/`, and it shares the device-tree code, the virtio disk, keyboard and display drivers and the test suites with the RISC-V machine. Under QEMU only, and only under emulation.
+The system also runs on 64-bit ARM, on QEMU's `virt` machine with one to eight CPUs: the port is `adapters/arch/arm_64/` and `adapters/arch/arm_common/`, and it shares the device-tree code, the virtio disk, keyboard and display drivers and the test suites with the RISC-V machine. Under QEMU only, and only under emulation.
 
 ```bash
-make ARCH=aarch64          # builds into build/aarch64/: kernel.elf, which QEMU loads, and os.img
-make ARCH=aarch64 run      # boots it with the shell on this terminal
+make ARCH=arm_64          # builds into build/arm_64/: kernel.elf, which QEMU loads, and os.img
+make ARCH=arm_64 run      # boots it with the shell on this terminal
 ```
 
 It needs `aarch64-linux-gnu-gcc` with its binutils and `qemu-system-aarch64`. What differs from the RISC-V machine:

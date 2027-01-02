@@ -1,0 +1,43 @@
+"""Mount code with one check taken out, for the mount fuzzer to find within the seconds it is
+given: what it finds shows that its silence means something.
+
+Run it: FUZZ_SECONDS=20 python3 tests/broken_versions.py tests/broken_versions/exofs_mount_fuzz.py"""
+TARGET = "fuzz-exofs-mount"
+BROKEN = [
+    ('core/exofs/exofs.h', 'a file that starts inside a block',
+     'inode->start_sector >= bounds->data_lba_end ||\n        (inode->start_sector - EXOFS_DATA_LBA) % EXOFS_BLOCK_SECTORS != 0)',
+     'inode->start_sector >= bounds->data_lba_end)'),
+    ('core/exofs/exofs.h', 'an empty file with a place',
+     'inode->sector_count == 0 ? inode->start_sector != 0 :',
+     'inode->sector_count == 0 ? 0 :'),
+    ('core/exofs/exofs.h', 'a file whose blocks are not as many as its size needs',
+     '    if (inode->size > room * SECTOR_SIZE ||\n        inode->sector_count != (uint64_t)exofs_blocks_for(inode->size) * EXOFS_BLOCK_SECTORS) return false;',
+     '    if (inode->size > room * SECTOR_SIZE) return false;'),
+    ('core/exofs/exofs.h', 'a map that leads out of the shard',
+     '            if (block < first || block >= end) return false;\n',
+     '            if (block >= EXOFS_BLOCKS) return false;\n'),
+    ('core/exofs/exofs.h', 'a block two files have, or one that comes twice',
+     '            dir->map[block] |= EXOFS_BLOCK_SEEN;\n            block = next;',
+     '            dir->map[block] |= EXOFS_BLOCK_SEEN;\n            block = next & ~EXOFS_BLOCK_SEEN;'),
+    ('core/exofs/exofs.h', 'a file whose last block leads on',
+     '        if (block != EXOFS_BLOCK_LAST) return false;\n',
+     ''),
+    ('core/exofs/exofs.h', "a block that is taken and no file's",
+     '        if (!(dir->map[b] & EXOFS_BLOCK_SEEN) && dir->map[b] != EXOFS_BLOCK_FREE) return false;\n',
+     ''),
+    ('core/exofs/exofs.h', 'two files of one name',
+     "        if (j == len && dir->entries[i].name[j] == '\\0') return NULL;\n",
+     '        (void)j;\n'),
+    ('core/exofs/exofs.h', 'a name that belongs to another shard',
+     ' || name_shard != owner_shard) return false;',
+     ') return false;'),
+    ('core/exofs/exofs.h', 'two files of an older format in one place',
+     '            old->start_lba < start + sectors) return false;',
+     '            old->start_lba < start + sectors) continue;'),
+    ('adapters/user/sdk/exo_fs.h', 'the map is not checked',
+     '        if (!exofs_check_map(dir, first_file, block, end)) return false;\n',
+     '        (void)first_file;\n'),
+    ('adapters/user/sdk/exo_fs.h', 'a disk of an older format that may be written',
+     '    dir->readonly = sb.version != EXOFS_V4_VERSION;',
+     '    dir->readonly = false;'),
+]

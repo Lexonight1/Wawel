@@ -64,6 +64,7 @@ struct task {
     uint64_t        ipc_user_buffer;
     cap_id_t        ipc_reply;
     bool            ipc_copyout;
+    bool            uses_fpu; /* it has the floating-point registers: kept for it while it is on no CPU */
 };
 
 /* User-visible task snapshot returned by SYS_PS */
@@ -81,10 +82,10 @@ void sched_init(uint64_t kernel_space);
 
 /* What a task may consume is what its spawner gave it out of its own: room in the
  * capability table (cap.h) and tasks it may spawn in its turn. The first task has all of
- * both. A task is spawned with the room for what the kernel makes for it (`caps`: its
- * stack, and its image if it has one of its own), taken from its spawner's, and with no
- * task of its own to spawn; sched_give_allowance() adds to that. When a task ends, what
- * it had goes back to its spawner, and its own children end with it.
+ * both. A task is spawned with the room for what the kernel makes for it, its stack,
+ * taken from its spawner's, and with no task of its own to spawn; sched_give_allowance()
+ * adds to that. When a task ends, what it had goes back to its spawner, and its own
+ * children end with it.
  *
  * A task the kernel makes after the first (spawner 0) is the first task's child, with a
  * little room from the first task's. */
@@ -98,12 +99,19 @@ bool       sched_is_child(exo_task_t spawner, exo_task_t task);
 
 /* Is `entry` an address in the built-in user image, where a task of it may start? */
 bool       sched_builtin_entry(uint64_t entry);
-exo_task_t sched_create_elf_task(const char *name, uint64_t entry_vaddr, uint64_t uid, uint64_t gid,
-                                 exo_task_t spawner, uint32_t caps);
+/* A task of a program's own image, as its spawner builds it: made here with a stack and
+ * nothing else in its address space, and room for that stack alone (0 if the spawner may
+ * not, or it cannot be made). It runs no instruction until sched_start_task(), and until
+ * then, and no longer, its spawner puts frames into it (exo_cap_place()), at the address
+ * space sched_unstarted_space() names (0 for a task that is not the spawner's own child,
+ * or has been started). One that is not to be started after all is ended with
+ * sched_drop_task(), which needs no right to end tasks: nothing has run in it. */
+exo_task_t sched_create_empty_task(const char *name, uint64_t uid, uint64_t gid, exo_task_t spawner);
+uint64_t   sched_unstarted_space(exo_task_t spawner, exo_task_t id);
+bool       sched_start_task(exo_task_t spawner, exo_task_t id, uint64_t entry_vaddr);
+bool       sched_drop_task(exo_task_t spawner, exo_task_t id);
 bool       sched_get_identity(exo_task_t id, uint64_t *uid, uint64_t *gid);
 bool       sched_set_identity(exo_task_t id, uint64_t uid, uint64_t gid);
-bool       sched_activate_task(exo_task_t id);
-uint64_t   sched_get_task_space(exo_task_t id);
 
 /* Look up active TCB slot index (0..MAX_TASKS-1) for a live task ID, or -1 */
 int sched_get_task_slot(exo_task_t id);
@@ -117,9 +125,6 @@ bool sched_current_blocked(void);
 uint64_t sched_begin_block_io(exo_task_t id);
 bool sched_cancel_block_io(exo_task_t id, uint64_t generation);
 bool sched_complete_block_io(exo_task_t id, uint64_t generation, int status);
-
-/* Roll back and destroy an unscheduled task if loading/setup fails midway */
-void sched_abort_task(exo_task_t id);
 
 /* SYS_PS, one task at a time: describe the first task at or after *slot that the caller
  * may see (every task if privileged, otherwise its own) and move *slot past it. False
@@ -143,6 +148,12 @@ void     sched_tick_begin(void);
  * those microseconds was ended at once, which is where a turn lent at a tick went
  * (found 2026-12-27: three workers lent turns 3:2:1 counted 2:1:1 on four CPUs). */
 uint64_t sched_reschedule(uint64_t current_frame);
+
+/* The task this CPU runs, whose saved frame is `tf`, has used a floating-point register
+ * for the first time: from now on it has them (ports/outbound/fpu.h). False if it had
+ * them already, if the CPU has none, or if the task has been ended meanwhile. */
+struct trapframe;
+bool     sched_fpu_start(struct trapframe *tf);
 /* Return path of a device interrupt. A handler may have made a task runnable: a CPU
  * that was idle goes and runs it now instead of halting until the next timer tick. A
  * CPU that was running a task carries on with it. */

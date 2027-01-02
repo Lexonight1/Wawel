@@ -13,20 +13,26 @@ FORMATTER = ROOT / "tools/mkfs_exo.py"
 CONFIG = ROOT / "ports/outbound/exo_config.h"
 SECTOR = 512
 BASE = 137
-INODE_SECTORS = 4
-END = BASE + 256
+INODE_SECTORS = {2: 4, 3: 4, 4: 16}
+MAP_SECTORS = {2: 0, 3: 0, 4: 16}
+DATA = 2048  # where the files of EXOFS004 begin
+END = {2: BASE + 256, 3: BASE + 256, 4: DATA + 4096 * 8}
 INODE_FORMAT = "<QQQQQIHH64s16s"
 
 
+def table_sectors(shards, version):
+    """What follows the header in a table copy: a shard's inodes, and its part of the map."""
+    return (INODE_SECTORS[version] + MAP_SECTORS[version]) // shards
+
+
 def data_start(shards, version):
-    """First data LBA: v3 keeps two copies of [header sector + inode sectors] per shard."""
-    per_shard = INODE_SECTORS // shards
-    return BASE + 1 + (shards * 2 * (1 + per_shard) if version == 3 else INODE_SECTORS)
+    """First data LBA. From v3 on, tables are kept twice, each copy behind a header sector."""
+    return {2: BASE + 5, 3: BASE + 1 + shards * 2 * (1 + table_sectors(shards, 3)), 4: DATA}[version]
 
 
-def live_table(data, shard, shards):
-    """The inode sectors of a v3 shard's live table copy, after checking both copies."""
-    per_shard = INODE_SECTORS // shards
+def live_table(data, shard, shards, version):
+    """What a shard's live table copy has behind its header, after checking both copies."""
+    per_shard = table_sectors(shards, version)
     copy_bytes = (1 + per_shard) * SECTOR
     best = None
     for copy in range(2):
@@ -71,12 +77,12 @@ class ShardedFormatterTest(unittest.TestCase):
     def test_default_and_explicit_one_match(self):
         self.assertEqual(self.format().returncode, 0)
         default = self.image.read_bytes()
-        for options in (("--shards", "1"), ("--format", "3")):
+        for options in (("--shards", "1"), ("--format", "4")):
             self.assertEqual(self.format(*options).returncode, 0)
             self.assertEqual(self.image.read_bytes(), default)
-        self.assertEqual(default[:8], b"EXOFS003")
-        self.assertEqual(struct.unpack_from("<I", default, 8)[0], 3)
-        self.assertEqual(struct.unpack_from("<Q", default, 40)[0], data_start(1, 3))
+        self.assertEqual(default[:8], b"EXOFS004")
+        self.assertEqual(struct.unpack_from("<II", default, 8), (4, 4096))
+        self.assertEqual(struct.unpack_from("<Q", default, 40)[0], DATA)
         self.assertEqual(struct.unpack_from("<Q", default, 48)[0], 1)
         header = bytearray(default[:SECTOR])
         checksum = struct.unpack_from("<I", header, 64)[0]
@@ -177,54 +183,87 @@ class ShardedFormatterTest(unittest.TestCase):
                  for i in range(len(self.files))}
         self.assertEqual(names, {os.fsencode(path.name) for path in self.files})
 
-    def check_placement(self, version):
-        result = self.format("--shards", "2", "--format", str(version))
+    def check_placement(self, version, shards=2):
+        result = self.format("--shards", str(shards), "--format", str(version))
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         data = self.image.read_bytes()
-        self.assertEqual(len(data), 256 * SECTOR)
-        self.assertEqual(struct.unpack_from("<Q", data, 48)[0], 3)
-        self.assertEqual(struct.unpack_from("<I", data, 68)[0], 2)
+        end_of_all = END[version]
+        self.assertEqual(len(data), (end_of_all - BASE) * SECTOR)
+        self.assertEqual(struct.unpack_from("<Q", data, 16)[0], end_of_all - BASE)
+        self.assertEqual(struct.unpack_from("<Q", data, 48)[0], 3 if shards > 1 else 1)
+        self.assertEqual(struct.unpack_from("<I", data, 68)[0], shards if shards > 1 else 0)
         header = bytearray(data[:SECTOR])
         checksum = struct.unpack_from("<I", header, 64)[0]
         struct.pack_into("<I", header, 64, 0)
         self.assertEqual(checksum, zlib.crc32(header))
-        first_data = data_start(2, version)
+        first_data = data_start(shards, version)
+        unit = 8 if version == 4 else 1  # a file takes whole blocks
+        inode_bytes = INODE_SECTORS[version] // shards * SECTOR
         self.assertEqual(struct.unpack_from("<Q", data, 40)[0], first_data)
         allocated = set()
         seen = set()
-        for shard in range(2):
-            if version == 3:
-                generation, copy, table = live_table(data, shard, 2)
+        for shard in range(shards):
+            start = first_data + shard * ((end_of_all - first_data) // shards)
+            end = end_of_all if shard == shards - 1 else start + (end_of_all - first_data) // shards
+            if version >= 3:
+                live = live_table(data, shard, shards, version)
+                assert live is not None
+                generation, copy, table = live
                 # A fresh image holds generation 1, which lives in copy 1; copy 0 is unwritten.
                 self.assertEqual((generation, copy), (1, 1))
-                unwritten = (1 + shard * 2 * 3) * SECTOR
-                self.assertEqual(data[unwritten:unwritten + 3 * SECTOR], bytes(3 * SECTOR))
+                copy_sectors = 1 + table_sectors(shards, version)
+                unwritten = (1 + shard * 2 * copy_sectors) * SECTOR
+                self.assertEqual(data[unwritten:unwritten + copy_sectors * SECTOR], bytes(copy_sectors * SECTOR))
             else:
-                table = data[SECTOR + shard * 2 * SECTOR:SECTOR + (shard + 1) * 2 * SECTOR]
-            for slot in range(len(table) // 128):
+                table = data[SECTOR + shard * inode_bytes:SECTOR + (shard + 1) * inode_bytes]
+            # The map as it must be: every file in one piece, and every other block free.
+            blocks = table[inode_bytes:]
+            expected_map = [0x7FFF] * (len(blocks) // 2)
+            for slot in range(inode_bytes // 128):
                 owner, group, size, lba, sectors, used, mode, nlen, name, _ = \
                     struct.unpack_from(INODE_FORMAT, table, slot * 128)
                 if not used:
                     continue
                 name = name[:nlen]
-                self.assertEqual(hash_name(name) % 2, shard)
-                start = first_data + shard * ((END - first_data) // 2)
-                end = END if shard == 1 else first_data + (END - first_data) // 2
+                self.assertEqual(hash_name(name) % shards, shard)
+                seen.add(os.fsdecode(name))
+                if version == 4 and size == 0:
+                    self.assertEqual((lba, sectors), (0, 0))
+                    continue
+                self.assertEqual(sectors, max(1, -(-size // (unit * SECTOR))) * unit)
                 self.assertTrue(start <= lba < lba + sectors <= end)
+                self.assertEqual((lba - first_data) % unit, 0)
                 self.assertFalse(allocated.intersection(range(lba, lba + sectors)))
                 allocated.update(range(lba, lba + sectors))
                 self.assertEqual(data[(lba - BASE) * SECTOR:(lba - BASE) * SECTOR + size],
                                  (self.directory / os.fsdecode(name)).read_bytes())
                 self.assertEqual((owner, group, mode),
                                  (0, 0, 0o644) if name.endswith(b".elf") else (1000, 0, 0o600))
-                seen.add(os.fsdecode(name))
+                if version == 4:
+                    first, last = (lba - DATA) // 8, (lba + sectors - DATA) // 8 - 1
+                    for block in range(first, last + 1):
+                        expected_map[block - (start - DATA) // 8] = 0x7FFE if block == last else block + 1
+            self.assertEqual(list(struct.unpack(f"<{len(blocks) // 2}H", blocks)), expected_map)
         self.assertEqual(seen, {path.name for path in self.files})
+        # Nothing lies where no table and no file is: between the areas is the shell's place.
+        if version == 4:
+            tables_end = (1 + shards * 2 * (1 + table_sectors(shards, 4))) * SECTOR
+            self.assertFalse(any(data[tables_end:(DATA - BASE) * SECTOR]))
 
-    def test_sharded_placement_and_checksum(self):
-        self.check_placement(3)
+    def test_placement_and_checksum(self):
+        for name in range(20):  # some for every shard, one of them of several blocks
+            path = self.directory / f"file{name}.txt"
+            path.write_bytes(os.urandom(5000 * name // 4))
+            self.files.append(path)
+        for shards in (1, 2, 4, 8):
+            with self.subTest(shards=shards):
+                self.check_placement(4, shards)
 
-    def test_legacy_sharded_placement_and_checksum(self):
-        self.check_placement(2)
+    def test_older_placement_and_checksum(self):
+        for version in (2, 3):
+            for shards in (1, 2) if version == 3 else (2,):  # EXOFS002's other checksum has its own test
+                with self.subTest(version=version, shards=shards):
+                    self.check_placement(version, shards)
 
     def test_invalid_or_full_shard_does_not_replace_image(self):
         self.image.write_bytes(b"existing")
@@ -232,9 +271,23 @@ class ShardedFormatterTest(unittest.TestCase):
             self.assertNotEqual(self.format("--shards", count).returncode, 0)
             self.assertEqual(self.image.read_bytes(), b"existing")
         large = self.directory / "large.txt"
-        large.write_bytes(bytes(256 * SECTOR))
-        self.assertNotEqual(self.format("--shards", "2", files=[large]).returncode, 0)
-        self.assertEqual(self.image.read_bytes(), b"existing")
+        for version, bytes_of_all in (("3", 256 * SECTOR), ("4", 4096 * 4096)):
+            large.write_bytes(bytes(bytes_of_all // 2 + 1))
+            self.assertNotEqual(self.format("--shards", "2", "--format", version, files=[large]).returncode, 0)
+            self.assertEqual(self.image.read_bytes(), b"existing")
+        large.write_bytes(bytes(4096 * 4096 // 2))  # a shard's last block is a file's too
+        self.assertEqual(self.format("--shards", "2", files=[large]).returncode, 0)
+
+    def test_how_many_files(self):
+        def files(count):
+            paths = [self.directory / f"n{number}" for number in range(count)]
+            for path in paths:
+                path.write_bytes(b"x")
+            return paths
+        self.assertEqual(self.format(files=files(64)).returncode, 0)
+        self.assertNotEqual(self.format(files=files(65)).returncode, 0)
+        self.assertEqual(self.format("--format", "3", files=files(15)).returncode, 0)
+        self.assertNotEqual(self.format("--format", "3", files=files(16)).returncode, 0)
 
 
 if __name__ == "__main__":

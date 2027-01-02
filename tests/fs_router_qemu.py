@@ -45,6 +45,10 @@ def main():
     parser.add_argument("--exhaust-test", action="store_true",
                         help="a program tries to use up tasks, capabilities and the shell's mailbox")
     parser.add_argument("--time-test", action="store_true")
+    parser.add_argument("--fpu-test", action="store_true",
+                        help="fpu.elf and its copies each keep their own floating-point registers")
+    parser.add_argument("--large-test", action="store_true",
+                        help="large.elf: a large image, a large stack and a large file, twice")
     parser.add_argument("--trace-test", action="store_true")
     parser.add_argument("--console-log-test", action="store_true")
     parser.add_argument("--console-switch-test", action="store_true",
@@ -89,8 +93,8 @@ def main():
     if args.ahci_write_error and (not args.ahci or args.persist_test or args.writable_image or
                                   args.large_block_test or args.boot_only or args.invalid_disk):
         parser.error("--ahci-write-error requires --ahci and a small temporary writable image")
-    if args.ahci_write_error and os.path.getsize(args.image) > 16 * 1024 * 1024:
-        parser.error("--ahci-write-error requires an image no larger than 16 MiB")
+    if args.ahci_write_error and os.path.getsize(args.image) > 32 * 1024 * 1024:
+        parser.error("--ahci-write-error requires an image no larger than 32 MiB")
     if args.ahci_syscall_error_test and (not args.ahci_write_error or not args.block_test):
         parser.error("--ahci-syscall-error-test requires --ahci-write-error and --block-test")
 
@@ -480,6 +484,13 @@ def main():
                 end(task, spawned)
                 run_shell("ls", b"ExoFS Files [via fs_server IPC]")
                 print(f"A program that takes all it can leaves the rest alone ({args.cpus} CPU(s))")
+                return
+            if args.fpu_test:
+                run_program("fpu.elf", b"[FPU TEST] PASS", timeout=120)
+                return
+            if args.large_test:
+                for _ in range(2):
+                    run_program("large.elf", b"[LARGE TEST] PASS", timeout=180)
                 return
             if args.time_test:
                 # time.elf runs three copies of itself on turns it lends them, 3:2:1, and

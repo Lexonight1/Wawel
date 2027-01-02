@@ -160,6 +160,29 @@ int main(void) {
     accept_client(8, &peer);
     assert(waiting_input == &jobs[1]);
 
+    /* Both kinds of write bring their bytes with them; nothing else does, and what is no
+     * operation of a file's is answered at once. */
+    for (uint32_t op = 0; op <= FS_OP_WRITE_END + 1; op++) {
+        bool writes = op == FS_OP_WRITE || op == FS_OP_WRITE_END;
+        reset_test();
+        worker_count = 1;
+        client_frame.op = op;
+        client_frame.reply_cap = 123;
+        client_frame.offset = 4096;
+        client_frame.size = 5;
+        strcpy(client_frame.name, "a");
+        memcpy(client_frame.data, "bytes", 5);
+        accept_client(7, &peer);
+        if ((op >= FS_OP_LS && op <= FS_OP_RM) || op == FS_OP_WRITE_END) {
+            assert(replies == 0 && !waiting_input && channels[0].requests.tail == 1);
+            assert(channels[0].slots[0].op == op && channels[0].slots[0].offset == 4096 &&
+                   channels[0].slots[0].length == 5 && strcmp(channels[0].slots[0].name, "a") == 0);
+            assert((memcmp(buffers[0][0], "bytes", 5) == 0) == writes);
+        } else {
+            assert(replies == 1 && last_status == -1 && channels[0].requests.tail == 0);
+        }
+    }
+
     reset_test();
     invalid_reply = true;
     client_frame.reply_cap = 123;

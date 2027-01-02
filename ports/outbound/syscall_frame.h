@@ -25,7 +25,7 @@ static inline uint64_t arch_syscall_result(const struct trapframe *tf);
 static inline void arch_syscall_return_extra(struct trapframe *tf, unsigned index, uint64_t value);
 
 /* The architecture defines the five functions above, inline: every syscall runs through
- * them. The header is adapters/arch/<arch>/syscall_frame_arch.h, found on the include
+ * them. The header is syscall_frame_arch.h (under adapters/arch), found on the include
  * path; it must leave struct trapframe incomplete. */
 #include "syscall_frame_arch.h"
 

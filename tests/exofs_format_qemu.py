@@ -39,14 +39,16 @@ def build_legacy(source):
     return legacy.ljust(sectors * 512, b"\0")
 
 
-def live_table(image, base):
-    """Inode sectors of the unsharded EXOFS003 image's live table copy."""
+def live_table(filesystem, table_sectors):
+    """What the live table copy of an unsharded filesystem has behind its header: 4 sectors
+    of inodes in EXOFS003; 16 in EXOFS004, and 16 of its block map."""
     best = None
     for copy in range(2):
-        raw = bytearray(image[(base + 1 + copy * 5) * 512:(base + 1 + (copy + 1) * 5) * 512])
+        start = (1 + copy * (1 + table_sectors)) * 512
+        raw = bytearray(filesystem[start:start + (1 + table_sectors) * 512])
         magic, generation, shard, sectors, checksum = struct.unpack_from("<8sQIII", raw)
         struct.pack_into("<I", raw, 24, 0)
-        if ((magic, shard, sectors) == (b"EXOTBL03", 0, 4) and generation and
+        if ((magic, shard, sectors) == (b"EXOTBL03", 0, table_sectors) and generation and
                 checksum == zlib.crc32(raw) and (best is None or generation > best[0])):
             best = (generation, copy, bytes(raw[512:]))
     assert best, "No valid table copy"
@@ -58,7 +60,7 @@ def main():
         filesystem = os.path.join(directory, "fs.img")
         legacy_probe = compile_user_app("legacy_direct", directory)
         images = {}
-        for version in (2, 3):
+        for version in (2, 3, 4):
             subprocess.run([
                 "python3", "tools/mkfs_exo.py", "--format", str(version), filesystem,
                 "ports/outbound/exo_config.h",
@@ -68,14 +70,16 @@ def main():
             ], check=True)
             with open(filesystem, "rb") as source:
                 images[version] = source.read()
-        v2, v3 = images[2], images[3]
-        base = struct.unpack_from("<Q", v3, 24)[0] - 1
-        bad_superblock = bytearray(v3)
+        v2, v4 = images[2], images[4]
+        base = struct.unpack_from("<Q", v4, 24)[0] - 1
+        bad_superblock = bytearray(v4)
         bad_superblock[64] ^= 1
         # A fresh image has one written table copy; damage it and no copy is valid.
-        no_table = bytearray(v3)
-        no_table[(1 + live_table(b"\0" * base * 512 + v3, base)[1] * 5) * 512 + 600] ^= 1
-        cases = (("v3", v3, ["--persist-test", "write"]),
+        no_table = bytearray(v4)
+        no_table[(1 + live_table(v4, 32)[1] * 33) * 512 + 600] ^= 1
+        live_table(images[3], 4)
+        cases = (("v4", v4, ["--persist-test", "write"]),
+                 ("v3", images[3], ["--legacy-readonly", "--writable-image"]),
                  ("v2", v2, ["--legacy-readonly", "--writable-image"]),
                  ("v1", build_legacy(v2), ["--legacy-readonly", "--writable-image"]),
                  ("bad-superblock", bad_superblock, ["--invalid-disk"]),
@@ -90,8 +94,8 @@ def main():
             command = ["python3", "tests/fs_router_qemu.py", "--image", image,
                        "--normal-build", *options, *sys.argv[1:]]
             subprocess.run(command, check=True)
-            if name != "v3":
-                # Only EXOFS003 is writable; older formats and rejected images stay as they were.
+            if name != "v4":
+                # Only EXOFS004 is writable; older formats and rejected images stay as they were.
                 with open(image, "rb") as source:
                     assert source.read() == before, f"{name} filesystem was modified"
                 continue
@@ -101,14 +105,14 @@ def main():
             with open(image, "rb") as source:
                 after = source.read()
             header = bytearray(after[base * 512:(base + 1) * 512])
-            assert header[:8] == b"EXOFS003"
+            assert header[:8] == b"EXOFS004"
             checksum = struct.unpack_from("<I", header, 64)[0]
             struct.pack_into("<I", header, 64, 0)
             assert checksum == zlib.crc32(header)
-            generation, _, table = live_table(after, base)
+            generation, _, table = live_table(after[base * 512:], 32)
             assert generation > 1, "No table generation was committed"
             found = False
-            for i in range(15):
+            for i in range(64):
                 raw = table[i * 128:(i + 1) * 128]
                 inode = struct.unpack("<QQQQQIHH64s16s", raw)
                 if inode[5] == 0:

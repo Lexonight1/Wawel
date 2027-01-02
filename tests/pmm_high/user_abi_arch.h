@@ -3,4 +3,6 @@
 /* Goes with memory_map_arch.h beside it: user addresses end where that RAM begins. */
 #define ARCH_USER_VADDR_MAX 0x80000000ULL
 #define ARCH_ELF_MACHINE    243
+/* ELFCLASS64 */
+#define ARCH_ELF_CLASS      2
 #endif

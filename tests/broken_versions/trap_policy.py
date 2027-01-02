@@ -16,4 +16,10 @@ BROKEN = [
     ('ports/inbound/trap_policy.c', 'a stranded task is looked for at every tick',
      '    if (!sched_any_tick_needed() && !block_irq_busy()) {',
      '    sched_report_stranded();\n    if (!sched_any_tick_needed() && !block_irq_busy()) {'),
+    ('ports/inbound/trap_policy.c', 'a first use of the floating-point registers ends the task',
+     'return sched_fpu_start(tf) ? (uint64_t)(uintptr_t)tf : exo_user_fault(tf, fault);',
+     'sched_fpu_start(tf); return exo_user_fault(tf, fault);'),
+    ('ports/inbound/trap_policy.c', 'an instruction the CPU refuses is tried again for ever',
+     'return sched_fpu_start(tf) ? (uint64_t)(uintptr_t)tf : exo_user_fault(tf, fault);',
+     '(void)fault; sched_fpu_start(tf); return (uint64_t)(uintptr_t)tf;'),
 ]

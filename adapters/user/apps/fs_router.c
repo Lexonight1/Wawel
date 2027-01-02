@@ -107,7 +107,7 @@ static bool attach_drain(struct router_worker *worker, cap_id_t request_cap,
     struct exo_ipc_identity identity;
     cap_id_t cap;
     while ((cap = sys_cap_recv_identity(EXO_INVALID_CAP, &identity)) != EXO_INVALID_CAP) {
-        cap_id_t req = __atomic_load_n(&worker->channel->req_doorbell_cap, __ATOMIC_ACQUIRE);
+        cap_id_t req = exo_shared_cap_read(&worker->channel->req_doorbell_cap);
         if (identity.sender != worker->tid || identity.uid != 0) {
             sys_print("[fs_router.elf] ERROR: Unexpected attachment capability.\n");
             sys_cap_revoke(cap);
@@ -171,7 +171,7 @@ static bool attach_ring(struct router_worker *worker, uint32_t shard) {
     if (!worker->channel_cap || !worker->resp_doorbell_cap ||
         sys_cap_bind(worker->channel_cap, channel_addr, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0)
         goto done;
-    worker->channel = (struct exo_fs_pool_channel *)channel_addr;
+    worker->channel = (struct exo_fs_pool_channel *)(uintptr_t)channel_addr;
     exo_memset(worker->channel, 0, sizeof(*worker->channel));
     shared_ring = sys_cap_dup(worker->channel_cap, sys_getpid(),
                               CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
@@ -327,8 +327,8 @@ static bool submit_shard(struct router_job *job, uint32_t shard) {
         .trusted_principal = job->uid, .trusted_group = job->gid,
     };
     exo_memcpy(desc.name, job->name, sizeof(job->name));
-    if (job->op == FS_OP_WRITE && job->size)
-        exo_memcpy((void *)(worker->buffers + (uint64_t)slot * ARCH_PAGE_SIZE),
+    if (exo_fs_op_writes(job->op) && job->size)
+        exo_memcpy((void *)(uintptr_t)(worker->buffers + (uint64_t)slot * ARCH_PAGE_SIZE),
                    request.data, job->size);
     exo_memcpy(&worker->channel->slots[slot], &desc, sizeof(desc));
     job->submitted_mask |= 1U << shard;
@@ -376,7 +376,7 @@ static void complete_slot(struct router_worker *worker, uint32_t slot) {
     worker->slots[slot].sequence = 0;
     worker->free_slots_mask |= 1U << slot;
     if (!job) return;
-    const uint8_t *data = (const uint8_t *)(worker->buffers + (uint64_t)slot * ARCH_PAGE_SIZE);
+    const uint8_t *data = (const uint8_t *)(uintptr_t)(worker->buffers + (uint64_t)slot * ARCH_PAGE_SIZE);
     if (job->op == FS_OP_LS && desc.status == 0) {
         if (desc.length > FS_MAX_CHUNK - job->listing_size ||
             desc.length % sizeof(struct exo_fs_dir_entry) != 0) {
@@ -476,14 +476,14 @@ static void accept_client(cap_id_t cap, const struct exo_ipc_identity *identity)
         return;
     }
 #endif
-    if (job->op < FS_OP_LS || job->op > FS_OP_RM || job->size > FS_MAX_CHUNK ||
+    if (((job->op < FS_OP_LS || job->op > FS_OP_RM) && job->op != FS_OP_WRITE_END) || job->size > FS_MAX_CHUNK ||
         (job->op != FS_OP_LS && !exofs_route_shard(job->name, worker_count, &job->shard))) {
         finish_job(job, -1, 0, 0, NULL);
         return;
     }
     job->needed_mask = job->op == FS_OP_LS ? (1U << worker_count) - 1U : 1U << job->shard;
     job->remaining_mask = job->needed_mask;
-    waiting_input = job->op == FS_OP_WRITE && job->size ? job : NULL;
+    waiting_input = exo_fs_op_writes(job->op) && job->size ? job : NULL;
     submit_job(job);
 #ifdef EXO_BENCH
     bench_observe_jobs();

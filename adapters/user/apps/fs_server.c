@@ -15,7 +15,16 @@ static cap_id_t pending_direct_cap;
 static cap_id_t pending_direct_reply;
 static exo_task_t pending_direct_peer;
 static struct exo_fs_msg direct_request;
-static struct exofs_directory mounted;
+/* The shard's directory, read from the disk once and kept: nobody else writes the shard's
+ * tables. It is read again after a table that could not be written, since nobody can say
+ * which of the two copies the disk then holds. */
+static struct exofs_directory directory;
+static bool directory_loaded;
+/* A table copy, as it is read and as it is written. */
+static _Alignas(ARCH_PAGE_SIZE) uint8_t table[EXOFS_TABLE_MAX_BYTES];
+/* A block being put together for the one write there is at a time; while there is none,
+ * the sectors of a read that is answered in a message. */
+static _Alignas(ARCH_PAGE_SIZE) uint8_t block_buffer[EXOFS_BLOCK_BYTES];
 static uint32_t my_shard_id;
 static uint32_t my_shard_count = 1;
 #ifdef EXO_FS_CRASH_TEST
@@ -45,20 +54,26 @@ struct fs_async_work {
 static struct block_cq *disk_cq;
 static struct fs_async_work async_work[EXO_FS_POOL_SLOTS];
 _Static_assert(EXO_FS_POOL_SLOTS <= BLOCK_PER_CQ_LIMIT, "worker pipeline exceeds its block quota");
-/* The shard directory every in-flight request was planned from. It is reloaded only
- * while nothing is in flight, and the write commits its new size through it. */
-static struct exofs_directory snapshot;
 static uint64_t router_generation;
 static uint32_t async_count;
-static uint32_t write_index;
-static uint32_t write_lba;
-static bool snapshot_valid;
 static bool async_write_pending;
 static bool deferred_slot_valid;
 static uint32_t deferred_slot;
 #ifdef EXO_FS_ASYNC_PIPELINE_TEST
 static bool pipeline_test_waited;
 #endif
+
+/* The write in progress: what becomes of the file once the new bytes are on the disk.
+ * Until then nothing in the directory says so, but for the entry of a file it makes. */
+static struct {
+    uint32_t file;    /* its entry */
+    bool     created; /* the entry, the directory's last, is new and on no disk yet */
+    uint32_t place;   /* which of the file's blocks is written */
+    uint32_t block;   /* that block from then on; EXOFS_BLOCK_FREE if the file is only cut */
+    uint64_t lba;     /* where block_buffer goes, */
+    uint32_t sectors; /* and how much of it */
+    uint32_t size;    /* the file's from then on */
+} writing;
 
 static void work_from_msg(struct fs_work *work, struct exo_fs_msg *msg) {
     work->op = msg->op;
@@ -135,7 +150,7 @@ static bool attach_router(cap_id_t ring_cap) {
     cap_id_t shared_req = sys_cap_dup(req_doorbell_cap, sys_getpid(),
                                       CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
     if (!req_doorbell_cap || !shared_req) goto failed;
-    __atomic_store_n(&channel->req_doorbell_cap, shared_req, __ATOMIC_RELEASE);
+    exo_shared_cap_name(&channel->req_doorbell_cap, shared_req);
     if (sys_cap_transfer(authorized_router, shared_req, CAP_RIGHT_WRITE) != 0) {
         sys_cap_revoke(shared_req);
         goto failed;
@@ -185,44 +200,29 @@ static bool setup_block_cq(void) {
     return true;
 }
 
-static bool read_superblock(struct exofs_directory *out_sb) {
-    cap_id_t scratch = sys_cap_mint_frame(CAP_RIGHT_ALL);
-    if (scratch == EXO_INVALID_CAP) return false;
-    if (sys_cap_bind(scratch, USER_FS_BUF_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0) {
-        sys_cap_revoke(scratch);
-        return false;
-    }
-
-    bool ok = exofs_load_directory_shard(disk_cap, USER_FS_BUF_VADDR, out_sb, my_shard_id);
-    if (ok && out_sb->shard_count != my_shard_count) ok = false;
-    sys_cap_revoke(scratch);
-    return ok;
+static bool load_directory(void) {
+    if (directory_loaded) return true;
+    directory_loaded = exofs_load_directory_shard(disk_cap, table, &directory, my_shard_id) &&
+                       directory.shard_count == my_shard_count;
+    return directory_loaded;
 }
 
-static int find_entry(const struct exofs_directory *sb, const char *name) {
-    for (uint32_t i = 0; i < sb->file_count; i++)
-        if (exo_streq(sb->entries[i].name, name)) return (int)i;
+static int find_entry(const char *name) {
+    for (uint32_t i = 0; i < directory.file_count; i++)
+        if (exo_streq(directory.entries[i].name, name)) return (int)i;
     return -1;
 }
 
 /* Make the directory durable as the shard's next table generation. The new table goes,
  * in one write, over the copy that is not live; the live one is untouched until that
  * write and its cache flush have finished, so a crash leaves one of the two in force. */
-static bool commit_directory(struct exofs_directory *sb) {
-    if (sb->readonly || sb->file_count > sb->bounds.inode_idx_count) return false;
-    cap_id_t scratch = sys_cap_mint_frame(CAP_RIGHT_ALL);
-    if (scratch == EXO_INVALID_CAP) return false;
-    if (sys_cap_bind(scratch, USER_FS_BUF_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0) {
-        sys_cap_revoke(scratch);
-        return false;
-    }
-
-    uint32_t inode_sectors = (uint32_t)sb->bounds.inode_lba_count;
-    void *copy = (void *)USER_FS_BUF_VADDR;
-    exo_memset(copy, 0, (1 + inode_sectors) * SECTOR_SIZE);
-    struct exofs_inode *inodes = (struct exofs_inode *)((uint8_t *)copy + SECTOR_SIZE);
-    for (uint32_t i = 0; i < sb->file_count; i++) {
-        const struct exofs_entry *entry = &sb->entries[i];
+static bool commit_directory(void) {
+    uint32_t inode_sectors = (uint32_t)directory.bounds.inode_lba_count;
+    uint32_t table_sectors = (uint32_t)directory.bounds.table_sectors;
+    exo_memset(table, 0, (1 + inode_sectors) * SECTOR_SIZE);
+    struct exofs_inode *inodes = (struct exofs_inode *)(void *)(table + SECTOR_SIZE);
+    for (uint32_t i = 0; i < directory.file_count; i++) {
+        const struct exofs_entry *entry = &directory.entries[i];
         struct exofs_inode *inode = &inodes[i];
         inode->owner_principal = entry->owner_principal;
         inode->group_principal = entry->group_principal;
@@ -234,75 +234,86 @@ static bool commit_directory(struct exofs_directory *sb) {
         inode->name_len = (uint16_t)exo_strlen(entry->name);
         exo_memcpy(inode->name, entry->name, inode->name_len);
     }
-    uint64_t generation = sb->generation + 1;
-    exofs_table_seal(copy, generation, sb->shard_id, inode_sectors);
-    bool ok = sys_disk_write(disk_cap,
-                            (uint32_t)sb->bounds.copy_lba[generation % EXOFS_TABLE_COPIES],
-                            (uint8_t)(1 + inode_sectors), copy) == 0;
-    sys_cap_revoke(scratch);
-    if (ok) sb->generation = generation;
-    return ok;
-}
-
-/* A data sector of the shard that no file uses, or 0. Data is never overwritten in
- * place: new bytes go to a free sector and the next table generation points at them,
- * so the live table and the bytes it describes always match. A sector freed by one
- * generation is free for the next, because the generation before it can only be in
- * force again if the commit after it never finished. */
-static uint32_t free_data_sector(const struct exofs_directory *sb) {
-    for (uint64_t lba = sb->bounds.data_lba_start; lba < sb->bounds.data_lba_end; lba++) {
-        bool used = false;
-        for (uint32_t i = 0; i < sb->file_count && !used; i++)
-            used = lba >= sb->entries[i].start_lba &&
-                   lba < (uint64_t)sb->entries[i].start_lba + sb->entries[i].sector_count;
-        if (!used) return (uint32_t)lba;
+    exo_memcpy(table + (1 + inode_sectors) * SECTOR_SIZE,
+               &directory.map[exofs_lba_block(directory.bounds.data_lba_start)],
+               (table_sectors - inode_sectors) * SECTOR_SIZE);
+    uint64_t generation = directory.generation + 1;
+    exofs_table_seal(table, generation, directory.shard_id, table_sectors);
+    if (sys_disk_write(disk_cap, (uint32_t)directory.bounds.copy_lba[generation % EXOFS_TABLE_COPIES],
+                       (uint8_t)(1 + table_sectors), table) != 0) {
+        directory_loaded = false;
+        return false;
     }
-    return 0;
+    directory.generation = generation;
+    return true;
 }
 
-/* Point a one-sector file at the sector its new contents were written to. */
-static void replace_contents(struct exofs_entry *file, uint32_t lba, uint32_t size) {
-    file->start_lba = lba;
-    file->sector_count = 1;
-    file->byte_size = size;
+/* A block of the shard that no file uses, the first from `from` on and then from the
+ * shard's first, so that a file that grows stays in one piece where it can; or
+ * EXOFS_BLOCK_FREE. Data is never overwritten in place: new bytes go to a free block
+ * (or behind the file's end, plan_write()) and
+ * the next table generation points at them, so the live table and the bytes it describes
+ * always match. A block freed by one generation is free for the next, because the
+ * generation before it can only be in force again if the commit after it never finished. */
+static uint32_t free_block(uint32_t from) {
+    uint32_t first = exofs_lba_block(directory.bounds.data_lba_start);
+    uint32_t end = exofs_lba_block(directory.bounds.data_lba_end);
+    for (uint32_t i = first; i < end; i++, from++) {
+        if (from < first || from >= end) from = first;
+        if (directory.map[from] == EXOFS_BLOCK_FREE) return from;
+    }
+    return EXOFS_BLOCK_FREE;
+}
+
+/* Let go of a file's blocks from its `keep`-th on. */
+static void free_blocks(struct exofs_entry *file, uint32_t keep) {
+    if (file->sector_count <= keep * EXOFS_BLOCK_SECTORS) return;
+    uint32_t block = exofs_file_block(&directory, file, keep);
+    if (keep) directory.map[exofs_file_block(&directory, file, keep - 1)] = EXOFS_BLOCK_LAST;
+    else file->start_lba = 0;
+    while (block != EXOFS_BLOCK_LAST) {
+        uint32_t next = directory.map[block];
+        directory.map[block] = EXOFS_BLOCK_FREE;
+        block = next;
+    }
+    file->sector_count = keep * EXOFS_BLOCK_SECTORS;
 }
 
 static void handle_ls(struct fs_work *pkt, uint64_t uid, uint64_t gid) {
-    struct exofs_directory sb;
-    if (!read_superblock(&sb)) {
-        pkt->status = -1;
-        return;
-    }
     /* The buffer is a page of the pool or a message's `data`, and both are aligned for an
      * entry (exo_fs.h asserts the second). */
     struct exo_fs_dir_entry *out = (void *)pkt->data;
     uint32_t count = 0;
-    for (uint32_t i = 0; i < sb.file_count; i++) {
-        if (!exofs_check_access(&sb.entries[i], uid, gid, 4))
+    for (uint32_t i = 0; i < directory.file_count; i++) {
+        const struct exofs_entry *entry = &directory.entries[i];
+        if (!exofs_check_access(entry, uid, gid, 4))
             continue;
-        exo_memcpy(out[count].name, sb.entries[i].name, EXOFS_MAX_NAME);
-        out[count].start_lba = sb.entries[i].start_lba;
-        out[count].byte_size = sb.entries[i].byte_size;
+        exo_memcpy(out[count].name, entry->name, EXOFS_MAX_NAME);
+        out[count].start_lba = entry->start_lba;
+        out[count].byte_size = entry->byte_size;
         count++;
     }
     pkt->size   = count * (uint32_t)sizeof(struct exo_fs_dir_entry);
     pkt->status = 0;
 }
 
-static bool prepare_read(struct fs_work *pkt, const struct exofs_directory *sb,
-                         uint64_t uid, uint64_t gid, uint32_t *lba,
-                         uint32_t *num_secs, uint32_t *sec_off, uint32_t *out_want) {
-    int idx = find_entry(sb, pkt->name);
+/* Where the bytes a read asks for lie. They are fewer than asked for if the file's next
+ * ones lie elsewhere: one request is one piece of the disk. False if there is nothing to
+ * read, with the status that says why. */
+static bool plan_read(struct fs_work *pkt, uint64_t uid, uint64_t gid, uint32_t *lba,
+                      uint32_t *num_secs, uint32_t *sec_off, uint32_t *out_want) {
+    int idx = find_entry(pkt->name);
     if (idx < 0) {
         pkt->status = -1;
         return false;
     }
-    if (!exofs_check_access(&sb->entries[idx], uid, gid, 4)) {
+    const struct exofs_entry *file = &directory.entries[idx];
+    if (!exofs_check_access(file, uid, gid, 4)) {
         pkt->status = FS_ERR_ACCESS;
         return false;
     }
 
-    uint32_t total = sb->entries[idx].byte_size;
+    uint32_t total = file->byte_size;
     pkt->total_size = total;
     if (pkt->offset >= total) {
         pkt->size   = 0;
@@ -314,249 +325,179 @@ static bool prepare_read(struct fs_work *pkt, const struct exofs_directory *sb,
     if (want > FS_MAX_CHUNK) want = FS_MAX_CHUNK;
 
     *sec_off = pkt->offset % SECTOR_SIZE;
-    *num_secs = (*sec_off + want + SECTOR_SIZE - 1) / SECTOR_SIZE;
-    *lba = sb->entries[idx].start_lba + pkt->offset / SECTOR_SIZE;
+    uint32_t sectors = (*sec_off + want + SECTOR_SIZE - 1) / SECTOR_SIZE;
+    *num_secs = exofs_file_run(&directory, file, pkt->offset, sectors, lba);
+    if (*num_secs < sectors) want = *num_secs * SECTOR_SIZE - *sec_off;
     *out_want = want;
     return true;
 }
 
 static void handle_read(struct fs_work *pkt, uint64_t uid, uint64_t gid) {
-    struct exofs_directory sb;
-    if (!read_superblock(&sb)) {
-        pkt->status = -1;
-        return;
-    }
     uint32_t lba, num_secs, sec_off, want;
-    if (!prepare_read(pkt, &sb, uid, gid, &lba, &num_secs, &sec_off, &want)) return;
-
-    if (pkt->pool_buffer) {
-        bool ok = sys_disk_read(disk_cap, lba, (uint8_t)num_secs, pkt->data) == 0;
-        if (ok) {
-            for (uint32_t i = 0; i < want && sec_off; i++)
-                pkt->data[i] = pkt->data[i + sec_off];
-            pkt->size = want;
-            pkt->status = 0;
-        } else {
-            pkt->status = -1;
-        }
+    if (!plan_read(pkt, uid, gid, &lba, &num_secs, &sec_off, &want)) return;
+    /* A message has room for the bytes and not for the whole sectors they are in. */
+    uint8_t *buffer = pkt->pool_buffer ? pkt->data : block_buffer;
+    if (sys_disk_read(disk_cap, lba, (uint8_t)num_secs, buffer) != 0) {
+        pkt->status = -1;
         return;
     }
-
-    cap_id_t scratch[2] = { EXO_INVALID_CAP, EXO_INVALID_CAP };
-    for (int i = 0; i < 2; i++) {
-        scratch[i] = sys_cap_mint_frame(CAP_RIGHT_ALL);
-        if (scratch[i] == EXO_INVALID_CAP ||
-            sys_cap_bind(scratch[i], USER_FS_BUF_VADDR + (uint64_t)i * ARCH_PAGE_SIZE,
-                         CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0) {
-            for (int j = 0; j <= i; j++) {
-                if (scratch[j] != EXO_INVALID_CAP) sys_cap_revoke(scratch[j]);
-            }
-            pkt->status = -1;
-            return;
-        }
-    }
-
-    bool ok = (sys_disk_read(disk_cap, lba, (uint8_t)num_secs, (void *)USER_FS_BUF_VADDR) == 0);
-    if (ok) {
-        exo_memcpy(pkt->data, (const uint8_t *)USER_FS_BUF_VADDR + sec_off, want);
-        pkt->size   = want;
-        pkt->status = 0;
-    } else {
-        pkt->status = -1;
-    }
-
-    sys_cap_revoke(scratch[0]);
-    sys_cap_revoke(scratch[1]);
+    for (uint32_t i = 0; i < want && (sec_off || buffer != pkt->data); i++)
+        pkt->data[i] = buffer[i + sec_off];
+    pkt->size = want;
+    pkt->status = 0;
 }
 
-/* Add an empty file to a loaded directory and commit it. The caller's directory is the
- * one updated, so a write that has to create its file needs no second copy of it: a
- * directory is about a kilobyte and the worker's stack is one page. */
-static void create_file(struct fs_work *pkt, struct exofs_directory *dir, uint64_t uid,
-                        uint64_t gid) {
-    size_t nlen = exo_strlen(pkt->name);
-    if (nlen == 0 || nlen >= EXOFS_MAX_NAME) {
-        pkt->status = -1;
-        return;
-    }
-    if (dir->readonly) {
-        pkt->status = FS_ERR_READONLY;
-        return;
-    }
+/* Put an empty file into the directory in memory. False, with the status that says why,
+ * if it may not be or there is no room for it. */
+static bool add_file(struct fs_work *pkt, uint64_t uid, uint64_t gid) {
     if (uid == EXOFS_NOBODY_PRINCIPAL) {
         pkt->status = FS_ERR_ACCESS;
-        return;
-    }
-    if (find_entry(dir, pkt->name) >= 0 || dir->file_count >= dir->bounds.inode_idx_count) {
-        pkt->status = -1;
-        return;
-    }
-
-    uint32_t lba = free_data_sector(dir);
-    if (!lba) {
-        pkt->status = -1;
-        return;
-    }
-
-    cap_id_t scratch = sys_cap_mint_frame(CAP_RIGHT_ALL);
-    if (scratch == EXO_INVALID_CAP ||
-        sys_cap_bind(scratch, USER_FS_BUF_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0) {
-        if (scratch != EXO_INVALID_CAP) sys_cap_revoke(scratch);
-        pkt->status = -1;
-        return;
-    }
-    bool ok = (sys_disk_write(disk_cap, lba, 1, (const void *)USER_FS_BUF_VADDR) == 0);
-    sys_cap_revoke(scratch);
-    if (!ok) {
-        pkt->status = -1;
-        return;
-    }
-
-    struct exofs_entry *ent = &dir->entries[dir->file_count++];
-    exo_memset(ent, 0, sizeof(*ent));
-    exo_memcpy(ent->name, pkt->name, nlen);
-    ent->start_lba = lba;
-    ent->byte_size = 0;
-    ent->sector_count = 1;
-    ent->owner_principal = uid;
-    ent->group_principal = gid;
-    ent->mode = 0600;
-
-    if (commit_directory(dir)) {
-        pkt->status = 0;
-    } else {
-        dir->file_count--;
-        pkt->status = -1;
-    }
-}
-
-static void handle_touch(struct fs_work *pkt, uint64_t uid, uint64_t gid) {
-    struct exofs_directory sb;
-    if (!read_superblock(&sb)) {
-        pkt->status = -1;
-        return;
-    }
-    create_file(pkt, &sb, uid, gid);
-}
-
-/* What a write to an existing file must pass. */
-static bool check_write(struct fs_work *pkt, const struct exofs_directory *sb, int idx,
-                        uint64_t uid, uint64_t gid) {
-    if (sb->readonly) {
-        pkt->status = FS_ERR_READONLY;
         return false;
     }
-    if (!exofs_check_access(&sb->entries[idx], uid, gid, 2)) {
-        pkt->status = FS_ERR_ACCESS;
-        return false;
-    }
-    if (sb->entries[idx].byte_size > SECTOR_SIZE || pkt->size > SECTOR_SIZE) {
+    struct exofs_entry *file = directory.file_count < directory.bounds.inode_idx_count
+                               ? exofs_new_entry(&directory, pkt->name) : NULL;
+    if (!file) {
         pkt->status = -1;
         return false;
     }
+    file->owner_principal = uid;
+    file->group_principal = gid;
+    file->mode = 0600;
     return true;
 }
 
-/* Reloads the directory and creates the file if it is missing, so it does blocking
- * disk I/O and changes metadata: call it only while nothing is in flight. */
-static bool prepare_write(struct fs_work *pkt, uint64_t uid, uint64_t gid,
-                          struct exofs_directory *sb, int *index) {
-    if (!read_superblock(sb)) {
-        pkt->status = -1;
-        return false;
+static void handle_touch(struct fs_work *pkt, uint64_t uid, uint64_t gid) {
+    if (directory.readonly) pkt->status = FS_ERR_READONLY;
+    else if (add_file(pkt, uid, gid)) pkt->status = commit_directory() ? 0 : -1;
+}
+
+/* A write that came to nothing leaves the directory as it was. */
+static void drop_write(void) {
+    if (writing.created) directory.file_count--;
+}
+
+/* The bytes of a write are on the disk: make them the file's, in one commit. */
+static bool finish_write(void) {
+    struct exofs_entry *file = &directory.entries[writing.file];
+    uint32_t blocks = file->sector_count / EXOFS_BLOCK_SECTORS;
+    if (writing.block != EXOFS_BLOCK_FREE) {
+        uint32_t next = EXOFS_BLOCK_LAST;
+        if (writing.place < blocks) {
+            uint32_t old = exofs_file_block(&directory, file, writing.place);
+            next = directory.map[old];
+            directory.map[old] = EXOFS_BLOCK_FREE;
+        } else {
+            file->sector_count += EXOFS_BLOCK_SECTORS;
+        }
+        directory.map[writing.block] = (uint16_t)next;
+        if (writing.place)
+            directory.map[exofs_file_block(&directory, file, writing.place - 1)] = (uint16_t)writing.block;
+        else
+            file->start_lba = exofs_block_lba(writing.block);
     }
-    if (sb->readonly) {
+    free_blocks(file, exofs_blocks_for(writing.size));
+    file->byte_size = writing.size;
+    return commit_directory();
+}
+
+/* Check a write, make its file if there is none, and put the block it changes together in
+ * block_buffer: what stays of the old one, and the new bytes. False if there is nothing
+ * left to do, with the status that says why. Call it only while no write is in flight. */
+static bool plan_write(struct fs_work *pkt, uint64_t uid, uint64_t gid) {
+    pkt->status = -1;
+    if (directory.readonly) {
         pkt->status = FS_ERR_READONLY;
         return false;
     }
-
-    int idx = find_entry(sb, pkt->name);
-    if (idx < 0) {
-        create_file(pkt, sb, uid, gid);
-        if (pkt->status != 0) return false;
-        pkt->status = -1; /* Created, not yet written. */
-        idx = (int)sb->file_count - 1;
+    int idx = find_entry(pkt->name);
+    if (idx >= 0 && !exofs_check_access(&directory.entries[idx], uid, gid, 2)) {
+        pkt->status = FS_ERR_ACCESS;
+        return false;
     }
-    if (!check_write(pkt, sb, idx, uid, gid)) return false;
-    *index = idx;
+    uint32_t size = idx < 0 ? 0 : directory.entries[idx].byte_size;
+    if (pkt->offset > size) return false; /* it would leave bytes nobody wrote */
+
+    uint32_t within = pkt->offset % EXOFS_BLOCK_BYTES;
+    uint32_t take = pkt->size < EXOFS_BLOCK_BYTES - within ? pkt->size : EXOFS_BLOCK_BYTES - within;
+    bool ends = pkt->op == FS_OP_WRITE_END;
+    writing.size = ends || pkt->offset + take > size ? pkt->offset + take : size;
+    pkt->size = take;
+    pkt->total_size = writing.size;
+    if (!take && idx >= 0 && writing.size == size) {
+        pkt->status = 0;
+        return false;
+    }
+
+    writing.created = idx < 0;
+    if (writing.created) {
+        if (!add_file(pkt, uid, gid)) return false;
+        idx = (int)directory.file_count - 1;
+    }
+    writing.file = (uint32_t)idx;
+    writing.place = pkt->offset / EXOFS_BLOCK_BYTES;
+    writing.block = EXOFS_BLOCK_FREE;
+    writing.sectors = 0;
+    if (!take) return true;
+
+    const struct exofs_entry *file = &directory.entries[idx];
+    uint32_t start = pkt->offset - within;
+    if (within && pkt->offset == size && size % SECTOR_SIZE == 0) {
+        /* The sectors behind the end hold nothing of the file, whatever the table on the
+         * disk says of it, so they are written where they are. Without this a file written
+         * from its beginning to its end, a message at a time, would lie in pieces: most
+         * blocks are written twice, and the second time they would move. */
+        writing.block = exofs_file_block(&directory, file, writing.place);
+        start = pkt->offset;
+        within = 0;
+    } else {
+        writing.block = free_block(writing.place ? exofs_file_block(&directory, file, writing.place - 1) + 1 : 0);
+    }
+    writing.lba = exofs_block_lba(writing.block) + start % EXOFS_BLOCK_BYTES / SECTOR_SIZE;
+    /* What the file has from there to the block's end now, and will have. */
+    uint32_t had = size - start < EXOFS_BLOCK_BYTES ? size - start : EXOFS_BLOCK_BYTES;
+    uint32_t has = writing.size - start < EXOFS_BLOCK_BYTES ? writing.size - start : EXOFS_BLOCK_BYTES;
+    uint32_t keep = has > within + take ? has : within; /* of the old bytes: none behind the new ones, or all */
+    if (writing.block == EXOFS_BLOCK_FREE ||
+        (keep && sys_disk_read(disk_cap, exofs_block_lba(exofs_file_block(&directory, file, writing.place)),
+                               (uint8_t)((had + SECTOR_SIZE - 1) / SECTOR_SIZE), block_buffer) != 0)) {
+        drop_write();
+        return false;
+    }
+    exo_memset(block_buffer + keep, 0, EXOFS_BLOCK_BYTES - keep);
+    exo_memcpy(block_buffer + within, pkt->data, take);
+    writing.sectors = (has + SECTOR_SIZE - 1) / SECTOR_SIZE;
     return true;
 }
 
 static void handle_write(struct fs_work *pkt, uint64_t uid, uint64_t gid) {
-    struct exofs_directory sb;
-    int idx;
-    if (!prepare_write(pkt, uid, gid, &sb, &idx)) return;
-
-    uint32_t lba = free_data_sector(&sb);
-    if (!lba) {
-        pkt->status = -1;
+    if (!plan_write(pkt, uid, gid)) return;
+    if (writing.sectors && sys_disk_write(disk_cap, writing.lba, (uint8_t)writing.sectors, block_buffer) != 0) {
+        drop_write();
         return;
     }
-    if (pkt->pool_buffer) {
-        exo_memset(pkt->data + pkt->size, 0, SECTOR_SIZE - pkt->size);
-        if (sys_disk_write(disk_cap, lba, 1, pkt->data) != 0) {
-            pkt->status = -1;
-            return;
-        }
-        replace_contents(&sb.entries[idx], lba, pkt->size);
-        pkt->status = commit_directory(&sb) ? 0 : -1;
-        return;
-    }
-
-    cap_id_t scratch = sys_cap_mint_frame(CAP_RIGHT_ALL);
-    if (scratch == EXO_INVALID_CAP ||
-        sys_cap_bind(scratch, USER_FS_BUF_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0) {
-        if (scratch != EXO_INVALID_CAP) sys_cap_revoke(scratch);
-        pkt->status = -1;
-        return;
-    }
-
-    exo_memcpy((void *)USER_FS_BUF_VADDR, pkt->data, pkt->size);
-    bool ok = (sys_disk_write(disk_cap, lba, 1, (const void *)USER_FS_BUF_VADDR) == 0);
-    sys_cap_revoke(scratch);
-    if (!ok) {
-        pkt->status = -1;
-        return;
-    }
-
-    replace_contents(&sb.entries[idx], lba, pkt->size);
-    pkt->status = commit_directory(&sb) ? 0 : -1;
+    pkt->status = finish_write() ? 0 : -1;
 }
 
 static void handle_rm(struct fs_work *pkt, uint64_t uid, uint64_t gid) {
-    struct exofs_directory sb;
-    if (!read_superblock(&sb)) {
-        pkt->status = -1;
-        return;
-    }
-    if (sb.readonly) {
+    if (directory.readonly) {
         pkt->status = FS_ERR_READONLY;
         return;
     }
-
-    int found = -1;
-    for (uint32_t i = 0; i < sb.file_count; i++) {
-        if (exo_streq(sb.entries[i].name, pkt->name)) {
-            found = (int)i;
-            break;
-        }
-    }
+    int found = find_entry(pkt->name);
     if (found < 0) {
         pkt->status = -1;
         return;
     }
-    if (!exofs_check_access(&sb.entries[found], uid, gid, 2)) {
+    if (!exofs_check_access(&directory.entries[found], uid, gid, 2)) {
         pkt->status = FS_ERR_ACCESS;
         return;
     }
 
-    for (uint32_t i = (uint32_t)found; i + 1 < sb.file_count; i++) {
-        sb.entries[i] = sb.entries[i + 1];
-    }
-    sb.file_count--;
-    exo_memset(&sb.entries[sb.file_count], 0, sizeof(struct exofs_entry));
-
-    pkt->status = commit_directory(&sb) ? 0 : -1;
+    free_blocks(&directory.entries[found], 0);
+    for (uint32_t i = (uint32_t)found; i + 1 < directory.file_count; i++)
+        directory.entries[i] = directory.entries[i + 1];
+    directory.file_count--;
+    pkt->status = commit_directory() ? 0 : -1;
 }
 
 static bool check_route(struct fs_work *pkt) {
@@ -570,13 +511,16 @@ static bool check_route(struct fs_work *pkt) {
     return true;
 }
 
+/* One request from its beginning to its end, which may block: only while nothing is in flight. */
 static void handle_operation(struct fs_work *pkt, uint64_t uid, uint64_t gid) {
-    if (!check_route(pkt)) return;
+    pkt->status = -1;
+    if (!check_route(pkt) || !load_directory()) return;
     switch (pkt->op) {
     case FS_OP_LS:    handle_ls(pkt, uid, gid);    break;
     case FS_OP_READ:  handle_read(pkt, uid, gid);  break;
     case FS_OP_TOUCH: handle_touch(pkt, uid, gid); break;
-    case FS_OP_WRITE: handle_write(pkt, uid, gid); break;
+    case FS_OP_WRITE:
+    case FS_OP_WRITE_END: handle_write(pkt, uid, gid); break;
     case FS_OP_RM:    handle_rm(pkt, uid, gid);    break;
     default:          pkt->status = -1;  break;
     }
@@ -616,7 +560,7 @@ static bool process_routed_slot(uint32_t slot) {
     struct fs_work work = {
         .op = desc.op, .status = -1, .size = desc.length,
         .offset = (uint32_t)desc.offset, .total_size = desc.total_size,
-        .data = (uint8_t *)(USER_FS_POOL_VADDR + (uint64_t)slot * ARCH_PAGE_SIZE),
+        .data = (uint8_t *)(uintptr_t)(USER_FS_POOL_VADDR + (uint64_t)slot * ARCH_PAGE_SIZE),
         .pool_buffer = true,
     };
     exo_memcpy(work.name, desc.name, sizeof(work.name));
@@ -638,7 +582,7 @@ enum routed_result {
 static bool file_busy(const char *name, bool is_write) {
     for (uint32_t i = 0; i < EXO_FS_POOL_SLOTS; i++) {
         const struct fs_async_work *other = &async_work[i];
-        if (other->active && (is_write || other->work.op == FS_OP_WRITE) &&
+        if (other->active && (is_write || exo_fs_op_writes(other->work.op)) &&
             exo_streq(other->work.name, name)) return true;
     }
     return false;
@@ -648,17 +592,17 @@ static enum routed_result process_async_slot(uint32_t slot) {
     if (slot >= EXO_FS_POOL_SLOTS || async_work[slot].active) return ROUTED_INVALID;
     struct exo_fs_desc desc;
     exo_memcpy(&desc, &router_channel->slots[slot], sizeof(desc));
-    if (desc.op != FS_OP_READ && desc.op != FS_OP_WRITE) {
+    bool is_write = exo_fs_op_writes(desc.op);
+    if (desc.op != FS_OP_READ && !is_write) {
         /* Blocking operations that change or list metadata run alone. */
         if (async_count) return ROUTED_DEFER;
-        snapshot_valid = false;
         return process_routed_slot(slot) ? ROUTED_DONE : ROUTED_INVALID;
     }
 
     struct fs_work work = {
         .op = desc.op, .status = -1, .size = desc.length,
         .offset = (uint32_t)desc.offset, .total_size = desc.total_size,
-        .data = (uint8_t *)(USER_FS_POOL_VADDR + (uint64_t)slot * ARCH_PAGE_SIZE),
+        .data = (uint8_t *)(uintptr_t)(USER_FS_POOL_VADDR + (uint64_t)slot * ARCH_PAGE_SIZE),
         .pool_buffer = true,
     };
     exo_memcpy(work.name, desc.name, sizeof(work.name));
@@ -681,51 +625,32 @@ static enum routed_result process_async_slot(uint32_t slot) {
         return reply_routed_slot(slot, &work) ? ROUTED_DONE : ROUTED_INVALID;
     /* One write per worker, and a file is never read while it is written or written
      * while it is in use. Everything else overlaps. */
-    bool is_write = desc.op == FS_OP_WRITE;
     if ((is_write && async_write_pending) || file_busy(work.name, is_write)) return ROUTED_DEFER;
 
+    if (!directory_loaded && async_count) return ROUTED_DEFER;
+    if (!load_directory()) return reply_routed_slot(slot, &work) ? ROUTED_DONE : ROUTED_INVALID;
+
     uint32_t lba, sectors, sector_offset = 0, wanted = 0;
-    if (desc.op == FS_OP_READ) {
-        if (!snapshot_valid) {
-            if (async_count) return ROUTED_DEFER;
-            if (!read_superblock(&snapshot))
-                return reply_routed_slot(slot, &work) ? ROUTED_DONE : ROUTED_INVALID;
-            snapshot_valid = true;
-        }
-        if (!prepare_read(&work, &snapshot, desc.trusted_principal, desc.trusted_group,
+    uint8_t *buffer = work.data;
+    if (is_write) {
+        bool planned = plan_write(&work, desc.trusted_principal, desc.trusted_group);
+        if (planned && !writing.sectors) work.status = finish_write() ? 0 : -1; /* cut, or made empty */
+        if (!planned || !writing.sectors) return reply_routed_slot(slot, &work) ? ROUTED_DONE : ROUTED_INVALID;
+        lba = writing.lba;
+        sectors = writing.sectors;
+        buffer = block_buffer;
+    } else if (!plan_read(&work, desc.trusted_principal, desc.trusted_group,
                           &lba, &sectors, &sector_offset, &wanted)) {
-            if (!async_count) snapshot_valid = false;
-            return reply_routed_slot(slot, &work) ? ROUTED_DONE : ROUTED_INVALID;
-        }
-    } else {
-        int idx;
-        if (async_count) {
-            /* Reads are in flight: plan from their snapshot. A missing file has to be
-             * created first, which waits until nothing is in flight. */
-            if (!snapshot_valid || (idx = find_entry(&snapshot, work.name)) < 0)
-                return ROUTED_DEFER;
-            if (!check_write(&work, &snapshot, idx, desc.trusted_principal, desc.trusted_group))
-                return reply_routed_slot(slot, &work) ? ROUTED_DONE : ROUTED_INVALID;
-        } else {
-            snapshot_valid = prepare_write(&work, desc.trusted_principal, desc.trusted_group,
-                                           &snapshot, &idx);
-            if (!snapshot_valid)
-                return reply_routed_slot(slot, &work) ? ROUTED_DONE : ROUTED_INVALID;
-        }
-        write_index = (uint32_t)idx;
-        lba = write_lba = free_data_sector(&snapshot);
-        if (!lba) return reply_routed_slot(slot, &work) ? ROUTED_DONE : ROUTED_INVALID;
-        sectors = 1;
-        exo_memset(work.data + work.size, 0, SECTOR_SIZE - work.size);
+        return reply_routed_slot(slot, &work) ? ROUTED_DONE : ROUTED_INVALID;
     }
 
     struct user_block_req request = {
-        .lba = lba, .buf_vaddr = (uint64_t)(uintptr_t)work.data,
+        .lba = lba, .buf_vaddr = (uint64_t)(uintptr_t)buffer,
         .sector_count = sectors, .caller_tag = slot,
-        .flags = desc.op == FS_OP_WRITE ? BLOCK_REQ_WRITE : 0,
+        .flags = is_write ? BLOCK_REQ_WRITE : 0,
     };
     int64_t status = sys_block_submit(disk_cap, &request);
-    if (status != 0 && !async_count) snapshot_valid = false;
+    if (status != 0 && is_write) drop_write();
     if (status == BLOCK_ASYNC_EAGAIN) return ROUTED_DEFER;
     if (status != 0)
         return reply_routed_slot(slot, &work) ? ROUTED_DONE : ROUTED_INVALID;
@@ -738,7 +663,7 @@ static enum routed_result process_async_slot(uint32_t slot) {
 #ifdef EXO_FS_ASYNC_PIPELINE_TEST
     if (async_count == EXO_FS_POOL_SLOTS) sys_print("[FS ASYNC TEST] 28 pending\n");
 #endif
-    if (desc.op == FS_OP_WRITE) async_write_pending = true;
+    if (is_write) async_write_pending = true;
 #ifdef EXO_FS_CRASH_TEST
     routed_crash_test(desc.op, work.name);
 #endif
@@ -756,16 +681,11 @@ static bool drain_block_cq(void) {
         struct fs_async_work *pending = &async_work[entry.caller_tag];
         struct fs_work work = pending->work;
         bool attached = router_channel && pending->router_generation == router_generation;
-        if (work.op == FS_OP_WRITE) {
-            if (entry.status == 0) {
-                /* The new bytes and their cache flush are done: commit the table that
-                 * points at them. */
-                struct exofs_entry *file = &snapshot.entries[write_index];
-                struct exofs_entry old = *file;
-                replace_contents(file, write_lba, work.size);
-                work.status = commit_directory(&snapshot) ? 0 : -1;
-                if (work.status != 0) *file = old;
-            }
+        if (exo_fs_op_writes(work.op)) {
+            /* The new bytes and their cache flush are done: commit the table that points
+             * at them. */
+            if (entry.status == 0) work.status = finish_write() ? 0 : -1;
+            else drop_write();
             async_write_pending = false;
         } else if (entry.status == 0 && attached) {
             for (uint32_t i = 0; i < pending->wanted && pending->sector_offset; i++)
@@ -775,7 +695,6 @@ static bool drain_block_cq(void) {
         }
         pending->active = false;
         async_count--;
-        if (!async_count) snapshot_valid = false;
         if (attached && !reply_routed_slot(entry.caller_tag, &work)) fail_router();
     }
     return result == BLOCK_CQ_EMPTY &&
@@ -846,7 +765,7 @@ static void fs_server_main(void) {
     }
     disk_cap = expected_disk;
 
-    if (!read_superblock(&mounted)) {
+    if (!load_directory()) {
         sys_print("[fs_server.elf] ERROR: Filesystem shard validation failed.\n");
         while (sys_cap_transfer(parent_tid, disk_cap,
                                 CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT) != 0)
@@ -1000,7 +919,6 @@ static void fs_server_main(void) {
         } else {
             struct fs_work work;
             work_from_msg(&work, pkt);
-            snapshot_valid = false;
             handle_operation(&work, identity.uid, identity.gid);
             work_to_msg(pkt, &work);
         }

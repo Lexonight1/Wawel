@@ -18,7 +18,7 @@ typedef struct {
 
 #define EXO_SPINLOCK_INIT { 0 }
 
-/* Architecture adapter hooks (implemented in adapters/arch/<arch>/smp.c) */
+/* Architecture adapter hooks (implemented in adapters/arch) */
 void     arch_smp_init(uint64_t bsp_idle_stack_top);
 uint32_t arch_cpu_id(void);
 uint32_t arch_cpu_count(void);

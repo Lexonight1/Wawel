@@ -60,7 +60,7 @@ static void test_account_from_disk(void) {
     assert(!exo_account_present(&read));
     none = read;
 
-    /* A sector that is not a whole EXOFS003 superblock gives no account, whatever lies
+    /* A sector that is not a whole superblock gives no account, whatever lies
      * where the account would be: a byte changed anywhere, and the older format, which
      * has no such fields and checksums only its first 64 bytes. */
     struct exofs_superblock other = with_account;
@@ -76,12 +76,22 @@ static void test_account_from_disk(void) {
     other = with_account;
     memcpy(other.magic, "EXOFS002", 8);
     other.version = EXOFS_V2_VERSION;
+    other.block_size = SECTOR_SIZE;
+    other.total_sectors = EXOFS_SECTORS;
+    other.inode_count = EXOFS_OLD_MAX_FILES;
     other.data_start_sector = EXOFS_V2_DATA_LBA;
     seal(&other);
     assert(exofs_validate_superblock(&other) && "an older superblock that mounts");
     memset(&read, 0xFF, sizeof(read));
     exo_account_from_superblock(&other, &read);
     assert(all_zero(read.salt, sizeof(read.salt)) && read.iterations == 0 && all_zero(read.verifier, sizeof(read.verifier)));
+
+    memcpy(other.magic, "EXOFS003", 8); /* which has them */
+    other.version = EXOFS_V3_VERSION;
+    other.data_start_sector = EXOFS_V3_DATA_LBA(1);
+    seal(&other);
+    exo_account_from_superblock(&other, &read);
+    assert(memcmp(&read, &account, sizeof(read)) == 0);
 }
 
 static bool checks(const struct exo_account *against, const char *password) {

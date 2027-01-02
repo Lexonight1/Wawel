@@ -13,7 +13,8 @@ enum { CHARS = EXO_CONSOLE_LOG_CHARS };
 
 static void reset(uint64_t position) {
     memset(slots, 0, sizeof(slots));
-    claimed = position;
+    claimed = (uint32_t)position;
+    end_seen = position;
 }
 
 /* The character this test writes at a position: every position's differs from the one
@@ -23,7 +24,8 @@ static char char_at(uint64_t position) {
 }
 
 static void put_through(uint64_t end) {
-    while (claimed < end) exo_console_log_put(char_at(claimed));
+    uint64_t at = end_seen + (uint32_t)(claimed - (uint32_t)end_seen);
+    for (; at < end; at++) exo_console_log_put(char_at(at));
 }
 
 /* Read from `from`, at most `max`; require `count` characters, each its position's, and
@@ -145,6 +147,35 @@ static void test_tags_repeat_after_256_laps(void) {
     expect_read(0, CHARS, CHARS, 258ull * CHARS + 5);
 }
 
+/* A writer counts in 32 bits and the reader in 64. Across the position where the writers'
+ * count begins again, for a reader that looks often and for one that has not looked for
+ * as long as it may. */
+static void test_writers_count_begins_again(void) {
+    const uint64_t round = 1ull << 32;
+    reset(round - 5);
+    put_through(round - 2);
+    expect_read(round - 5, 16, 3, round - 2);
+    put_through(round + 4);
+    expect_read(round - 2, 16, 6, round + 4);
+    expect_read(round + 4, 16, 0, round + 4);
+    uint32_t pending = claim();
+    assert(pending == 4);
+    expect_read(round + 4, 16, 0, round + 4);
+    store(pending, char_at(round + 4));
+    expect_read(UINT64_MAX, 16, 0, round + 5);
+
+    /* A reader far behind is moved up to a position before it. */
+    reset(round - CHARS);
+    put_through(round + 5);
+    expect_read(0, CHARS, CHARS, round + 5);
+
+    /* All but one of 2^32 characters since the last look. */
+    reset(3 * round + 100);
+    end_seen = 2 * round + 101;
+    for (uint64_t at = 3 * round + 90; at < 3 * round + 100; at++) store((uint32_t)at, char_at(at));
+    expect_read(3 * round + 90, 16, 10, 3 * round + 100);
+}
+
 int main(void) {
     test_empty();
     test_reads_what_was_written();
@@ -153,6 +184,7 @@ int main(void) {
     test_stops_at_a_character_not_yet_written();
     test_stops_at_a_character_written_over();
     test_tags_repeat_after_256_laps();
+    test_writers_count_begins_again();
     puts("console log tests passed");
     return 0;
 }

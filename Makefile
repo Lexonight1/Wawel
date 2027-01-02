@@ -6,16 +6,20 @@ BUILD   = build$(if $(filter-out x86_64,$(ARCH)),/$(ARCH))
 MAKEFLAGS += -j4
 .DEFAULT_GOAL := all
 
-# The architecture: its toolchain and code-generation flags, the kernel objects in its
-# directory, its linker script, and how its bootable image is made and run.
+# The architecture: its toolchain and code-generation flags, its kernel objects, its
+# linker script, and how its bootable image is made and run. ARCH_DIRS is where its files
+# are: the machine's own folder, its family's (<family>_common) and, where the machine
+# uses it, arch_common. Each keeps its headers in include/.
 include adapters/arch/$(ARCH)/arch.mk
+ARCH_INC = $(addprefix -I,$(wildcard $(addsuffix /include,$(ARCH_DIRS))))
 
 CFLAGS  = $(ARCH_CFLAGS) -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns \
           -nostdlib -fno-pic -fno-pie -fstack-protector-strong \
-          -Wall -Wextra -Werror=cast-align -Wcast-align=strict -Os -MMD -MP \
-          -Icore -Icore/cap -Icore/elf -Icore/mm -Icore/sched \
+          -Wall -Wextra -Werror=cast-align -Wcast-align=strict \
+          -Werror=int-to-pointer-cast -Werror=pointer-to-int-cast -Os -MMD -MP \
+          -Icore -Icore/cap -Icore/mm -Icore/sched \
           -Iports -Iports/inbound -Iports/outbound \
-          -Iadapters -Iadapters/arch/$(ARCH) \
+          -Iadapters $(ARCH_INC) \
           -Iadapters/user/sdk -Iadapters/user/drivers $(EXTRA_CFLAGS)
 
 # The kernel's objects, in link order. Code that runs once, at boot, goes after the code
@@ -28,14 +32,14 @@ CFLAGS  = $(ARCH_CFLAGS) -ffreestanding -fno-builtin -fno-tree-loop-distribute-p
 # same measure). They are behind the machine's objects now, and the list begins with the
 # hot code; kmain() alone is still in front of it, as the image's first bytes.
 # $(BUILD)/<name>.o comes from <name>.c in one of
-# KERNEL_DIRS, from <name>.S in the architecture's directory, or from adapters/user/drivers
+# KERNEL_DIRS, from <name>.S in one of ARCH_DIRS, or from adapters/user/drivers
 # for the built-in Ring-3 drivers. A name may be used once across all of them: a second
 # file of the same name would replace the first one's object. check-unique-objects, which
 # the kernel link depends on, refuses such a tree.
-KERNEL_DIRS = kernel core/block core/cap core/console core/elf core/mm core/sched core/smp core/trace \
-              ports/inbound adapters/arch/$(ARCH) $(ARCH_KERNEL_DIRS)
+KERNEL_DIRS = kernel core/block core/cap core/console core/mm core/sched core/smp core/trace \
+              ports/inbound $(ARCH_DIRS) $(ARCH_KERNEL_DIRS)
 KERNEL_OBJS = $(addprefix $(BUILD)/,$(addsuffix .o, \
-              cap block elf_loader pmm $(ARCH_TASK_OBJS) \
+              cap block pmm $(ARCH_TASK_OBJS) \
               sched mailbox kernel_lock syscall trap_policy syscall_mem syscall_ipc syscall_notify syscall_sync syscall_io syscall_block_async \
               $(ARCH_MACHINE_OBJS) \
               first_task trace main stack_chk console console_log \
@@ -66,7 +70,7 @@ print-user-toolchain:
 $(BUILD):
 	mkdir -p $(BUILD)
 
-.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-cap-account test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-virtio-task-queue test-riscv-mmu test-riscv-memory-map test-fdt test-elf-loader test-tsc test-acpi test-syscall-frame test-fs-ring test-console-ring test-console-log test-console-text test-console-switch test-ring-races test-fs-router-pool test-fs-server-async test-fs-power-loss test-pbkdf2 test-sign-in test-driver-supervise test-ns test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-sched-family test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-elf-loader fuzz-exofs-mount fuzz-syscall dev-image run-dev
+.PHONY: force_cflags test-pci-cap test-ahci-probe test-ahci-dma test-block test-block-cq test-block-async test-boot-image test-fs-bench test-boot-qemu test-cap-id test-cap-account test-dma-pin test-mmu test-pmm test-memory-map test-entropy test-virtio-blk test-virtio-task-queue test-riscv-mmu test-riscv-memory-map test-fdt test-spawn test-compiler-support test-tsc test-acpi test-syscall-frame test-fs-ring test-console-ring test-console-log test-console-text test-console-switch test-ring-races test-fs-router-pool test-fs-server-async test-fs-server-blocks test-fs-power-loss test-pbkdf2 test-sign-in test-driver-supervise test-ns test-ipc-sender test-notification test-sync-ipc test-sched-io test-sched-slices test-sched-fpu test-x86-fpu test-sched-family test-syscall-io test-syscall-enter test-trap-policy test-exofs-shards test-sharded-img fuzz-spawn fuzz-exofs-mount fuzz-syscall dev-image run-dev
 force_cflags:
 
 # Host tests: Linux programs built from the kernel's own sources.
@@ -76,9 +80,15 @@ force_cflags:
 # make test-<name> SANITIZE=1 builds the same test with AddressSanitizer and
 # UndefinedBehaviorSanitizer, and the first report ends the test.
 HOST_SANITIZE = -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g
-HOST_CC  = $(CC) -std=c11 -Wall -Wextra $(if $(SANITIZE),$(HOST_SANITIZE))
-HOST_INC = -Icore -Icore/cap -Icore/elf -Icore/mm -Icore/sched -Iports -Iports/inbound \
-           -Iports/outbound -Iadapters -Iadapters/arch/$(ARCH) -Iadapters/user/sdk
+# make test-<name> BITS=32 builds it as a program of 32 bits, which is how the shared code
+# is tried in the width of a 32-bit machine: tests/machine_32 has the two headers that
+# stand in for such a machine. The host needs the 32-bit C library, and for SANITIZE=1
+# beside it the 32-bit sanitizer libraries.
+HOST_32  = $(filter 32,$(BITS))
+MACHINE_32 = -Itests/machine_32
+HOST_CC  = $(CC) -std=c11 -Wall -Wextra $(if $(HOST_32),-m32 $(MACHINE_32)) $(if $(SANITIZE),$(HOST_SANITIZE))
+HOST_INC = -Icore -Icore/cap -Icore/mm -Icore/sched -Iports -Iports/inbound \
+           -Iports/outbound -Iadapters $(ARCH_INC) -Iadapters/arch/arch_common/include -Iadapters/user/sdk
 HOST_GC  = -ffunction-sections -fdata-sections -Wl,--gc-sections
 SYNC_STUBS = -Itests/sync_stubs
 # Where tests/memory_map_test.c expects the kernel image to be.
@@ -89,10 +99,10 @@ $(BUILD)/$(1) $(3)
 endef
 
 test-ahci-probe: | $(BUILD)
-	$(call host_test,ahci_probe_test,-include tests/ahci_probe_stubs.h tests/ahci_probe_test.c adapters/arch/$(ARCH)/ahci.c)
+	$(call host_test,ahci_probe_test,-include tests/ahci_probe_stubs.h tests/ahci_probe_test.c adapters/arch/x86_common/ahci.c)
 
 test-pci-cap: | $(BUILD)
-	$(call host_test,pci_cap_test,-DEXO_PCI_UNIT_TEST $(HOST_GC) tests/pci_cap_test.c adapters/arch/$(ARCH)/pci.c)
+	$(call host_test,pci_cap_test,-DEXO_PCI_UNIT_TEST $(HOST_GC) tests/pci_cap_test.c adapters/arch/x86_common/pci.c)
 
 test-block-cq: | $(BUILD)
 	$(call host_test,block_cq_test,tests/block_cq_test.c)
@@ -105,8 +115,8 @@ test-ahci-dma: | $(BUILD)
 	$(call host_test,ahci_irq_test,-fno-pie -no-pie $(HOST_GC) tests/ahci_irq_test.c)
 
 test-block: | $(BUILD)
-	$(call host_test,block_test,tests/block_test.c core/block/block.c adapters/arch/$(ARCH)/boot_volume.c)
-	$(call host_test,block_override_test,-DEXO_ALLOW_UNINSPECTABLE_DISK tests/block_test.c core/block/block.c adapters/arch/$(ARCH)/boot_volume.c)
+	$(call host_test,block_test,tests/block_test.c core/block/block.c adapters/arch/x86_common/boot_volume.c)
+	$(call host_test,block_override_test,-DEXO_ALLOW_UNINSPECTABLE_DISK tests/block_test.c core/block/block.c adapters/arch/x86_common/boot_volume.c)
 
 test-boot-image:
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/boot_image_test.py
@@ -128,7 +138,7 @@ test-dma-pin: | $(BUILD)
 	$(call host_test,dma_pin_range_test,tests/dma_pin_range_test.c core/cap/cap.c)
 
 test-mmu: | $(BUILD)
-	$(call host_test,mmu_highhalf_test,-include tests/mmu_host_stubs.h tests/mmu_highhalf_test.c adapters/arch/$(ARCH)/mmu.c)
+	$(call host_test,mmu_highhalf_test,-include tests/mmu_host_stubs.h tests/mmu_highhalf_test.c adapters/arch/x86_64/mmu.c)
 
 # The frame allocator with the PC's RAM window, then with RAM that starts at 2 GiB.
 test-pmm: | $(BUILD)
@@ -137,7 +147,7 @@ test-pmm: | $(BUILD)
 
 # The PC's memory map as the frame allocator is given it.
 test-memory-map: | $(BUILD)
-	$(call host_test,memory_map_test,$(KERNEL_AT) tests/memory_map_test.c adapters/arch/$(ARCH)/memory_map.c)
+	$(call host_test,memory_map_test,$(KERNEL_AT) tests/memory_map_test.c adapters/arch/x86_common/memory_map.c)
 
 # The kernel's entropy pool and the keyed function in front of it.
 test-entropy: | $(BUILD)
@@ -165,16 +175,16 @@ test-virtio-gpu: | $(BUILD)
 
 # The RISC-V page tables (Sv39), with the register and the TLB flushes replaced.
 test-riscv-mmu: | $(BUILD)
-	$(call host_test,riscv_mmu_test,-Iadapters/arch/riscv64 -include tests/riscv_mmu_host_stubs.h tests/riscv_mmu_test.c)
+	$(call host_test,riscv_mmu_test,-Iadapters/arch/riscv_common/include -include tests/riscv_mmu_host_stubs.h tests/riscv_mmu_test.c)
 
 # The 64-bit ARM page tables, with the register, the TLB flushes and where a frame is
 # reached replaced.
-test-aarch64-mmu: | $(BUILD)
-	$(call host_test,aarch64_mmu_test,-Iadapters/arch/aarch64 -include tests/aarch64_mmu_host_stubs.h tests/aarch64_mmu_test.c)
+test-arm64-mmu: | $(BUILD)
+	$(call host_test,arm64_mmu_test,-Iadapters/arch/arm_64/include -include tests/arm64_mmu_host_stubs.h tests/arm64_mmu_test.c)
 
 # The RISC-V machine's memory map as the frame allocator is given it, from a device tree.
 test-riscv-memory-map: | $(BUILD)
-	$(call host_test,riscv_memory_map_test,-Iadapters/arch/riscv64 $(KERNEL_AT) tests/riscv_memory_map_test.c adapters/devicetree/tree_memory_map.c)
+	$(call host_test,riscv_memory_map_test,-Iadapters/arch/riscv_common/include $(KERNEL_AT) tests/riscv_memory_map_test.c adapters/arch/arch_common/tree_memory_map.c)
 
 # What a device-tree machine makes of its virtio transports: the kernel's disks and the
 # devices for tasks, against a model of the transports.
@@ -185,8 +195,14 @@ test-tree-devices: | $(BUILD)
 test-fdt: | $(BUILD)
 	$(call host_test,fdt_test,tests/fdt_test.c)
 
-test-elf-loader: | $(BUILD)
-	$(call host_test,elf_loader_test,tests/elf_loader_test.c)
+# The program loader with the PC's programs, and with those of a machine of 32 bits.
+test-spawn: | $(BUILD)
+	$(call host_test,spawn_test,tests/spawn_test.c)
+	$(call host_test,spawn_32_test,$(MACHINE_32) tests/spawn_test.c)
+
+# 64-bit arithmetic as a CPU of 32 bits does it, against this host's.
+test-compiler-support: | $(BUILD)
+	$(call host_test,compiler_support_test,-O1 tests/compiler_support_test.c)
 
 test-fs-ring: | $(BUILD)
 	$(call host_test,fs_ring_test,tests/fs_ring_test.c)
@@ -199,6 +215,7 @@ test-console-ring: | $(BUILD)
 # or read with too weak an ordering. Built with clang, whose sanitizer runtime is the
 # one installed here.
 test-ring-races: | $(BUILD)
+	$(if $(HOST_32),$(error ThreadSanitizer has no programs of 32 bits: run test-ring-races without BITS=32))
 	clang -std=c11 -Wall -Wextra -g -O1 -fsanitize=thread -pthread tests/ring_race_test.c core/console/console_log.c $(HOST_INC) -o $(BUILD)/ring_race_test
 	$(BUILD)/ring_race_test
 
@@ -206,6 +223,14 @@ test-fs-server-async: | $(BUILD)
 	mkdir -p $(BUILD)/fs_server_async && printf alpha > $(BUILD)/fs_server_async/a.txt && printf bravo > $(BUILD)/fs_server_async/b.txt
 	python3 tools/mkfs_exo.py $(BUILD)/fs_server_async/fs.img ports/outbound/exo_config.h adapters/user/readme.txt $(BUILD)/fs_server_async/a.txt $(BUILD)/fs_server_async/b.txt > /dev/null
 	$(call host_test,fs_server_async_test,tests/fs_server_async_test.c,$(BUILD)/fs_server_async/fs.img)
+
+# A worker of one shard of eight, which is small enough to be filled, and one on a disk of
+# the format before, which is only read.
+test-fs-server-blocks: | $(BUILD)
+	mkdir -p $(BUILD)/fs_server_blocks && head -c 9000 adapters/user/apps/fs_server.c > $(BUILD)/fs_server_blocks/long.txt
+	python3 tools/mkfs_exo.py --shards 8 $(BUILD)/fs_server_blocks/fs.img ports/outbound/exo_config.h adapters/user/readme.txt > /dev/null
+	python3 tools/mkfs_exo.py --format 3 $(BUILD)/fs_server_blocks/old.img ports/outbound/exo_config.h adapters/user/readme.txt $(BUILD)/fs_server_blocks/long.txt > /dev/null
+	$(call host_test,fs_server_blocks_test,tests/fs_server_blocks_test.c,$(BUILD)/fs_server_blocks/fs.img $(BUILD)/fs_server_blocks/old.img $(BUILD)/fs_server_blocks/long.txt)
 
 test-fs-power-loss: | $(BUILD)
 	mkdir -p $(BUILD)/fs_power_loss && for f in a b d e f g; do printf "file $$f" > $(BUILD)/fs_power_loss/$$f.txt; done
@@ -216,7 +241,7 @@ test-tsc: | $(BUILD)
 	$(call host_test,tsc_test,tests/tsc_test.c)
 
 test-acpi: | $(BUILD)
-	$(call host_test,acpi_test,tests/acpi_test.c adapters/arch/x86_64/acpi.c)
+	$(call host_test,acpi_test,tests/acpi_test.c adapters/arch/x86_common/acpi.c)
 
 test-syscall-frame: | $(BUILD)
 	$(call host_test,syscall_frame_test,tests/syscall_frame_test.c)
@@ -267,6 +292,14 @@ test-console-switch: | $(BUILD)
 test-sched-slices: | $(BUILD)
 	$(call host_test,sched_slices_test,$(HOST_GC) tests/sched_slices_test.c core/cap/cap.c)
 
+test-sched-fpu: | $(BUILD)
+	$(call host_test,sched_fpu_test,$(HOST_GC) tests/sched_fpu_test.c core/cap/cap.c)
+
+# The PC's floating-point registers themselves, this host's: the switch is stubbed.
+test-x86-fpu: | $(BUILD)
+	$(if $(HOST_32),$(error test-x86-fpu tests the code of the 64-bit PC: run it without BITS=32))
+	$(call host_test,x86_fpu_test,-mgeneral-regs-only -include tests/x86_fpu_host_stubs.h tests/x86_fpu_test.c)
+
 test-sched-family: | $(BUILD)
 	$(call host_test,sched_family_test,$(HOST_GC) tests/sched_family_test.c core/cap/cap.c)
 
@@ -302,9 +335,10 @@ $(BUILD)/fuzz/$(1)/fuzz -max_total_time=$(FUZZ_SECONDS) -artifact_prefix=$(BUILD
 endef
 
 # Any bytes as a program to spawn: a minimal image and the built programs as seeds, and
-# a dictionary of the address map's boundaries.
-fuzz-elf-loader: $(USER_ELFS) $(BUILD)/shell.elf
-	$(call fuzz,elf_loader,$(BUILD)/fuzz/elf_loader/dictionary,-dict=$(BUILD)/fuzz/elf_loader/dictionary,$(USER_ELFS) $(BUILD)/shell.elf)
+# a dictionary of the address map's boundaries. With BITS=32 the images are those of a
+# machine of 32 bits, and the minimal one is the only seed.
+fuzz-spawn: $(USER_ELFS) $(BUILD)/shell.elf
+	$(call fuzz,spawn,$(BUILD)/fuzz/spawn/dictionary,-dict=$(BUILD)/fuzz/spawn/dictionary,$(if $(HOST_32),,$(USER_ELFS) $(BUILD)/shell.elf),$(if $(HOST_32),$(MACHINE_32)))
 
 # Any bytes as the metadata sectors of a filesystem to mount: one seed per format and
 # shard count.
@@ -328,6 +362,7 @@ $(SHELL_OBJS) $(USER_OBJS): adapters/user/sdk/exo_util.h ports/outbound/exo_conf
 
 # --- Kernel objects ---
 vpath %.c $(KERNEL_DIRS)
+vpath %.S $(ARCH_DIRS)
 # The canary code cannot itself be guarded by the canary.
 CFLAGS_stack_chk = -fno-stack-protector
 
@@ -338,7 +373,7 @@ $(BUILD)/%.o: adapters/user/drivers/%.c | $(BUILD)
 	$(CC) $(DRIVER_CFLAGS) -c $< -o $@
 
 # --- Kernel Binary ---
-KERNEL_SOURCES = $(wildcard $(addsuffix /*.c,$(KERNEL_DIRS)) adapters/arch/$(ARCH)/*.S \
+KERNEL_SOURCES = $(wildcard $(addsuffix /*.c,$(KERNEL_DIRS)) $(addsuffix /*.S,$(ARCH_DIRS)) \
                  adapters/user/drivers/*.c)
 DUPLICATE_OBJECTS = $(strip $(foreach name,$(sort $(basename $(notdir $(KERNEL_SOURCES)))), \
                     $(if $(word 2,$(filter %/$(name).c %/$(name).S,$(KERNEL_SOURCES))),$(name))))
@@ -377,7 +412,7 @@ check-driver-symbols: $(DRIVER_OBJS)
 	@python3 tools/check_driver_symbols.py $(NM) $(DRIVER_OBJS)
 
 # Every kernel source file is compiled with the one include path above, the
-# architecture's directory and the user programs' among it, so the compiler accepts a
+# architecture's folders and the user programs' among it, so the compiler accepts a
 # file of core/ that includes a machine header. tools/check_dependencies.py reads the
 # #include lines of core/, ports/ and kernel/, finds each file as the compiler would with
 # these directories, and refuses a build in which an inner layer reaches outward.
@@ -385,10 +420,10 @@ check-driver-symbols: $(DRIVER_OBJS)
 check-dependencies:
 	@python3 tools/check_dependencies.py $(patsubst -I%,%,$(filter -I%,$(CFLAGS)))
 
-# Order-only: the checks run on every build without forcing a relink. The two makefiles
+# Order-only: the checks run on every build without forcing a relink. The makefiles
 # are prerequisites because the order of the objects is theirs: the same objects in
 # another order are another kernel, and nothing else would say so.
-$(BUILD)/kernel.elf: $(KERNEL_OBJS) $(ASM_OBJS) $(ARCH_LINKER_SCRIPT) Makefile adapters/arch/$(ARCH)/arch.mk | check-unique-objects check-driver-symbols check-cast-align check-dependencies
+$(BUILD)/kernel.elf: $(KERNEL_OBJS) $(ASM_OBJS) $(ARCH_LINKER_SCRIPT) $(filter Makefile %.mk,$(MAKEFILE_LIST)) | check-unique-objects check-driver-symbols check-cast-align check-dependencies
 	$(LD) -z noexecstack -T $(ARCH_LINKER_SCRIPT) $(KERNEL_OBJS) $(ASM_OBJS) -o $@
 
 $(BUILD)/kernel.bin: $(BUILD)/kernel.elf Makefile
@@ -412,15 +447,15 @@ $(BUILD)/user_compiler_support.o: kernel/compiler_support.c $(BUILD)/.cflags | $
 $(BUILD)/shell.elf: $(SHELL_OBJS) $(ARCH_USER_LIBS) adapters/user/user.ld
 	$(LD) -s --gc-sections -z noexecstack -T adapters/user/user.ld $(SHELL_OBJS) $(ARCH_USER_LIBS) -o $@
 	@sz=$$(wc -c < $@); \
-	if [ "$$sz" -gt 32768 ]; then \
-		echo "ERROR: $@ ($$sz bytes) exceeds 32768-byte limit!"; \
+	if [ "$$sz" -gt 327680 ]; then \
+		echo "ERROR: $@ ($$sz bytes) exceeds the 327680 bytes of its place on the disk!"; \
 		rm -f $@ $(BUILD)/shell_disk.bin; \
 		exit 1; \
 	fi
 
 $(BUILD)/shell_disk.bin: $(BUILD)/shell.elf
 	cp $< $@
-	truncate -s 32768 $@
+	truncate -s 327680 $@
 
 $(BUILD)/user_%.o: adapters/user/apps/%.c | $(BUILD)
 	$(CC) $(SHELL_CFLAGS) -c $< -o $@

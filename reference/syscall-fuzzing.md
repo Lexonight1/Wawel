@@ -44,7 +44,7 @@ way (the filesystem target makes an input's checksums right before mounting it).
 * Fuzzers that run a kernel as a library on the host (the Linux Kernel Library with a
   fuzzer, and others). Known of, not looked up.
 
-## What holds in this kernel (read 2026-12-29)
+## What holds in this kernel (read 2026-12-29; the ELF loader has left the kernel since)
 
 * **The whole syscall layer compiles for the host as one unit**: the capability table,
   the scheduler, the ELF loader, the console log, the block layer's shared code, the

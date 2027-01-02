@@ -30,7 +30,7 @@ Read on 2026-12-27:
 
 * Every disk backend flushes the drive's cache after a write, before the write is
   reported done, whether the task blocked on it or submitted it: interrupt-driven AHCI
-  (`adapters/arch/x86_64/ahci_dma.c`, the `flushing` state), polled AHCI (the `0xEA`
+  (`adapters/arch/x86_common/ahci_dma.c`, the `flushing` state), polled AHCI (the `0xEA`
   after a write in the same file), IDE (`0xE7` in `ata_pio.c`), virtio (a flush request
   after the data, `adapters/virtio/virtio_blk.c`).
 * The asynchronous submit takes up to 8 sectors inside one page, lets a task write only

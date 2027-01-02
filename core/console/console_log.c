@@ -14,18 +14,22 @@
  * needs a CPU to be held between its add and its store, with interrupts off, while the
  * others write four megabytes of text. */
 static uint16_t slots[EXO_CONSOLE_LOG_CHARS];
-/* How many characters have been given a position. */
-static uint64_t claimed;
+/* How many characters have been given a position: the low half of the number, which is
+ * all a writer needs, since a slot and its tag are the same for positions 2^32 apart. A
+ * CPU with registers of 32 bits has no instruction that adds to more at once. */
+static uint32_t claimed;
+/* The whole number as the reader last saw it. */
+static uint64_t end_seen;
 
-static uint16_t lap_tag(uint64_t position) {
+static uint16_t lap_tag(uint32_t position) {
     return (uint16_t)((position / EXO_CONSOLE_LOG_CHARS + 1) & 0xFF);
 }
 
-static uint64_t claim(void) {
+static uint32_t claim(void) {
     return __atomic_fetch_add(&claimed, 1, __ATOMIC_RELAXED);
 }
 
-static void store(uint64_t position, char c) {
+static void store(uint32_t position, char c) {
     uint16_t slot = (uint16_t)(lap_tag(position) << 8 | (uint8_t)c);
     __atomic_store_n(&slots[position % EXO_CONSOLE_LOG_CHARS], slot, __ATOMIC_RELEASE);
 }
@@ -35,14 +39,15 @@ void exo_console_log_put(char c) {
 }
 
 size_t exo_console_log_read(uint64_t *offset, char *out, size_t max) {
-    uint64_t end = __atomic_load_n(&claimed, __ATOMIC_ACQUIRE);
+    end_seen += __atomic_load_n(&claimed, __ATOMIC_ACQUIRE) - (uint32_t)end_seen;
+    uint64_t end = end_seen;
     uint64_t at = *offset < end ? *offset : end;
     if (end - at > EXO_CONSOLE_LOG_CHARS) at = end - EXO_CONSOLE_LOG_CHARS;
 
     size_t count = 0;
     while (count < max && at < end) {
         uint16_t slot = __atomic_load_n(&slots[at % EXO_CONSOLE_LOG_CHARS], __ATOMIC_ACQUIRE);
-        if (slot >> 8 != lap_tag(at)) break;
+        if (slot >> 8 != lap_tag((uint32_t)at)) break;
         out[count++] = (char)slot;
         at++;
     }

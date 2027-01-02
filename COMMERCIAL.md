@@ -29,8 +29,8 @@ If you are unsure which side a use is on, ask.
 ## How to ask
 
 Write to the copyright holder through <https://github.com/Lexonight1> with a short
-description of the intended use and the machine it is for (`x86_64`, `riscv64` or
-`aarch64`).
+description of the intended use and the machine it is for (`x86_64`, `riscv_64` or
+`arm_64`).
 
 Wawel is a research system: it runs under QEMU on those three machines and is not in
 production use. The [README](README.md) says what works today.

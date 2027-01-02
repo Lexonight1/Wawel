@@ -2,6 +2,7 @@
 #include <stdint.h>
 
 #include "../core/sched/sched.c"
+#include "no_fpu.h"
 #include "test_frame_arch.h"
 
 static uint64_t current_space;

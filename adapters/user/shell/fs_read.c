@@ -45,105 +45,95 @@ exo_task_t exofs_get_server(void) {
 
 /* Read the directory straight from the disk, which the shell can do only while it still
  * holds the disk capability. The result lives in one static copy that the next call
- * overwrites: a directory is about a kilobyte, the stack is one page, and the boot path
- * nests these calls. NULL if it cannot be read. */
+ * overwrites: a directory is larger than the stack. NULL if it cannot be read. */
 static const struct exofs_directory *exofs_read_dir_local(void) {
     static struct exofs_directory directory;
-    if (disk_cap_handle == EXO_INVALID_CAP) return NULL;
-
-    cap_id_t scratch = shell_scratch_map(USER_SCRATCH_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
-    if (scratch == EXO_INVALID_CAP) return NULL;
-
-    bool ok = exofs_load_directory(disk_cap_handle, USER_SCRATCH_VADDR, &directory);
-    shell_scratch_unmap(scratch);
-    return ok ? &directory : NULL;
+    static _Alignas(ARCH_PAGE_SIZE) uint8_t table[EXOFS_TABLE_MAX_BYTES];
+    return disk_cap_handle != EXO_INVALID_CAP && exofs_load_directory(disk_cap_handle, table, &directory)
+           ? &directory : NULL;
 }
 
-static bool exofs_find_local(const struct exofs_directory *sb, const char *name, struct exofs_entry *out) {
-    for (uint32_t i = 0; i < sb->file_count; i++) {
-        if (streq(sb->entries[i].name, name)) {
-            *out = sb->entries[i];
+static const struct exofs_entry *exofs_find_local(const struct exofs_directory *sb, const char *name) {
+    for (uint32_t i = 0; i < sb->file_count; i++)
+        if (streq(sb->entries[i].name, name)) return &sb->entries[i];
+    return NULL;
+}
+
+/* A file read straight from the disk, a page at a time: a page of a file is a block of it,
+ * and lies in one piece in every format. */
+struct local_file {
+    const struct exofs_directory *directory;
+    const struct exofs_entry     *entry;
+    struct exo_sectors            page;
+    uint32_t                      number; /* of the page that `page` is */
+};
+
+static bool local_file_read(void *from, uint32_t offset, void *to, uint32_t length) {
+    struct local_file *file = from;
+    for (uint32_t done = 0; done < length;) {
+        uint32_t at = offset + done, number = at / ARCH_PAGE_SIZE, within = at % ARCH_PAGE_SIZE;
+        if (at >= file->entry->byte_size) return false;
+        if (!file->page.count || file->number != number) {
+            uint32_t left = (file->entry->byte_size - (at - within) + SECTOR_SIZE - 1) / SECTOR_SIZE;
+            uint32_t wanted = left < EXOFS_BLOCK_SECTORS ? left : EXOFS_BLOCK_SECTORS;
+            file->page.held = 0;
+            file->page.count = exofs_file_run(file->directory, file->entry, at - within, wanted, &file->page.lba);
+            file->number = number;
+        }
+        uint32_t take = length - done < ARCH_PAGE_SIZE - within ? length - done : ARCH_PAGE_SIZE - within;
+        if (!exo_sectors_read(&file->page, within, (uint8_t *)to + done, take)) return false;
+        done += take;
+    }
+    return true;
+}
+
+/* A file the shell is reading: through the filesystem service, or, while the shell is
+ * starting that service and holds the disk, straight from its sectors. */
+struct open_file {
+    struct exo_file   served;
+    struct local_file local;
+    struct exo_image  image;
+    cap_id_t          page;
+};
+
+static void close_file(struct open_file *file) {
+    shell_scratch_unmap(file->page);
+}
+
+static bool open_file(const char *filename, struct open_file *file) {
+    file->page = shell_scratch_map(FILE_PAGE_ADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
+    if (file->page == EXO_INVALID_CAP) return false;
+
+    exo_task_t fs_tid = fs_bootstrapping ? 0 : exofs_get_server();
+    if (fs_tid != 0) {
+        file->served = (struct exo_file){.fs = fs_tid, .scratch = USER_SCRATCH_VADDR, .name = filename,
+                                         .page = (uint8_t *)FILE_PAGE_ADDR};
+        if (exo_file_open(&file->served)) {
+            file->image = exo_file_image(&file->served);
+            return true;
+        }
+    } else {
+        const struct exofs_directory *directory = exofs_read_dir_local();
+        const struct exofs_entry *entry = directory ? exofs_find_local(directory, filename) : NULL;
+        if (entry) {
+            file->local = (struct local_file){.directory = directory, .entry = entry,
+                                              .page = {.disk = disk_cap_handle, .page = (uint8_t *)FILE_PAGE_ADDR}};
+            file->image = (struct exo_image){.read = local_file_read, .from = &file->local,
+                                             .size = entry->byte_size};
             return true;
         }
     }
+    close_file(file);
     return false;
-}
-
-bool map_exofs_buf(cap_id_t *caps) {
-    for (int i = 0; i < EXOFS_BUF_PAGES; i++) {
-        caps[i] = shell_scratch_map(EXOFS_BUF_ADDR + (uint64_t)i * ARCH_PAGE_SIZE,
-                                    CAP_RIGHT_READ | CAP_RIGHT_WRITE);
-        if (caps[i] == EXO_INVALID_CAP) {
-            for (int j = 0; j < i; j++) {
-                shell_scratch_unmap(caps[j]);
-            }
-            return false;
-        }
-    }
-    return true;
-}
-
-void unmap_exofs_buf(cap_id_t *caps) {
-    for (int i = 0; i < EXOFS_BUF_PAGES; i++) {
-        shell_scratch_unmap(caps[i]);
-    }
-}
-
-static bool exofs_fetch_file(const char *filename, uint32_t *out_size) {
-    exo_task_t fs_tid = fs_bootstrapping ? 0 : exofs_get_server();
-    if (fs_tid != 0) {
-        uint8_t *dst = (uint8_t *)EXOFS_BUF_ADDR;
-        uint32_t offset = 0;
-        uint32_t total = 0;
-
-        for (;;) {
-            uint32_t got = 0;
-            uint32_t file_total = 0;
-            uint32_t rem = (EXOFS_BUF_PAGES * ARCH_PAGE_SIZE) - offset;
-            if (exo_fs_rpc(fs_tid, USER_SCRATCH_VADDR, FS_OP_READ, filename,
-                           offset, 0, NULL, dst + offset, rem, &got, &file_total) != 0) {
-                return false;
-            }
-            total = file_total;
-            if (total > EXOFS_BUF_PAGES * ARCH_PAGE_SIZE) {
-                return false;
-            }
-            if (offset >= total) {
-                break;
-            }
-            if (got == 0) {
-                return false;
-            }
-            offset += got;
-        }
-        *out_size = total;
-        return true;
-    }
-
-    const struct exofs_directory *sb = exofs_read_dir_local();
-    struct exofs_entry ent;
-    if (!sb || !exofs_find_local(sb, filename, &ent)) {
-        return false;
-    }
-    if (ent.byte_size > EXOFS_BUF_PAGES * ARCH_PAGE_SIZE) {
-        return false;
-    }
-    uint32_t sectors = (ent.byte_size + SECTOR_SIZE - 1) / SECTOR_SIZE;
-    if (sectors == 0) sectors = 1;
-    if (sys_disk_read(disk_cap_handle, ent.start_lba, (uint8_t)sectors, (void *)EXOFS_BUF_ADDR) != 0) {
-        return false;
-    }
-    *out_size = ent.byte_size;
-    return true;
 }
 
 void cmd_ls(void) {
     exo_task_t fs_tid = exofs_get_server();
     if (fs_tid != 0) {
-        struct exo_fs_dir_entry entries[EXOFS_MAX_FILES];
+        static struct exo_fs_dir_entry entries[EXOFS_MAX_FILES]; /* not for a stack of a page */
         uint32_t bytes = 0;
-            if (exo_fs_rpc(fs_tid, USER_SCRATCH_VADDR, FS_OP_LS, NULL,
-                0, 0, NULL, entries, sizeof(entries), &bytes, NULL) != 0) {
+        if (exo_fs_rpc(fs_tid, USER_SCRATCH_VADDR, FS_OP_LS, NULL,
+                       0, 0, NULL, entries, sizeof(entries), &bytes, NULL) != 0) {
             shell_puts("ERROR: IPC ls request to fs_server failed.\n");
             return;
         }
@@ -189,28 +179,32 @@ void cmd_cat(const char *filename) {
         return;
     }
 
-    cap_id_t caps[EXOFS_BUF_PAGES];
-    if (!map_exofs_buf(caps)) {
-        shell_puts("ERROR: Failed to map file buffer!\n");
-        return;
-    }
-
-    uint32_t size = 0;
-    if (exofs_fetch_file(filename, &size)) {
-        const char *buf = (const char *)EXOFS_BUF_ADDR;
-        for (uint32_t i = 0; i < size; i++) {
-            char ch[2] = { buf[i], '\0' };
-            shell_puts(ch);
-        }
-        if (size > 0 && buf[size - 1] != '\n') {
-            shell_puts("\n");
-        }
-    } else {
+    struct open_file file;
+    if (!open_file(filename, &file)) {
         shell_puts("File not found or unreadable: ");
         shell_puts(filename);
         shell_puts("\n");
+        return;
     }
-    unmap_exofs_buf(caps);
+    char text[129];
+    char last = '\n';
+    for (uint32_t at = 0; at < file.image.size;) {
+        uint32_t take = file.image.size - at < sizeof(text) - 1 ? file.image.size - at : sizeof(text) - 1;
+        if (!file.image.read(file.image.from, at, text, take)) {
+            shell_puts("\nERROR: The rest of the file cannot be read.");
+            last = '\0';
+            break;
+        }
+        /* One character at a time: a file may hold a zero, which ends a string. */
+        for (uint32_t i = 0; i < take; i++) {
+            char character[2] = { text[i], '\0' };
+            shell_puts(character);
+        }
+        last = text[take - 1];
+        at += take;
+    }
+    if (last != '\n') shell_puts("\n");
+    close_file(&file);
 }
 
 static int shell_check_task_alive(exo_task_t tid) {
@@ -237,15 +231,8 @@ static void spawn_from_exofs(const char *filename, bool wait_briefly) {
         return;
     }
 
-    cap_id_t caps[EXOFS_BUF_PAGES];
-    if (!map_exofs_buf(caps)) {
-        shell_puts("ERROR: Failed to map ELF buffer!\n");
-        return;
-    }
-
     bool is_ns_server = streq(filename, "ns.elf");
     if (is_ns_server && ns_tid_handle != 0 && shell_check_task_alive(ns_tid_handle) == 1) {
-        unmap_exofs_buf(caps);
         shell_puts("ERROR: Name Service is already running (TID=");
         shell_print_uint(ns_tid_handle);
         shell_puts(").\n");
@@ -256,17 +243,14 @@ static void spawn_from_exofs(const char *filename, bool wait_briefly) {
     bool is_fs_router = streq(filename, "fs_router.elf");
     if (is_fs_router) {
         if (router_stopped) {
-            unmap_exofs_buf(caps);
             shell_puts("WARNING: Using fs_server directly; reboot before retrying the router.\n");
             return;
         }
         if (fs_router_tid_handle != 0 && shell_check_task_alive(fs_router_tid_handle) == 1) {
-            unmap_exofs_buf(caps);
             shell_puts("ERROR: Filesystem router is already running.\n");
             return;
         }
         if (ns_tid_handle == 0 || fs_tid_handle == 0) {
-            unmap_exofs_buf(caps);
             shell_puts("ERROR: Start Name Service and fs_server before fs_router.\n");
             return;
         }
@@ -274,12 +258,10 @@ static void spawn_from_exofs(const char *filename, bool wait_briefly) {
     if (is_fs_server) {
         shell_reclaim_pending_disk();
         if (ns_tid_handle == 0) {
-            unmap_exofs_buf(caps);
             shell_puts("ERROR: Start Name Service first ('bg ns.elf') before 'bg fs_server.elf'.\n");
             return;
         }
         if (disk_cap_handle == EXO_INVALID_CAP) {
-            unmap_exofs_buf(caps);
             shell_puts(pending_disk_cap != EXO_INVALID_CAP
                 ? "ERROR: CAP_DISK transfer still pending with slow fs_server.\n"
                 : "ERROR: Shell no longer holds CAP_DISK (fs_server already running).\n");
@@ -287,24 +269,22 @@ static void spawn_from_exofs(const char *filename, bool wait_briefly) {
         }
     }
 
-    uint32_t size = 0;
-    if (!exofs_fetch_file(filename, &size) || size == 0) {
-        unmap_exofs_buf(caps);
+    struct open_file file;
+    if (!open_file(filename, &file)) {
         shell_puts("Program not found: ");
         shell_puts(filename);
         shell_puts("\n");
         return;
     }
-
-    exo_task_t tid = sys_spawn_elf((const void *)EXOFS_BUF_ADDR, size, filename);
+    exo_task_t tid = exo_spawn(&file.image, SPAWN_WINDOW_ADDR, filename, EXO_OWN_IDENTITY, 0);
+    close_file(&file);
     if (tid == 0) {
-        unmap_exofs_buf(caps);
-        shell_puts("ERROR: Invalid ELF64 executable!\n");
+        shell_puts("ERROR: Not a program this machine runs, or no room for it!\n");
         return;
     }
-    /* The policy, all of it. What a task may hold and spawn, by what it is: the servers
-     * what they were measured to need, a program the same as any other. Then one time
-     * slice each, and so an equal turn. */
+    /* The policy, all of it. What a task may hold and spawn beyond its image, by what it
+     * is: the servers what they were measured to need, a program the same as any other.
+     * Then one time slice each, and so an equal turn. */
     uint32_t workers = fs_shard_count ? fs_shard_count : 1;
     uint32_t room = is_ns_server ? EXO_NS_CAPS :
                     is_fs_server ? EXO_FS_WORKER_CAPS :
@@ -319,12 +299,10 @@ static void spawn_from_exofs(const char *filename, bool wait_briefly) {
                       own_tasks / 2 < EXO_PROGRAM_TASKS ? own_tasks / 2 : EXO_PROGRAM_TASKS;
     if (sys_allowance_give(tid, room, spawns) != 0) {
         abort_spawned_child(tid, "ERROR: No room left for the program");
-        unmap_exofs_buf(caps);
         return;
     }
     if (!exo_give_time(time_pool_handle, tid)) {
         abort_spawned_child(tid, "ERROR: No time slice left for the program");
-        unmap_exofs_buf(caps);
         return;
     }
 
@@ -337,7 +315,6 @@ static void spawn_from_exofs(const char *filename, bool wait_briefly) {
                 if (exo_fs_rpc(worker, USER_SCRATCH_VADDR, FS_OP_AUTHORIZE_ROUTER, NULL,
                                tid, 0, NULL, NULL, 0, NULL, NULL) != 0) {
                     abort_spawned_child(tid, "ERROR: Failed to authorize filesystem router");
-                    unmap_exofs_buf(caps);
                     return;
                 }
             }
@@ -352,7 +329,6 @@ static void spawn_from_exofs(const char *filename, bool wait_briefly) {
                                     CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT);
             if (disk_copy == EXO_INVALID_CAP) {
                 abort_spawned_child(tid, "ERROR: Failed to duplicate disk capability");
-                unmap_exofs_buf(caps);
                 return;
             }
             worker_disk = disk_copy;
@@ -361,7 +337,6 @@ static void spawn_from_exofs(const char *filename, bool wait_briefly) {
         if (boot_cap == EXO_INVALID_CAP) {
             if (disk_copy != EXO_INVALID_CAP) sys_cap_revoke(disk_copy);
             abort_spawned_child(tid, "ERROR: Failed to allocate bootstrap frame");
-            unmap_exofs_buf(caps);
             return;
         }
         uint64_t *boot_info = (uint64_t *)USER_SCRATCH_VADDR;
@@ -384,7 +359,6 @@ static void spawn_from_exofs(const char *filename, bool wait_briefly) {
             } else {
                 abort_spawned_child(tid, "ERROR: Failed to deliver bootstrap frame");
             }
-            unmap_exofs_buf(caps);
             return;
         }
 
@@ -394,7 +368,6 @@ static void spawn_from_exofs(const char *filename, bool wait_briefly) {
                                  CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT) != 0) {
                 if (disk_copy != EXO_INVALID_CAP) sys_cap_revoke(disk_copy);
                 abort_spawned_child(tid, "ERROR: Failed to delegate CAP_DISK to fs_server.elf");
-                unmap_exofs_buf(caps);
                 return;
             }
             if (!fs_bootstrapping) {
@@ -415,10 +388,8 @@ static void spawn_from_exofs(const char *filename, bool wait_briefly) {
                     ? exo_ns_lookup(ns_tid_handle, USER_SCRATCH_VADDR, worker_name)
                     : exofs_get_server();
                 if (found == tid) {
-                    struct exo_fs_dir_entry probe[EXOFS_MAX_FILES];
-                    uint32_t probe_bytes = 0;
                     if (exo_fs_rpc(tid, USER_SCRATCH_VADDR, FS_OP_LS, NULL,
-                                   0, 0, NULL, probe, sizeof(probe), &probe_bytes, NULL) == 0) {
+                                   0, 0, NULL, NULL, 0, NULL, NULL) == 0) {
                         ready            = true;
                         pending_disk_cap = EXO_INVALID_CAP;
                         break;
@@ -441,7 +412,6 @@ static void spawn_from_exofs(const char *filename, bool wait_briefly) {
                 } else {
                     shell_puts("WARNING: fs_server.elf not ready yet (CAP_DISK tracked for late return).\n");
                 }
-                unmap_exofs_buf(caps);
                 return;
             }
             shell_puts("Delegated CAP_DISK to fs_server.elf (shell now isolated from raw disk)\n");
@@ -451,10 +421,8 @@ static void spawn_from_exofs(const char *filename, bool wait_briefly) {
             uint64_t deadline = exo_deadline_ms(SERVICE_READY_TIMEOUT_MS);
             while (!exo_deadline_passed(deadline)) {
                 if (exo_ns_lookup(ns_tid_handle, USER_SCRATCH_VADDR, "exofs-router") == tid) {
-                    struct exo_fs_dir_entry probe[EXOFS_MAX_FILES];
-                    uint32_t probe_bytes = 0;
                     if (exo_fs_rpc(tid, USER_SCRATCH_VADDR, FS_OP_LS, NULL,
-                                   0, 0, NULL, probe, sizeof(probe), &probe_bytes, NULL) == 0) {
+                                   0, 0, NULL, NULL, 0, NULL, NULL) == 0) {
                         ready = true;
                         break;
                     }
@@ -471,7 +439,6 @@ static void spawn_from_exofs(const char *filename, bool wait_briefly) {
                     abort_spawned_child(tid, "ERROR: Filesystem router failed to start");
                 }
                 shell_puts("WARNING: Using fs_server directly; reboot before retrying the router.\n");
-                unmap_exofs_buf(caps);
                 return;
             }
             fs_router_tid_handle = tid;
@@ -486,7 +453,6 @@ static void spawn_from_exofs(const char *filename, bool wait_briefly) {
     if (wait_briefly) {
         for (int i = 0; i < 20; i++) sys_yield();
     }
-    unmap_exofs_buf(caps);
 }
 
 

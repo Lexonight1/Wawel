@@ -9,7 +9,7 @@ Please do not open a public issue for a security hole. Report it privately:
 (The same form is under the repository's **Security** tab, "Report a vulnerability".)
 Only the maintainer sees the report.
 
-Say what you found, on which machine (`x86_64`, `riscv64` or `aarch64`), and how to
+Say what you found, on which machine (`x86_64`, `riscv_64` or `arm_64`), and how to
 reproduce it: a test program, the commands, and what the console printed. A report that
 can be reproduced under QEMU is the most useful kind.
 

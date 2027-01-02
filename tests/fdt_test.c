@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../adapters/devicetree/fdt.c"
+#include "../adapters/arch/arch_common/fdt.c"
 #include "fdt_builder.h"
 
 /* The shape of the tree QEMU's RISC-V virt machine hands over, cut down. */

@@ -157,8 +157,7 @@ static int submit(exo_task_t caller, uint64_t space, cap_id_t disk, uint64_t add
         (input.flags & ~BLOCK_REQ_WRITE) || !input.sector_count || input.sector_count > 8 ||
         input.sector_count * SECTOR_SIZE > PAGE_SIZE - (input.buf_vaddr & (PAGE_SIZE - 1)))
         return BLOCK_ASYNC_EINVAL;
-    if (write && (input.lba < EXOFS_BASE_LBA || input.lba >= EXOFS_END_LBA ||
-                  input.sector_count > EXOFS_END_LBA - input.lba)) return BLOCK_ASYNC_EINVAL;
+    if (write && !block_write_allowed(input.lba, input.sector_count)) return BLOCK_ASYNC_EINVAL;
     if (!write && (input.lba >= (1ULL << 28) ||
                    input.sector_count > (1ULL << 28) - input.lba)) return BLOCK_ASYNC_EINVAL;
 

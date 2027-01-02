@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../ports/inbound/syscall_io.c"
@@ -65,52 +66,10 @@ uint64_t pmm_alloc_frame(void) {
     staging_allocated = true;
     return (uint64_t)(uintptr_t)staging;
 }
-/* Two frames for the kernel's copy of an ELF image being spawned. */
-static _Alignas(4096) uint8_t image[2 * 4096];
-static unsigned image_frames, image_freed, loads;
-static bool image_available;
-
 void pmm_free_frame(uint64_t phys) {
-    uintptr_t offset = (uintptr_t)phys - (uintptr_t)image;
-    if (offset < sizeof(image)) {
-        assert(offset % 4096 == 0 && offset / 4096 < image_frames);
-        image_freed++;
-        return;
-    }
     assert(staging_allocated && phys == (uint64_t)(uintptr_t)staging);
     staging_allocated = false;
     freed++;
-}
-uint64_t pmm_alloc_contiguous(size_t count) {
-    assert(count == 2);
-    if (!image_available) return 0;
-    image_frames = (unsigned)count;
-    return (uint64_t)(uintptr_t)image;
-}
-
-/* The loader as the other half of the race: while it runs, another task rewrites the
- * buffer the image came from. The loader must be reading a copy that does not change. */
-static uint8_t user_elf[5000];
-exo_task_t exo_spawn_elf(const uint8_t *elf_data, size_t elf_size, const char *name,
-                         uint64_t uid, uint64_t gid, exo_task_t spawner) {
-    assert(elf_data == image && elf_size == sizeof(user_elf) && uid == 1000 && gid == 2000);
-    assert(spawner == task.id);   /* the task that asked is the one that pays for it */
-    assert(strcmp(name, "prog.elf") == 0);
-    for (size_t i = 0; i < elf_size; i++) assert(elf_data[i] == (uint8_t)(i * 7));
-    memset(user_elf, 0xFF, sizeof(user_elf));
-    for (size_t i = 0; i < elf_size; i++) assert(elf_data[i] == (uint8_t)(i * 7));
-    loads++;
-    return 9;
-}
-
-static void test_spawn_loads_a_kernel_copy(void) {
-    for (size_t i = 0; i < sizeof(user_elf); i++) user_elf[i] = (uint8_t)(i * 7);
-    image_available = false; /* no memory for the copy: nothing is loaded */
-    assert(spawn_from_user(task.id, (uintptr_t)user_elf, sizeof(user_elf), "prog.elf", 1000, 2000) == 0 &&
-           loads == 0);
-    image_available = true;
-    assert(spawn_from_user(task.id, (uintptr_t)user_elf, sizeof(user_elf), "prog.elf", 1000, 2000) == 9);
-    assert(loads == 1 && image_freed == 2);
 }
 
 /* What the console was given, for the SYS_PRINT and SYS_WRITE tests. A task's text goes
@@ -346,6 +305,130 @@ static void reset(void) {
     memset(user_buffer, 0, sizeof(user_buffer));
 }
 
+/* The scheduler's and the capability table's part in putting a task together: what the
+ * syscall layer asked of them. Task 9 is the caller's and not started; no other is. */
+enum { NEW_TASK = 9, NEW_SPACE = 0x9000, IMAGE_FRAME = 21 };
+static struct { unsigned count; char name[TASK_NAME_SIZE]; uint64_t uid, gid; } made;
+static struct { unsigned count; uint64_t vaddr; uint16_t rights; } placed;
+static struct { unsigned count; uint64_t entry; } begun;
+static unsigned given_up;
+static bool place_fails;
+exo_task_t sched_create_empty_task(const char *name, uint64_t uid, uint64_t gid, exo_task_t spawner) {
+    assert(spawner == task.id);   /* the task that asked is the one that pays for it */
+    made.count++;
+    memcpy(made.name, name, TASK_NAME_SIZE);
+    made.uid = uid, made.gid = gid;
+    return NEW_TASK;
+}
+uint64_t sched_unstarted_space(exo_task_t spawner, exo_task_t id) {
+    return spawner == task.id && id == NEW_TASK ? NEW_SPACE : 0;
+}
+bool sched_start_task(exo_task_t spawner, exo_task_t id, uint64_t entry) {
+    if (!sched_unstarted_space(spawner, id)) return false;
+    begun.count++;
+    begun.entry = entry;
+    return true;
+}
+bool sched_drop_task(exo_task_t spawner, exo_task_t id) {
+    if (!sched_unstarted_space(spawner, id)) return false;
+    given_up++;
+    return true;
+}
+bool exo_cap_place(exo_task_t caller, cap_id_t id, exo_task_t child, uint64_t child_space,
+                   uint64_t vaddr, uint16_t rights) {
+    assert(caller == task.id && id == IMAGE_FRAME && child == NEW_TASK && child_space == NEW_SPACE);
+    if (place_fails) return false;
+    placed.count++;
+    placed.vaddr = vaddr, placed.rights = rights;
+    return true;
+}
+
+/* What the dispatcher's other calls need. None of them is made through it here. */
+exo_spinlock_t exo_kernel_lock_word;
+void arch_cpu_pause(void) { abort(); }
+uint64_t arch_clock_us(void) { abort(); }
+uint64_t exo_get_random64(void) { abort(); }
+uint64_t pmm_free_frames(void) { abort(); }
+bool block_irq_enabled(void) { abort(); }
+int block_sync_io(uint64_t lba, uint32_t count, uint64_t phys, bool write) {
+    (void)lba; (void)count; (void)phys; (void)write; abort();
+}
+int64_t exo_user_string_length(uint64_t space, uint64_t vaddr, size_t max) {
+    (void)space; (void)vaddr; (void)max; abort();
+}
+bool exo_cap_next_info(exo_task_t caller, bool all, size_t *slot, struct exo_cap_info *out) {
+    (void)caller; (void)all; (void)slot; (void)out; abort();
+}
+bool sched_next_task_info(exo_task_t caller, bool all, int *slot, struct exo_task_info *out) {
+    (void)caller; (void)all; (void)slot; (void)out; abort();
+}
+bool sched_give_allowance(exo_task_t spawner, exo_task_t child, uint32_t caps, uint32_t count) {
+    (void)spawner; (void)child; (void)caps; (void)count; abort();
+}
+bool sched_kill_task(exo_task_t killer, exo_task_t target) { (void)killer; (void)target; abort(); }
+bool sched_set_identity(exo_task_t id, uint64_t uid, uint64_t gid) { (void)id; (void)uid; (void)gid; abort(); }
+
+/* A syscall as the caller makes it. */
+static uint64_t syscall_of(uint64_t number, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+    struct trapframe tf = test_syscall_frame(number, a, b, c, d);
+    assert(exo_dispatch_io_syscall(task.id, 1, number, &tf));
+    return test_syscall_result(&tf);
+}
+
+static void test_putting_a_task_together(void) {
+    const uint64_t name = (uintptr_t)"prog.elf", no = UINT64_MAX;
+    valid_buffer = true;
+
+    /* Its own identity for who asks for that, and any for root alone. */
+    task_uid = 1000;
+    assert(syscall_of(SYS_TASK_CREATE, name, 8, EXO_OWN_IDENTITY, 55) == NEW_TASK);
+    assert(made.count == 1 && made.uid == 1000 && made.gid == 0 && strcmp(made.name, "prog.elf") == 0);
+    assert(syscall_of(SYS_TASK_CREATE, name, 8, 0, 0) == 0);
+    assert(syscall_of(SYS_TASK_CREATE, name, 8, 1000, 0) == 0);   /* said aloud, even its own */
+    assert(made.count == 1);
+    task_uid = 0;
+    assert(syscall_of(SYS_TASK_CREATE, name, 8, 1000, 2000) == NEW_TASK);
+    assert(made.count == 2 && made.uid == 1000 && made.gid == 2000);
+    assert(syscall_of(SYS_TASK_CREATE, 0, 0, EXO_OWN_IDENTITY, 0) == NEW_TASK);
+    assert(made.uid == 0 && strcmp(made.name, TASK_NAME_DEFAULT) == 0);
+    /* A name that cannot be read, or a caller that is nobody: nothing is made. */
+    valid_buffer = false;
+    assert(syscall_of(SYS_TASK_CREATE, name, 8, EXO_OWN_IDENTITY, 0) == 0);
+    valid_buffer = true;
+    identity_known = false;
+    assert(syscall_of(SYS_TASK_CREATE, name, 8, EXO_OWN_IDENTITY, 0) == 0);
+    identity_known = true;
+    assert(made.count == 3);
+
+    /* A page, at a page's address where a program may be, with rights there are. */
+    const uint16_t code = CAP_RIGHT_READ | CAP_RIGHT_EXEC;
+    assert(syscall_of(SYS_TASK_MAP, NEW_TASK, IMAGE_FRAME, USER_CODE_BASE, code) == 0);
+    assert(placed.count == 1 && placed.vaddr == USER_CODE_BASE && placed.rights == code);
+    assert(syscall_of(SYS_TASK_MAP, NEW_TASK, IMAGE_FRAME, ARCH_USER_VADDR_MAX - PAGE_SIZE, code) == 0);
+    assert(placed.count == 2);
+    assert(syscall_of(SYS_TASK_MAP, NEW_TASK, IMAGE_FRAME, ARCH_USER_VADDR_MAX, code) == no);
+    assert(syscall_of(SYS_TASK_MAP, NEW_TASK, IMAGE_FRAME, USER_CODE_BASE - PAGE_SIZE, code) == no);
+    assert(syscall_of(SYS_TASK_MAP, NEW_TASK, IMAGE_FRAME, 0, code) == no);
+    assert(syscall_of(SYS_TASK_MAP, NEW_TASK, IMAGE_FRAME, USER_CODE_BASE + 8, code) == no);
+    assert(syscall_of(SYS_TASK_MAP, NEW_TASK, IMAGE_FRAME, USER_CODE_BASE, CAP_RIGHT_ALL + 1) == no);
+    assert(syscall_of(SYS_TASK_MAP, NEW_TASK, IMAGE_FRAME, USER_CODE_BASE, 0x10000 | code) == no);
+    assert(syscall_of(SYS_TASK_MAP, 8, IMAGE_FRAME, USER_CODE_BASE, code) == no);       /* not its own */
+    assert(syscall_of(SYS_TASK_MAP, task.id, IMAGE_FRAME, USER_CODE_BASE, code) == no); /* itself */
+    place_fails = true;
+    assert(syscall_of(SYS_TASK_MAP, NEW_TASK, IMAGE_FRAME, USER_CODE_BASE, code) == no);
+    place_fails = false;
+    assert(placed.count == 2);
+
+    /* Started where a program may be, and given up, by who made it. */
+    assert(syscall_of(SYS_TASK_START, NEW_TASK, USER_CODE_BASE - 1, 0, 0) == no);
+    assert(syscall_of(SYS_TASK_START, NEW_TASK, ARCH_USER_VADDR_MAX, 0, 0) == no);
+    assert(syscall_of(SYS_TASK_START, 8, USER_CODE_BASE, 0, 0) == no && begun.count == 0);
+    assert(syscall_of(SYS_TASK_START, NEW_TASK, USER_CODE_BASE + 16, 0, 0) == 0);
+    assert(begun.count == 1 && begun.entry == USER_CODE_BASE + 16);
+    assert(syscall_of(SYS_TASK_DROP, 8, 0, 0, 0) == no && given_up == 0);
+    assert(syscall_of(SYS_TASK_DROP, NEW_TASK, 0, 0, 0) == 0 && given_up == 1);
+}
+
 /* The name of a spawned task: the caller's, bounded, read once, made printable. */
 static void test_spawn_name(void) {
     char name[TASK_NAME_SIZE];
@@ -550,7 +633,8 @@ int main(void) {
     test_irq_doorbell();
     test_machine_handed_to_init();
     test_spawn_name();
-    test_spawn_loads_a_kernel_copy();
+    reset();
+    test_putting_a_task_together();
     test_print_user();
     reset();
     pin_ok = true;

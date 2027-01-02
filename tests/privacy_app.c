@@ -1,6 +1,5 @@
 #include "self_image.h"
 
-#define PRIVACY_BUFFER SELF_IMAGE_VADDR
 #define WAIT_LIMIT 40000
 
 static bool load_self(exo_task_t ns, uint32_t *size) {
@@ -48,7 +47,10 @@ static bool run_child(exo_task_t ns, uint64_t role) {
     if (!secret_fs) secret_fs = fs;
     uint32_t self_size = 0;
     if (!router || !fs || sys_set_identity(0, 0) == 0 || !load_self(ns, &self_size) ||
-        sys_spawn_as((const void *)PRIVACY_BUFFER, self_size, 0, 0) != 0) return false;
+        sys_task_create("root", 0, 0) != 0) return false;
+    /* It may make a task of its own: it was refused the identity, not the task. */
+    exo_task_t own = sys_task_create("own", EXO_OWN_IDENTITY, 0);
+    if (!own || sys_task_drop(own) != 0) return false;
     if (role == 1) {
         return rpc(router, FS_OP_WRITE, "secret.txt", "private") == 0 &&
                rpc(router, FS_OP_WRITE, "secret1.txt", "private too") == 0 &&
@@ -87,7 +89,7 @@ static bool run_child(exo_task_t ns, uint64_t role) {
         exo_fs_rpc(fs, USER_SCRATCH_VADDR, FS_OP_AUTHORIZE_ROUTER, NULL,
                    sys_getpid(), 0, NULL, NULL, 0, NULL, NULL) != FS_ERR_ACCESS)
         return false;
-    struct exo_fs_dir_entry entries[EXOFS_MAX_FILES];
+    static struct exo_fs_dir_entry entries[EXOFS_MAX_FILES]; /* not for a stack of a page */
     uint32_t bytes = 0;
     if (exo_fs_rpc(router, USER_SCRATCH_VADDR, FS_OP_LS, NULL, 0, 0, NULL,
                    entries, sizeof(entries), &bytes, NULL) != 0) return false;
@@ -100,9 +102,10 @@ static bool run_child(exo_task_t ns, uint64_t role) {
 
 static bool spawn_child(exo_task_t ns, uint32_t size, uint64_t role) {
     uint64_t uid = role == 3 ? EXOFS_NOBODY_PRINCIPAL : 999 + role;
-    exo_task_t child = sys_spawn_as((const void *)PRIVACY_BUFFER, size, uid, 0);
-    /* Room for what it is handed and for its requests; it spawns nothing. */
-    if (!child || sys_allowance_give(child, 16, 0) != 0) return false;
+    exo_task_t child = self_image_spawn(size, "privacy-child", uid);
+    /* Room for what it is handed and for its requests, and one task, which it tries to
+     * make root. */
+    if (!child || sys_allowance_give(child, 16, 1) != 0) return false;
     cap_id_t boot = sys_cap_mint_frame(CAP_RIGHT_ALL);
     if (boot == EXO_INVALID_CAP ||
         sys_cap_bind(boot, USER_SCRATCH_VADDR, CAP_RIGHT_READ | CAP_RIGHT_WRITE) != 0)

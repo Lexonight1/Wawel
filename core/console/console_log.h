@@ -13,7 +13,9 @@
  * Writing takes no lock, because the console is written from places that hold none (a
  * kernel fault is reported without the kernel lock, by a CPU that may be the one holding
  * it), and from any number of CPUs at once. Reading is for one reader at a time; the
- * syscall that reads holds the kernel lock. */
+ * syscall that reads holds the kernel lock. Positions are counted whole by the reader:
+ * after more than four thousand million characters with no read between them, every
+ * position from there on is a multiple of 2^32 too low, and nothing else is wrong. */
 #define EXO_CONSOLE_LOG_CHARS 16384u
 
 /* Whose a character is. The kernel's own text is ASCII, and a task's is made ASCII before

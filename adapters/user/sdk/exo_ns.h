@@ -46,7 +46,7 @@ static inline int exo_ns_call(exo_task_t ns_tid, uint64_t scratch_vaddr,
         return -1;
     }
 
-    struct exo_ns_msg *pkt = (struct exo_ns_msg *)scratch_vaddr;
+    struct exo_ns_msg *pkt = (struct exo_ns_msg *)(uintptr_t)scratch_vaddr;
     exo_memset(pkt, 0, sizeof(*pkt));
     pkt->reply_cap = reply_cap;
     pkt->seq       = 1;

@@ -36,6 +36,13 @@ uint64_t sched_schedule(uint64_t frame) {
     ticks_begun_before_scheduling = ticks_begun;
     return OTHER_FRAME;
 }
+static bool first_use;
+static unsigned first_uses;
+bool sched_fpu_start(struct trapframe *tf) {
+    assert(tf == (struct trapframe *)FRAME);
+    first_uses++;
+    return first_use;
+}
 uint64_t sched_kill_current(const char *reason) { (void)reason; killed++; return OTHER_FRAME; }
 struct task *sched_get_task(exo_task_t id) { return alive && id == TASK ? &the_task : 0; }
 exo_task_t exo_syscall_current_task(void) { return TASK; }
@@ -82,6 +89,16 @@ int main(void) {
     alive = false;
     assert(exo_user_fault((struct trapframe *)FRAME, &fault) == OTHER_FRAME);
     assert(killed == 1 && scheduled == 1);
+
+    /* A floating-point instruction with the registers off: the task has them now and
+     * tries again. If they were not what it lacked, it is a fault like any other. */
+    alive = first_use = true;
+    scheduled = killed = 0;
+    assert(exo_fpu_first_use((struct trapframe *)FRAME, &fault) == FRAME);
+    assert(first_uses == 1 && !killed && !scheduled);
+    first_use = false;
+    assert(exo_fpu_first_use((struct trapframe *)FRAME, &fault) == OTHER_FRAME);
+    assert(first_uses == 2 && killed == 1);
 
     puts("trap policy tests passed");
     return 0;

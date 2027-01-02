@@ -7,13 +7,15 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from mkboot_image import build_image
+from mkfs_exo import parse_layout
 from qemu_board import QEMU
 
 
 def main():
     stage1 = Path("build/stage1.bin").read_bytes()
     stage2 = Path("build/stage2.bin").read_bytes()
-    shell = bytes(64 * 512)
+    layout = parse_layout("ports/outbound/exo_config.h")
+    shell = bytes(layout["SHELL_DISK_SECTORS"] * 512)
     filesystem = bytes(range(16, 32)) + bytes(256 * 512 - 16)
     with tempfile.TemporaryDirectory(prefix="exo-boot-load-") as directory:
         kernel = Path(directory) / "kernel.bin"
@@ -22,7 +24,7 @@ def main():
             subprocess.run(["nasm", "-f", "bin", f"-DTEST_BYTES={size}",
                             "tests/boot_load_test.asm", "-o", str(kernel)], check=True)
             image.write_bytes(build_image(stage1, stage2, kernel.read_bytes(), shell,
-                                          filesystem, 137, 256,
+                                          filesystem, layout,
                                           boot_volume_id=bytes(range(16))))
             result = subprocess.run([
                 QEMU, "-m", "32", "-smp", "1",
@@ -35,11 +37,11 @@ def main():
                                    f"exit {result.returncode}: {result.stderr.decode()}")
             print(f"Boot load passed: {size} bytes")
         decoy = Path(directory) / "decoy.img"
-        boot = build_image(stage1, stage2, kernel.read_bytes(), shell, filesystem, 137, 256,
+        boot = build_image(stage1, stage2, kernel.read_bytes(), shell, filesystem, layout,
                            boot_volume_id=bytes(range(16)))
         image.write_bytes(boot)
         decoy.write_bytes(build_image(stage1, stage2, kernel.read_bytes(), shell,
-                                      bytes(256 * 512), 137, 256,
+                                      bytes(256 * 512), layout,
                                       boot_volume_id=bytes(range(16, 32))))
         result = subprocess.run([
             QEMU, "-m", "32", "-smp", "1",
@@ -62,7 +64,7 @@ def main():
         subprocess.run(["nasm", "-f", "bin", "-DTEST_BYTES=512",
                         "tests/boot_load_test.asm", "-o", str(kernel)], check=True)
         image.write_bytes(build_image(stage1, failure_stage2.read_bytes(), kernel.read_bytes(),
-                                      shell, filesystem, 137, 256,
+                                      shell, filesystem, layout,
                                       boot_volume_id=bytes(range(16)))[:137 * 512])
         result = subprocess.run([
             QEMU, "-m", "32", "-smp", "1",
@@ -78,7 +80,7 @@ def main():
             raise RuntimeError("real kernel is too large for the padded-kernel test")
         image.write_bytes(build_image(stage1, stage2, real_kernel.ljust(131073, b"\0"),
                                       Path("build/shell_disk.bin").read_bytes(),
-                                      Path("build/fs.img").read_bytes(), 137, 256))
+                                      Path("build/fs.img").read_bytes(), layout))
         subprocess.run(["python3", "tests/fs_router_qemu.py", "--image", str(image),
                         "--normal-build", "--cpus", "1", "--no-apic"], check=True)
         print("Padded real kernel filesystem test passed")

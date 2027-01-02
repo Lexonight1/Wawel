@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include "exo_fs.h"
+#include "exo_shared_cap.h"
 
 #define EXO_FS_RING_SLOTS 8U
 #define EXO_FS_POOL_SLOTS 28U
@@ -46,7 +47,7 @@ struct exo_fs_pool_channel {
     uint32_t attach_progress;
     uint32_t failed;
     uint32_t worker_armed;
-    cap_id_t req_doorbell_cap;
+    struct exo_shared_cap req_doorbell_cap; /* named by the worker */
     cap_id_t resp_doorbell_cap;
     cap_id_t frame_caps[EXO_FS_POOL_SLOTS];
     struct exo_fs_desc slots[EXO_FS_POOL_SLOTS];

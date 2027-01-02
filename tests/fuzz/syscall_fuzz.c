@@ -1,7 +1,7 @@
 /* Fuzz target for the syscall layer: any bytes at all as what a handful of tasks do.
  *
  * The kernel's own code runs, unchanged and whole: the capability table, the scheduler,
- * the ELF loader, the console log, every file of ports/inbound/. What stands in for the
+ * the console log, every file of ports/inbound/. What stands in for the
  * machine is below: memory, page tables as a list of mappings, two CPUs that take turns,
  * a clock that only counts, and a disk that is sectors in this program's memory and holds
  * what it is asked until it is told to answer. There is no device queue here.
@@ -33,7 +33,6 @@
 
 #include "../../core/cap/cap.c"
 #include "../../core/sched/sched.c"
-#include "../../core/elf/elf_loader.c"
 #include "../../core/console/console_log.c"
 #include "../../core/block/block.c"
 #include "../../core/smp/kernel_lock.c"
@@ -48,6 +47,7 @@
 #include "../../ports/inbound/first_task.c"
 #include "../../ports/inbound/trap_policy.c"
 #include "test_frame_arch.h"
+#include "../no_fpu.h"
 
 /* A violated invariant ends the run like a sanitizer's report does, with the words. */
 #define REQUIRE(condition, ...) \
@@ -223,11 +223,8 @@ bool mmu_map_page(uint64_t root, uint64_t vaddr, uint64_t phys, uint64_t flags) 
     /* Only the part of the user range this process keeps free can be mapped here; the
      * rest is refused as a page table that could not be made. */
     if (!space || vaddr % PAGE_SIZE || vaddr < USER_LOW || vaddr >= USER_HIGH) return false;
-    struct mapping *page = mapping_of(space, vaddr);
-    if (!page) {
-        if (space->count == SPACE_PAGES) return false;
-        page = &space->page[space->count++];
-    }
+    if (mapping_of(space, vaddr) || space->count == SPACE_PAGES) return false; /* as the page tables refuse it */
+    struct mapping *page = &space->page[space->count++];
     *page = (struct mapping){vaddr, phys, flags};
     if (shown_root == root) host_map(page);
     return true;
@@ -275,16 +272,17 @@ enum boot_disk_verdict arch_boot_disk_check(const struct boot_info *info, const 
  * Asked through its queue, once interrupts are on, it holds each request until an event
  * has it answer the oldest: in order, or with an error. It never answers from inside
  * the call that asks, which is what the kernel is promised of any disk. */
-#define DISK_SECTORS 512U
-_Static_assert(DISK_SECTORS >= EXOFS_END_LBA, "the disk ends before the filesystem a task may write does");
-/* (512 is also one of the lengths an argument can be: a seed asks for the sector after the disk's last by it.) */
+#define DISK_SECTORS (EXOFS_DATA_LBA + 64U) /* it ends in the filesystem's second area */
 static uint8_t disk_bytes[DISK_SECTORS * SECTOR_SIZE];
+static bool disk_written = true; /* since it was filled, which takes longer than most inputs */
 static struct block_irq_req *disk_held[BLOCK_IRQ_QUEUE_SLOTS];
 static unsigned disk_held_count;
 
 /* The kernel's promise for every disk: nothing is written outside the filesystem. */
 static void disk_write_allowed(uint64_t lba, uint64_t sectors) {
-    REQUIRE(lba >= EXOFS_BASE_LBA && lba + sectors <= EXOFS_END_LBA,
+    disk_written = true;
+    REQUIRE((lba >= EXOFS_BASE_LBA && lba + sectors <= EXOFS_END_LBA) ||
+            (lba >= EXOFS_DATA_LBA && lba + sectors <= EXOFS_DATA_END_LBA),
             "the disk was told to write sectors %llu to %llu, outside the filesystem",
             (unsigned long long)lba, (unsigned long long)(lba + sectors - 1));
 }
@@ -381,6 +379,11 @@ static void check_invariants(void) {
             for (int j = 0; !there && j < MAX_TASKS; j++)   /* ended, and not yet cleared away */
                 there = tasks[j].state == TASK_ZOMBIE && tasks[j].id == cap->owner;
             REQUIRE(there, "capability slot %d is owned by task %u, which does not exist", i, cap->owner);
+        }
+        if (cap->bound_space && cap->owner && (cap->type == CAP_FRAME || cap->type == CAP_MMIO)) {
+            int slot = sched_get_task_slot(cap->owner);
+            REQUIRE(slot < 0 || tasks[slot].space == cap->bound_space,
+                    "capability slot %d is task %u's and mapped in another task", i, cap->owner);
         }
         if (cap->type == CAP_FRAME && in_ram(cap->resource))
             REQUIRE(frame_taken[(cap->resource - RAM_BASE) / PAGE_SIZE],
@@ -491,7 +494,9 @@ static const uint64_t addresses[] = {
     USER_LOW - 8, USER_HIGH - PAGE_SIZE, USER_HIGH - 8, USER_HIGH, 0, 8, RAM_BASE, RAM_BASE + PAGE_SIZE,
     ARCH_USER_VADDR_MAX - PAGE_SIZE, ARCH_USER_VADDR_MAX, UINT64_MAX - PAGE_SIZE + 1, UINT64_MAX,
 };
-static const uint64_t lengths[] = {0, 1, 8, 15, 16, 36, 512, 513, PAGE_SIZE, PAGE_SIZE + 1, 32768, 32769, 1ULL << 32, UINT64_MAX};
+static const uint64_t lengths[] = {0, 1, 8, 15, 16, 36, 512, 513, PAGE_SIZE, PAGE_SIZE + 1, 32768, 32769, 1ULL << 32, UINT64_MAX,
+    EXOFS_END_LBA - 1, EXOFS_END_LBA, EXOFS_DATA_LBA - 1, EXOFS_DATA_LBA, DISK_SECTORS}; /* and the disk's edges */
+enum { EDGE_TABLES_LAST = 14, EDGE_TABLES_END, EDGE_BEFORE_DATA, EDGE_DATA, EDGE_DISK_END };
 
 static uint8_t *own_memory(uint32_t cpu, uint64_t vaddr, bool to_write);
 
@@ -530,28 +535,44 @@ static uint8_t *own_memory(uint32_t cpu, uint64_t vaddr, bool to_write) {
     return (uint8_t *)(uintptr_t)(page->phys + (vaddr & 0xFFF));
 }
 
-/* The smallest program the loader takes: one page of code, as elf_loader_fuzz.c's seed. */
-static size_t minimal_elf(uint8_t *out) {
-    struct { struct elf64_ehdr header; struct elf64_phdr segment; uint8_t code[16]; } __attribute__((packed)) image = {
-        .header = {.e_magic = ELF_MAGIC, .e_class = ELFCLASS64, .e_data = ELFDATA2LSB, .e_version = EV_CURRENT,
-            .e_type = ET_EXEC, .e_machine = ARCH_ELF_MACHINE, .e_entry = USER_CODE_BASE,
-            .e_phoff = sizeof(struct elf64_ehdr), .e_ehsize = sizeof(struct elf64_ehdr),
-            .e_phentsize = sizeof(struct elf64_phdr), .e_phnum = 1},
-        .segment = {.p_type = PT_LOAD, .p_flags = PF_R | PF_X, .p_offset = sizeof(struct elf64_ehdr) + sizeof(struct elf64_phdr),
-            .p_vaddr = USER_CODE_BASE, .p_filesz = 16, .p_memsz = 16, .p_align = 1},
-    };
-    memcpy(out, &image, sizeof(image));
-    return sizeof(image);
-}
-
 /* With FUZZ_SAY in the environment, each step of an input is said: for reading what one
  * input does, a seed or one that ended a run. */
 static bool say;
 
+/* Whether task `id` is one that `caller` is still putting together, before a call that is
+ * for such a task alone. */
+static bool being_made_by(exo_task_t caller, uint64_t id) {
+    for (int slot = 0; slot < MAX_TASKS; slot++)
+        if (tasks[slot].state == TASK_LOADING && tasks[slot].id == (exo_task_t)id) return tasks[slot].parent == caller;
+    return false;
+}
+
+/* What a call that puts a task together did, against what it may do. */
+static void check_task_call(exo_task_t caller, uint64_t uid, uint64_t number, const uint64_t *args,
+                            bool its_own, uint64_t result) {
+    if (number == SYS_TASK_CREATE && result) {
+        const struct task *made = sched_get_task((exo_task_t)result);
+        REQUIRE(made && made->parent == caller && made->state == TASK_LOADING, "task %u made a task that is not its to fill", caller);
+        REQUIRE(made->uid == (args[2] == EXO_OWN_IDENTITY ? uid : args[2]) && (uid == 0 || made->uid == uid),
+                "task %u, of user %llu, made a task of user %llu", caller, (unsigned long long)uid, (unsigned long long)made->uid);
+    }
+    if ((number == SYS_TASK_MAP || number == SYS_TASK_START || number == SYS_TASK_DROP) && result == 0)
+        REQUIRE(its_own, "task %u changed task %u, which it is not putting together", caller, (exo_task_t)args[0]);
+    if (number == SYS_TASK_MAP && result == 0) {
+        const struct exo_cap *page = exo_cap_lookup((exo_task_t)args[0], args[1], 0);
+        REQUIRE(page && page->rights == args[3] && args[2] >= USER_CODE_BASE && args[2] < ARCH_USER_VADDR_MAX,
+                "a page was put into task %u that is not its own, or has other rights", (exo_task_t)args[0]);
+    }
+}
+
+/* The numbers tried: every syscall there is, and some beyond the last. */
+#define NUMBERS 80
+_Static_assert(SYS_TASK_DROP < NUMBERS, "the fuzzer does not reach the last syscall");
+
 static void syscall_step(void) {
     uint8_t who = take(), pick = take();
     uint32_t cpu = who % CPUS;
-    uint64_t number = pick < 250 ? pick % 64 : take64();
+    uint64_t number = pick < 240 ? pick % NUMBERS : take64();
     /* Mostly a CPU answers another CPU's call before its task gets to make a syscall;
      * sometimes the syscall comes first, as it does when the task was already on its
      * way into the kernel. */
@@ -563,6 +584,8 @@ static void syscall_step(void) {
     if (!frame) return; /* the CPU is idle: nobody is there to make the call */
     *frame = test_syscall_frame(number, args[0], args[1], args[2], args[3]);
     exo_task_t caller = tasks[current_idx[cpu]].id;
+    uint64_t uid = tasks[current_idx[cpu]].uid;
+    bool its_own = being_made_by(caller, args[0]);
     kernel_enter(cpu);
     uint64_t next = exo_syscall_enter(frame);
     kernel_leave(next);
@@ -572,6 +595,7 @@ static void syscall_step(void) {
                 (unsigned long long)args[2], (unsigned long long)args[3],
                 next == (uint64_t)(uintptr_t)frame ? "" : "(another task runs) ",
                 (unsigned long long)test_syscall_result(frame));
+    if (next == (uint64_t)(uintptr_t)frame) check_task_call(caller, uid, number, args, its_own, test_syscall_result(frame));
 }
 
 static void event_step(void) {
@@ -610,15 +634,12 @@ static void event_step(void) {
         block_enable_irq();
         kernel_leave(cpu_frame[0]);
         break;
-    default: { /* the task writes into its own memory: bytes of the input, or a program */
+    default: { /* the task writes into its own memory */
         uint64_t vaddr = addresses[take() % 8] + take();
-        uint8_t count = take();
-        uint8_t bytes[256];
-        size_t length = count == 255 ? minimal_elf(bytes) : count % 64;
-        for (size_t i = 0; count != 255 && i < length; i++) bytes[i] = take();
+        size_t length = take() % 64;
         for (size_t i = 0; i < length; i++) {
-            uint8_t *at = own_memory(cpu, vaddr + i, true);
-            if (at) *at = bytes[i];
+            uint8_t byte = take(), *at = own_memory(cpu, vaddr + i, true);
+            if (at) *at = byte;
         }
         break;
     }
@@ -672,7 +693,8 @@ static void reset(void) {
     memset(bindings, 0, sizeof(bindings));
     memset(requests, 0, sizeof(requests));
 
-    for (size_t i = 0; i < sizeof(disk_bytes); i++) disk_bytes[i] = (uint8_t)(i / SECTOR_SIZE + i);
+    for (size_t i = 0; disk_written && i < sizeof(disk_bytes); i++) disk_bytes[i] = (uint8_t)(i / SECTOR_SIZE + i);
+    disk_written = false;
     disk_held_count = 0;
     assert(block_register_device(&disk_ops, 0));
 
@@ -762,11 +784,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
  * gives it room and time, and sends it something. A fuzzer finds a capability's ID by
  * chance no more than it finds a checksum; in a seed the ID is "what an earlier call
  * returned". */
-static uint8_t seed[512];
+static uint8_t seed[1024];
 static size_t seed_length;
 static void emit(uint8_t byte) { seed[seed_length++] = byte; }
 static void small(uint8_t value) { emit(0); emit(value); }
 static void result(uint8_t back) { emit(1); emit(back); }
+static void edge(uint8_t which) { emit(7); emit(which); }
 static void address(uint8_t which, uint8_t offset) { emit(3); emit(which); emit(offset); }
 static void call(uint8_t cpu, uint8_t number) { emit(0); emit(cpu); emit(number); }
 static void write_seed(const char *directory, const char *name) {
@@ -785,6 +808,21 @@ static void take_the_machine(void) {
     for (int i = 0; i < 4; i++) { call(0, SYS_CAP_RECV); small(0); small(0); small(0); small(0); }
 }
 static void nothing(void) { small(0); }
+static void own_identity(void) { emit(9); emit(0); } /* EXO_OWN_IDENTITY */
+_Static_assert(EXO_OWN_IDENTITY == UINT64_MAX, "the seeds say it so");
+/* A task of the first one's: made, given room and a task of its own to spawn, a page of
+ * code put into it, started, and given a time slice, so that it runs on the other CPU.
+ * After the machine's four, result 4 is the slice, 5 the task and 6 the page. */
+enum { SECOND_TASK = FIRST_OWN + 1, CODE_PAGE, READ_EXEC = CAP_RIGHT_READ | CAP_RIGHT_EXEC };
+static void start_second_task(void) {
+    call(0, SYS_TIME_SLICE); result(TIME); nothing(); nothing(); nothing();
+    call(0, SYS_TASK_CREATE); nothing(); nothing(); own_identity(); nothing();
+    call(0, SYS_ALLOWANCE); result(SECOND_TASK); small(16); small(1); nothing();
+    call(0, SYS_CAP_MINT); small(CAP_FRAME); nothing(); small(CAP_RIGHT_ALL); nothing();
+    call(0, SYS_TASK_MAP); result(SECOND_TASK); result(CODE_PAGE); address(8, 0); small(READ_EXEC);
+    call(0, SYS_TASK_START); result(SECOND_TASK); address(8, 16); nothing(); nothing();
+    call(0, SYS_CAP_GRANT); result(FIRST_OWN); result(SECOND_TASK); small(CAP_RIGHT_READ | CAP_RIGHT_GRANT); nothing();
+}
 static void found(uint8_t which, uint8_t word) { emit(8); emit(which); emit(word); } /* in its own memory */
 /* Which results the frames are that the two tasks of the "family" seed send each other:
  * found by having the seed say its steps (FUZZ_SAY), and checked there. */
@@ -815,26 +853,18 @@ int main(int argc, char **argv) {
     call(0, SYS_CAP_REVOKE); result(0); nothing(); nothing(); nothing();
     write_seed(argv[1], "frame");
 
-    /* A second task: a program written into the first one's memory and started from
-     * there, given room, a task of its own to spawn and a time slice, so that it runs on
-     * the other CPU. Then what the kernel writes for a task, into buffers that end
+    /* A second task, which runs on the other CPU. Then what the kernel writes for a task, into buffers that end
      * exactly where the task's stack page ends: one byte more is a fault. Then the two
      * send each other frames, the second task waits, and is ended. */
     take_the_machine();
-    call(0, SYS_TIME_SLICE); result(TIME); nothing(); nothing(); nothing();                      /* result 4: a slice */
-    call(0, SYS_CAP_MINT); small(CAP_FRAME); nothing(); small(CAP_RIGHT_READ | CAP_RIGHT_WRITE); nothing(); /* 5 */
-    call(0, SYS_CAP_BIND); result(FIRST_OWN + 1); address(4, 0); small(CAP_RIGHT_READ | CAP_RIGHT_WRITE); nothing();
-    emit(6); emit(4); emit(0); emit(4); emit(0); emit(255);                                     /* the program */
-    call(0, SYS_SPAWN_ELF); address(4, 0); emit(7); emit(6); nothing(); nothing();                /* 6: the task */
-    call(0, SYS_ALLOWANCE); result(FIRST_OWN + 2); small(16); small(1); nothing();
-    call(0, SYS_CAP_GRANT); result(FIRST_OWN); result(FIRST_OWN + 2); small(CAP_RIGHT_READ | CAP_RIGHT_GRANT); nothing();
+    start_second_task();
     call(1, SYS_GETPID); nothing(); nothing(); nothing(); nothing();
     call(0, SYS_PS); result(INSPECT); address(1, 256 - sizeof(struct exo_task_info)); small(1); nothing();
     call(0, SYS_CAPS); nothing(); address(1, 0); small(256 / sizeof(struct exo_cap_info)); nothing();
     call(0, SYS_DEVICES); result(DEVICES); address(1, 256 - 3 * sizeof(struct exo_device)); small(3); nothing();
     call(0, SYS_CAP_MINT); small(CAP_FRAME); nothing(); small(CAP_RIGHT_ALL); nothing();
     call(0, SYS_GETPID); nothing(); nothing(); nothing(); nothing();
-    call(0, SYS_CAP_SEND); result(FIRST_OWN + 2); emit(1); emit(SEED_SENT); small(CAP_RIGHT_READ); nothing();
+    call(0, SYS_CAP_SEND); result(SECOND_TASK); emit(1); emit(SEED_SENT); small(CAP_RIGHT_READ); nothing();
     call(1, SYS_CAP_RECV); nothing(); nothing(); nothing(); nothing();
     call(1, SYS_CAP_MINT); small(CAP_FRAME); nothing(); small(CAP_RIGHT_ALL); nothing();
     call(1, SYS_GETPID); nothing(); nothing(); nothing(); nothing();
@@ -844,7 +874,7 @@ int main(int argc, char **argv) {
     call(1, SYS_CAP_SEND); small(1); emit(1); emit(SEED_SENT_BACK_AGAIN); small(CAP_RIGHT_READ); nothing();
     call(1, SYS_MAILBOX_WAIT); small(1); nothing(); nothing(); nothing();
     emit(6); emit(0); emit(0);                                                                    /* a tick */
-    call(0, SYS_KILL); result(INSPECT); result(FIRST_OWN + 2); nothing(); nothing();
+    call(0, SYS_KILL); result(INSPECT); result(SECOND_TASK); nothing(); nothing();
     call(0, SYS_YIELD); nothing(); nothing(); nothing(); nothing();
     write_seed(argv[1], "family");
 
@@ -853,13 +883,7 @@ int main(int argc, char **argv) {
      * finds the capability to answer with in the message the kernel wrote for it, and
      * answers. */
     take_the_machine();
-    call(0, SYS_TIME_SLICE); result(TIME); nothing(); nothing(); nothing();
-    call(0, SYS_CAP_MINT); small(CAP_FRAME); nothing(); small(CAP_RIGHT_READ | CAP_RIGHT_WRITE); nothing();
-    call(0, SYS_CAP_BIND); result(FIRST_OWN + 1); address(4, 0); small(CAP_RIGHT_READ | CAP_RIGHT_WRITE); nothing();
-    emit(6); emit(4); emit(0); emit(4); emit(0); emit(255);
-    call(0, SYS_SPAWN_ELF); address(4, 0); emit(7); emit(6); nothing(); nothing();
-    call(0, SYS_ALLOWANCE); result(FIRST_OWN + 2); small(16); small(1); nothing();
-    call(0, SYS_CAP_GRANT); result(FIRST_OWN); result(FIRST_OWN + 2); small(CAP_RIGHT_READ | CAP_RIGHT_GRANT); nothing();
+    start_second_task();
     call(1, SYS_CAP_MINT); small(CAP_ENDPOINT); nothing(); small(CAP_RIGHT_WRITE | CAP_RIGHT_GRANT); nothing();
     call(1, SYS_GETPID); nothing(); nothing(); nothing(); nothing();
     call(1, SYS_CAP_SEND); small(1); result(SEED_ENDPOINT); small(CAP_RIGHT_WRITE); nothing();
@@ -883,10 +907,15 @@ int main(int argc, char **argv) {
     call(0, SYS_DISK_READ); result(DISK); small(EXOFS_BASE_LBA); small(2); address(4, 0);
     call(0, SYS_DISK_WRITE); result(DISK); small(EXOFS_BASE_LBA + 1); small(1); address(4, 0);
     call(0, SYS_DISK_WRITE); result(DISK); small(EXOFS_BASE_LBA - 1); small(1); address(4, 0); /* below the filesystem: refused */
-    call(0, SYS_DISK_READ); result(DISK); emit(7); emit(6); small(1); address(4, 0);   /* the sector after its last: refused */
-    call(0, SYS_DISK_READ); result(DISK); emit(7); emit(6); small(8); address(4, 0);
+    call(0, SYS_DISK_WRITE); result(DISK); edge(EDGE_TABLES_LAST); small(2); address(4, 0);   /* over the end of its tables, */
+    call(0, SYS_DISK_WRITE); result(DISK); edge(EDGE_TABLES_END); small(1); address(4, 0);    /* behind them */
+    call(0, SYS_DISK_WRITE); result(DISK); edge(EDGE_BEFORE_DATA); small(1); address(4, 0);   /* and before its data: refused */
+    call(0, SYS_DISK_WRITE); result(DISK); edge(EDGE_DATA); small(8); address(4, 0);
+    call(0, SYS_DISK_READ); result(DISK); edge(EDGE_DISK_END); small(1); address(4, 0);       /* the sector after its last: refused */
+    call(0, SYS_DISK_READ); result(DISK); edge(EDGE_DISK_END); small(8); address(4, 0);
     emit(6); emit(6); emit(0);                                                  /* interrupts on */
-    call(0, SYS_DISK_READ); result(DISK); emit(7); emit(6); small(1); address(4, 0);   /* and refused again */
+    call(0, SYS_DISK_READ); result(DISK); edge(EDGE_DISK_END); small(1); address(4, 0);       /* and refused again */
+    call(0, SYS_DISK_WRITE); result(DISK); edge(EDGE_TABLES_END); small(1); address(4, 0);
     call(0, SYS_DISK_READ); result(DISK); small(EXOFS_BASE_LBA); small(8); address(4, 0);
     emit(6); emit(5); emit(0);                                                  /* the disk answers */
     call(0, SYS_DISK_WRITE); result(DISK); small(EXOFS_BASE_LBA + 2); small(1); address(4, 0);
@@ -908,22 +937,46 @@ int main(int argc, char **argv) {
      * is given a copy of the disk, asks for a sector and waits; the first ends it; only
      * then does the disk answer, into memory that must still be there. */
     take_the_machine();
-    call(0, SYS_TIME_SLICE); result(TIME); nothing(); nothing(); nothing();
-    call(0, SYS_CAP_MINT); small(CAP_FRAME); nothing(); small(CAP_RIGHT_READ | CAP_RIGHT_WRITE); nothing();
-    call(0, SYS_CAP_BIND); result(FIRST_OWN + 1); address(4, 0); small(CAP_RIGHT_READ | CAP_RIGHT_WRITE); nothing();
-    emit(6); emit(4); emit(0); emit(4); emit(0); emit(255);
-    call(0, SYS_SPAWN_ELF); address(4, 0); emit(7); emit(6); nothing(); nothing();
-    call(0, SYS_ALLOWANCE); result(FIRST_OWN + 2); small(16); small(1); nothing();
-    call(0, SYS_CAP_GRANT); result(FIRST_OWN); result(FIRST_OWN + 2); small(CAP_RIGHT_READ | CAP_RIGHT_GRANT); nothing();
+    start_second_task();
     call(0, SYS_CAP_DUP); result(DISK); small(1); small(CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT); nothing();
-    call(0, SYS_CAP_SEND); result(FIRST_OWN + 2); result(FIRST_OWN + 3); small(CAP_RIGHT_READ | CAP_RIGHT_WRITE); nothing();
+    call(0, SYS_CAP_SEND); result(SECOND_TASK); result(FIRST_OWN + 3); small(CAP_RIGHT_READ | CAP_RIGHT_WRITE); nothing();
     call(1, SYS_CAP_RECV); nothing(); nothing(); nothing(); nothing();
     emit(6); emit(6); emit(0);                                                  /* interrupts on */
     call(1, SYS_DISK_READ); result(FIRST_OWN + 4); small(EXOFS_BASE_LBA); small(1); address(0, 0);
-    call(0, SYS_KILL); result(INSPECT); result(FIRST_OWN + 2); nothing(); nothing();
+    call(0, SYS_KILL); result(INSPECT); result(SECOND_TASK); nothing(); nothing();
     emit(6); emit(5); emit(0);                                                  /* the disk answers */
     call(0, SYS_YIELD); nothing(); nothing(); nothing(); nothing();
     write_seed(argv[1], "ended");
+
+    /* What a task may not do to another, where making one offers itself: pages that are
+     * not to be given, or not there; a task that runs already; one's own spawner; and,
+     * as an ordinary user, a task of root's. */
+    take_the_machine();
+    start_second_task();
+    call(0, SYS_CAP_MINT); small(CAP_FRAME); nothing(); small(CAP_RIGHT_ALL); nothing();                   /* 7 */
+    call(0, SYS_TASK_MAP); result(SECOND_TASK); result(7); address(6, 0); small(READ_EXEC);               /* it runs */
+    call(0, SYS_TASK_START); result(SECOND_TASK); address(8, 0); nothing(); nothing();
+    call(0, SYS_TASK_DROP); result(SECOND_TASK); nothing(); nothing(); nothing();
+    call(0, SYS_TASK_CREATE); nothing(); nothing(); small(7); small(7);                                    /* 8 */
+    call(0, SYS_TASK_MAP); result(8); result(7); address(8, 0); small(READ_EXEC);                          /* no room yet */
+    call(0, SYS_ALLOWANCE); result(8); small(4); small(0); nothing();
+    call(0, SYS_TASK_MAP); result(8); result(7); address(0, 0); small(READ_EXEC);                          /* on its stack */
+    call(0, SYS_TASK_MAP); result(8); result(7); address(17, 0); small(READ_EXEC);                         /* the kernel's */
+    call(0, SYS_TASK_MAP); result(8); result(7); address(8, 1); small(READ_EXEC);                          /* askew */
+    call(0, SYS_CAP_BIND); result(7); address(4, 0); small(CAP_RIGHT_READ | CAP_RIGHT_WRITE); nothing();
+    call(0, SYS_TASK_MAP); result(8); result(7); address(8, 0); small(READ_EXEC);                          /* still bound */
+    call(0, SYS_CAP_UNBIND); result(7); nothing(); nothing(); nothing();
+    call(1, SYS_TASK_MAP); result(8); result(7); address(8, 0); small(READ_EXEC);                          /* not its child */
+    call(1, SYS_TASK_START); result(8); address(8, 0); nothing(); nothing();
+    call(1, SYS_TASK_DROP); result(8); nothing(); nothing(); nothing();
+    call(1, SYS_TASK_DROP); small(1); nothing(); nothing(); nothing();
+    call(0, SYS_TASK_MAP); result(8); result(7); address(8, 0); small(READ_EXEC);                          /* taken */
+    call(0, SYS_CAP_BIND); result(7); address(4, 0); small(CAP_RIGHT_READ | CAP_RIGHT_WRITE); nothing();   /* and gone */
+    call(0, SYS_TASK_DROP); result(8); nothing(); nothing(); nothing();
+    call(1, SYS_SET_IDENTITY); small(7); small(7); nothing(); nothing();
+    call(1, SYS_TASK_CREATE); nothing(); nothing(); nothing(); nothing();
+    call(1, SYS_TASK_CREATE); nothing(); nothing(); own_identity(); nothing();
+    write_seed(argv[1], "making");
 
     /* The console's text, read back by who may: a position and a buffer of its own. */
     take_the_machine();

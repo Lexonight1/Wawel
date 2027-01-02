@@ -1,6 +1,5 @@
 #include "trace/trace.h"
 #include "syscall_internal.h"
-#include "elf_loader.h"
 #include "console.h"
 #include "console/console_log.h"
 #include "devices.h"
@@ -387,19 +386,31 @@ static cap_id_t time_slice(exo_task_t caller, cap_id_t authority) {
     return cap && cap->type == CAP_TIME_POOL ? sched_slice_take(caller) : EXO_INVALID_CAP;
 }
 
-/* Start a task from the ELF image in a validated user buffer. The loader checks the
- * image's headers and then reads them again to load it, so it must be given bytes that
- * nobody can change in between: a kernel copy. A task sharing the caller's frame could
- * otherwise swap a header after the check and have the loader read kernel memory. */
-static exo_task_t spawn_from_user(exo_task_t caller, uint64_t elf_buf, size_t elf_size,
-                                  const char *name, uint64_t uid, uint64_t gid) {
-    size_t frames = (elf_size + PAGE_SIZE - 1) / PAGE_SIZE;
-    uint64_t image = pmm_alloc_contiguous(frames);
-    if (!image) return 0;
-    exo_copy_from_user(arch_phys_ptr(image), elf_buf, elf_size);
-    exo_task_t tid = exo_spawn_elf(arch_phys_ptr(image), elf_size, name, uid, gid, caller);
-    for (size_t i = 0; i < frames; i++) pmm_free_frame(image + i * PAGE_SIZE);
-    return tid;
+/* Where a program may have a page and may be entered. */
+static bool in_user_range(uint64_t vaddr) {
+    return vaddr >= USER_CODE_BASE && vaddr < ARCH_USER_VADDR_MAX;
+}
+
+/* SYS_TASK_CREATE: an empty task of the caller's, under its own identity or, for root,
+ * any. The kernel knows nothing of programs: what the task is to run, the caller puts
+ * there (SYS_TASK_MAP). */
+static exo_task_t task_create(exo_task_t caller, uint64_t space, uint64_t user_name, uint64_t name_len,
+                              uint64_t uid, uint64_t gid) {
+    uint64_t own_uid, own_gid;
+    char name[TASK_NAME_SIZE];
+    if (!sched_get_identity(caller, &own_uid, &own_gid)) return 0;
+    if (uid == EXO_OWN_IDENTITY) {
+        uid = own_uid;
+        gid = own_gid;
+    } else if (own_uid != 0) return 0;
+    if (!spawn_name(space, user_name, name_len, name)) return 0;
+    return sched_create_empty_task(name, uid, gid, caller);
+}
+
+static bool task_map(exo_task_t caller, exo_task_t child, cap_id_t frame, uint64_t vaddr, uint64_t rights) {
+    uint64_t space = sched_unstarted_space(caller, child);
+    return space && in_user_range(vaddr) && vaddr % PAGE_SIZE == 0 && !(rights & ~(uint64_t)CAP_RIGHT_ALL) &&
+           exo_cap_place(caller, frame, child, space, vaddr, (uint16_t)rights);
 }
 
 bool exo_dispatch_io_syscall(exo_task_t caller, uint64_t caller_space, uint64_t number,
@@ -470,10 +481,9 @@ bool exo_dispatch_io_syscall(exo_task_t caller, uint64_t caller_space, uint64_t 
         uint64_t user_buf = arch_syscall_arg(tf, 3);
         const struct exo_cap *cap = exo_cap_lookup(caller, (cap_id_t)arch_syscall_arg(tf, 0),
                                                    CAP_RIGHT_WRITE);
-        if (!cap || cap->type != CAP_DISK || arch_syscall_arg(tf, 1) < EXOFS_BASE_LBA ||
-            arch_syscall_arg(tf, 1) >= EXOFS_END_LBA || arch_syscall_arg(tf, 2) == 0 ||
+        if (!cap || cap->type != CAP_DISK || arch_syscall_arg(tf, 2) == 0 ||
             arch_syscall_arg(tf, 2) > DISK_MAX_SECTORS_PER_IO ||
-            arch_syscall_arg(tf, 2) > EXOFS_END_LBA - arch_syscall_arg(tf, 1) ||
+            !block_write_allowed(arch_syscall_arg(tf, 1), arch_syscall_arg(tf, 2)) ||
             !exo_validate_user_buffer(caller_space, user_buf, (size_t)count * 512, false)) {
             arch_syscall_return(tf, (uint64_t)-1);
             return true;
@@ -496,37 +506,29 @@ bool exo_dispatch_io_syscall(exo_task_t caller, uint64_t caller_space, uint64_t 
         return true;
 #endif
 
-    case SYS_SPAWN_ELF:
-    case SYS_SPAWN_AS: {
-        uint64_t elf_buf = arch_syscall_arg(tf, 0);
-        size_t elf_size  = (size_t)arch_syscall_arg(tf, 1);
-        /* SYS_SPAWN_ELF names its task in arguments 2 and 3. SYS_SPAWN_AS has the new
-         * identity there and no argument left, so its task gets the default name. */
-        uint64_t user_name = number == SYS_SPAWN_ELF ? arch_syscall_arg(tf, 2) : 0;
-        uint64_t name_len  = number == SYS_SPAWN_ELF ? arch_syscall_arg(tf, 3) : 0;
-        char name[TASK_NAME_SIZE];
-        uint64_t uid, gid;
-        if (!sched_get_identity(caller, &uid, &gid)) {
-            arch_syscall_return(tf, 0);
-            return true;
-        }
-        if (number == SYS_SPAWN_AS) {
-            if (uid != 0) {
-                arch_syscall_return(tf, 0);
-                return true;
-            }
-            uid = arch_syscall_arg(tf, 2);
-            gid = arch_syscall_arg(tf, 3);
-        }
-        if (elf_size > SPAWN_ELF_MAX_BYTES ||
-            !exo_validate_user_buffer(caller_space, elf_buf, elf_size, false) ||
-            !spawn_name(caller_space, user_name, name_len, name)) {
-            arch_syscall_return(tf, 0);
-            return true;
-        }
-        arch_syscall_return(tf, (uint64_t)spawn_from_user(caller, elf_buf, elf_size, name, uid, gid));
+    case SYS_TASK_CREATE:
+        arch_syscall_return(tf, (uint64_t)task_create(caller, caller_space, arch_syscall_arg(tf, 0),
+                                                      arch_syscall_arg(tf, 1), arch_syscall_arg(tf, 2),
+                                                      arch_syscall_arg(tf, 3)));
+        return true;
+
+    case SYS_TASK_MAP:
+        arch_syscall_return(tf, task_map(caller, (exo_task_t)arch_syscall_arg(tf, 0),
+                                         (cap_id_t)arch_syscall_arg(tf, 1), arch_syscall_arg(tf, 2),
+                                         arch_syscall_arg(tf, 3)) ? 0 : (uint64_t)-1);
+        return true;
+
+    case SYS_TASK_START: {
+        uint64_t entry = arch_syscall_arg(tf, 1);
+        arch_syscall_return(tf, in_user_range(entry) &&
+                                sched_start_task(caller, (exo_task_t)arch_syscall_arg(tf, 0), entry)
+                                ? 0 : (uint64_t)-1);
         return true;
     }
+
+    case SYS_TASK_DROP:
+        arch_syscall_return(tf, sched_drop_task(caller, (exo_task_t)arch_syscall_arg(tf, 0)) ? 0 : (uint64_t)-1);
+        return true;
 
     case SYS_SPAWN_BUILTIN:
         arch_syscall_return(tf, (uint64_t)spawn_builtin(caller, caller_space, arch_syscall_arg(tf, 0),

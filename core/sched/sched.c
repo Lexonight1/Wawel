@@ -2,6 +2,7 @@
 #include "sched.h"
 #include "console.h"
 #include "context.h"
+#include "fpu.h"
 #include "exo_config.h"
 #include "mm/pmm.h"
 #include "mmu.h"
@@ -309,20 +310,29 @@ bool sched_builtin_entry(uint64_t entry) {
     return entry >= USER_CODE_BASE && entry - USER_CODE_BASE < size;
 }
 
-exo_task_t sched_create_elf_task(const char *name, uint64_t entry_vaddr, uint64_t uid, uint64_t gid,
-                                 exo_task_t spawner, uint32_t caps) {
-    exo_task_t tid = alloc_task_internal(name, entry_vaddr, false, TASK_LOADING, spawner, caps);
-    if (tid != 0 && !sched_set_identity(tid, uid, gid)) {
-        sched_abort_task(tid);
-        return 0;
-    }
-    return tid;
+exo_task_t sched_create_empty_task(const char *name, uint64_t uid, uint64_t gid, exo_task_t spawner) {
+    /* Its stack is all that is made for it: the image is its spawner's to put there. */
+    exo_task_t id = alloc_task_internal(name, USER_CODE_BASE, false, TASK_LOADING, spawner, 1);
+    if (id) sched_set_identity(id, uid, gid);
+    return id;
 }
 
-bool sched_activate_task(exo_task_t id) {
-    int slot = sched_get_task_slot(id);
-    if (slot < 0 || tasks[slot].state != TASK_LOADING) return false;
+/* The slot of a task that `spawner` has made and not started yet, or -1. */
+static int unstarted_slot(exo_task_t spawner, exo_task_t id) {
+    int slot = sched_is_child(spawner, id) ? sched_get_task_slot(id) : -1;
+    return slot >= 0 && tasks[slot].state == TASK_LOADING ? slot : -1;
+}
 
+uint64_t sched_unstarted_space(exo_task_t spawner, exo_task_t id) {
+    int slot = unstarted_slot(spawner, id);
+    return slot >= 0 ? tasks[slot].space : 0;
+}
+
+bool sched_start_task(exo_task_t spawner, exo_task_t id, uint64_t entry_vaddr) {
+    int slot = unstarted_slot(spawner, id);
+    if (slot < 0) return false;
+    tasks[slot].saved_frame = arch_init_user_context(tasks[slot].kstack_top, entry_vaddr,
+                                                     USER_STACK_VADDR + PAGE_SIZE);
     tasks[slot].state = TASK_RUNNABLE;
     sched_wake_idle_cpus(arch_cpu_id());
     return true;
@@ -457,26 +467,6 @@ bool sched_set_identity(exo_task_t id, uint64_t uid, uint64_t gid) {
     return true;
 }
 
-uint64_t sched_get_task_space(exo_task_t id) {
-    int slot = sched_get_task_slot(id);
-    return (slot >= 0) ? tasks[slot].space : 0;
-}
-
-void sched_abort_task(exo_task_t id) {
-    int slot = sched_get_task_slot(id);
-    if (slot < 0 || tasks[slot].running_cpu != TASK_NO_CPU || tasks[slot].io_in_flight) return;
-
-    exo_sync_ipc_exit(&tasks[slot]);
-    exo_cap_revoke_by_owner(id);
-    exo_cap_account_close(id, tasks[slot].parent);
-    exo_syscall_clear_mailbox(slot);
-    if (tasks[slot].space != 0) {
-        mmu_destroy_address_space(tasks[slot].space, base_kernel_space);
-    }
-    free_kernel_stack(&tasks[slot]);
-    release_slot(slot);
-}
-
 bool sched_next_task_info(exo_task_t caller, bool privileged, int *slot, struct exo_task_info *out) {
     while (*slot >= 0 && *slot < MAX_TASKS) {
         const struct task *task = &tasks[(*slot)++];
@@ -537,8 +527,11 @@ static bool can_run(int slot, uint32_t cpu_idx) {
 }
 
 /* The task stops being this CPU's. The CPU still uses the task's trap stack until it has
- * switched, so no other CPU may take the task before sched_cpu_resumed(). */
+ * switched, so no other CPU may take the task before sched_cpu_resumed(). Every way off a
+ * CPU is this one, a task's end included, so what it had in the floating-point registers
+ * never stays there. */
 static void leave_cpu(struct task *task, uint32_t cpu_idx) {
+    if (task->uses_fpu) arch_fpu_save((uint32_t)(task - tasks));
     task->running_cpu = TASK_NO_CPU;
     task->deferred_cpu = cpu_idx;
 }
@@ -550,6 +543,8 @@ static uint64_t run_task(uint32_t cpu_idx, int slot) {
         exo_trace(EXO_TRACE_SWITCH, t->id, current_idx[cpu_idx] >= 0 ? tasks[current_idx[cpu_idx]].id : 0,
                   last_slice[cpu_idx]);
     current_idx[cpu_idx] = slot;
+    /* A task that was here all along still has its registers. */
+    if (t->uses_fpu && t->running_cpu != cpu_idx) arch_fpu_load((uint32_t)slot);
     t->running_cpu = cpu_idx;
     turn_began[cpu_idx] = tick_number;
 
@@ -711,6 +706,15 @@ uint64_t sched_yield_to(uint64_t current_frame, exo_task_t target) {
     return run_task(cpu_idx, slot);
 }
 
+bool sched_fpu_start(struct trapframe *tf) {
+    uint32_t cpu_idx = arch_cpu_id();
+    if (cpu_idx >= EXO_MAX_CPUS || current_idx[cpu_idx] < 0) return false;
+    struct task *task = &tasks[current_idx[cpu_idx]];
+    if (task->state != TASK_RUNNABLE || task->uses_fpu || !arch_fpu_start(tf)) return false;
+    task->uses_fpu = true;
+    return true;
+}
+
 static void kill_slot(int slot);
 
 /* The task in `slot` will run no more: make it a zombie and let everything that was
@@ -782,6 +786,14 @@ bool sched_kill_task(exo_task_t killer, exo_task_t target_id) {
     if (slot < 0 || sched_descends_from(killer, target_id)) return false;
     kill_slot(slot);
     /* Only now: a task and those it spawned are cleared away once all of them have ended. */
+    sched_reap_zombies();
+    return true;
+}
+
+bool sched_drop_task(exo_task_t spawner, exo_task_t id) {
+    int slot = unstarted_slot(spawner, id);
+    if (slot < 0) return false;
+    kill_slot(slot);
     sched_reap_zombies();
     return true;
 }

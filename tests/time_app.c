@@ -138,7 +138,7 @@ void _start(void) {
     /* The workers, one at a time: each takes the next number on its first lent turns. */
     exo_task_t worker[WORKERS];
     for (uint64_t i = 0; i < WORKERS; i++) {
-        worker[i] = sys_spawn_elf((const void *)SELF_IMAGE_VADDR, size, "time-worker");
+        worker[i] = self_image_spawn(size, "time-worker", EXO_OWN_IDENTITY);
         /* Room for the frame it is handed, out of this program's own. */
         if (!worker[i] || sys_allowance_give(worker[i], 4, 0) != 0 ||
             exo_cap_share(worker[i], frame, CAP_RIGHT_READ | CAP_RIGHT_WRITE) == EXO_INVALID_CAP)
@@ -184,7 +184,7 @@ void _start(void) {
     /* A task nobody gives time to: the kernel is to say so when the machine goes quiet.
      * This program stays, asleep: a task's children end with it, and the suite ends this
      * one to see that one go too. */
-    if (!sys_spawn_elf((const void *)SELF_IMAGE_VADDR, size, "time-stranded")) fail("could not start the stranded task");
+    if (!self_image_spawn(size, "time-stranded", EXO_OWN_IDENTITY)) fail("could not start the stranded task");
     sys_print("[TIME TEST] PASS\n");
     for (;;) sys_mailbox_wait(true);
 }

@@ -4,7 +4,7 @@
 #include "context.h"
 #include "entropy.h"
 
-uintptr_t __stack_chk_guard = 0x595E9FBD1B72A300ULL;
+uintptr_t __stack_chk_guard = (uintptr_t)0x595E9FBD1B72A300ULL;
 
 /* The kernel's entropy pool: 128 bits that everything random at boot is folded into, and
  * that never leave the kernel. What is handed out, to the kernel's own stack canary and

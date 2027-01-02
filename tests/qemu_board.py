@@ -2,7 +2,7 @@
 
 Which machine is said the way the Makefile is told, by ARCH in the environment: a PC
 (x86_64, the default) under qemu-system-x86_64, or the emulator's virt machine for
-RISC-V (ARCH=riscv64) or for 64-bit ARM (ARCH=aarch64). A suite takes from here the
+RISC-V (ARCH=riscv_64) or for 64-bit ARM (ARCH=arm_64). A suite takes from here the
 emulator's name, the machine's build directory, how its disk image is put together and
 the options that boot it, and adds what only that suite needs. What a suite types
 reaches the guest as key presses (the emulator's "sendkey"): a PS/2 keyboard on the PC,
@@ -16,10 +16,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import mkdisk_image  # noqa: E402  (found through the line above)
 
 ARCH = os.environ.get("ARCH", "x86_64")
-if ARCH not in ("x86_64", "riscv64", "aarch64"):
-    sys.exit(f"ARCH={ARCH}: the suites know x86_64, riscv64 and aarch64")
+if ARCH not in ("x86_64", "riscv_64", "arm_64"):
+    sys.exit(f"ARCH={ARCH}: the suites know x86_64, riscv_64 and arm_64")
 PC = ARCH == "x86_64"
-QEMU = f"qemu-system-{ARCH}"
+QEMU = "qemu-system-" + {"arm_64": "aarch64", "riscv_64": "riscv64"}.get(ARCH, ARCH)  # the emulator's own name for the CPU
 BUILD = "build" if PC else f"build/{ARCH}"
 IMAGE = f"{BUILD}/os.img"
 
@@ -55,7 +55,7 @@ def cpu_options(kvm=False, apic=True):
     if not PC:
         if kvm or not apic:
             sys.exit("--kvm and --no-apic are for the PC; a virt machine has neither")
-        return ["-machine", "virt"] + (["-cpu", "max"] if ARCH == "aarch64" else [])
+        return ["-machine", "virt"] + (["-cpu", "max"] if ARCH == "arm_64" else [])
     if kvm:
         return ["-enable-kvm", "-cpu", "host"]
     return ["-cpu", "qemu64,+rdrand" if apic else "qemu64,-apic,+rdrand"]

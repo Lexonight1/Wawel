@@ -27,11 +27,11 @@ static inline bool exo_account_present(const struct exo_account *account) {
 }
 
 /* The account in a superblock as it was read from the disk: none (and `account` all
- * zero) unless the sector is a whole EXOFS003 superblock, which is the one format that
- * has the fields and checksums them. A byte at a time: the first task is a built-in one. */
+ * zero) unless the sector is a whole superblock of a format that has the fields and
+ * checksums them, EXOFS003 or later. A byte at a time: the first task is a built-in one. */
 static inline void exo_account_from_superblock(const struct exofs_superblock *superblock,
                                                struct exo_account *account) {
-    bool valid = superblock->version == EXOFS_V3_VERSION && exofs_validate_superblock(superblock);
+    bool valid = superblock->version >= EXOFS_V3_VERSION && exofs_validate_superblock(superblock);
     for (unsigned i = 0; i < EXO_ACCOUNT_SALT_BYTES; i++) account->salt[i] = valid ? superblock->account_salt[i] : 0;
     for (unsigned i = 0; i < EXO_SHA256_BYTES; i++) account->verifier[i] = valid ? superblock->account_verifier[i] : 0;
     account->iterations = valid ? superblock->account_iterations : 0;

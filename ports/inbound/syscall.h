@@ -26,7 +26,7 @@ enum exo_syscall_num {
     SYS_CAP_DUP    = 12, /* arg0 = cap_id, arg1 = new_owner, arg2 = new_rights -> returns shared cap */
     SYS_MEM_INFO   = 13, /* -> returns free 4 KiB PMM frame count */
     SYS_DISK_READ   = 14, /* arg0 = disk_cap, arg1 = lba, arg2 = count, arg3 = user_buf */
-    SYS_SPAWN_ELF  = 15, /* arg0 = elf_buf, arg1 = elf_size, arg2 = name, arg3 = name length -> new task or 0 */
+    /* 15 was SYS_SPAWN_ELF: a program is loaded by its spawner now (SYS_TASK_CREATE). */
     /* 16 was SYS_PORT_OUT8, removed unused; the number is not reused. */
     SYS_PS         = 17, /* arg0 = inspect_cap, arg1 = out_ptr, arg2 = max -> returns count */
     SYS_CAPS       = 18, /* arg0 = inspect_cap, arg1 = out_ptr, arg2 = max -> returns count */
@@ -38,7 +38,7 @@ enum exo_syscall_num {
     SYS_CAP_RECV_FROM = 24, /* arg0 = expected cap -> cap; extra 1 = sender task */
     SYS_CAP_RECV_IDENTITY = 25, /* arg0 = expected cap -> cap; extra 1 = task, extras 2 and 3 = UID, GID */
     SYS_SET_IDENTITY = 26, /* root only: arg0 = UID, arg1 = GID -> 0 / -1 */
-    SYS_SPAWN_AS = 27, /* root only: arg0 = ELF, arg1 = size, arg2 = UID, arg3 = GID */
+    /* 27 was SYS_SPAWN_AS; SYS_TASK_CREATE takes an identity. */
     SYS_TASK_ALIVE = 28, /* arg0 = task -> 1 if active, otherwise 0 */
     SYS_IPC_SENDREC = 29, /* arg0 = endpoint, arg1 = message */
     SYS_IPC_RECEIVE = 30, /* arg0 = sender or EXO_IPC_ANY, arg1 = message */
@@ -96,11 +96,24 @@ enum exo_syscall_num {
                            0 / -1. That much of what the caller may still hold, and of the
                            tasks it may still spawn, becomes that task's (sched.h). A task is
                            spawned with room for what the kernel makes for it and no more */
+    SYS_TASK_CREATE = 63, /* arg0 = name, arg1 = name length, arg2 = UID, arg3 = GID -> a new
+                             task of the caller's, or 0. It has a stack and nothing else, and
+                             runs nothing until it is started. EXO_OWN_IDENTITY as the UID is
+                             the caller's own UID and GID; any other is root's to give */
+    /* The next three are for a task the caller created and has not started, and refuse
+     * any other: what a task's image is, its spawner decides before it runs. */
+    SYS_TASK_MAP = 64, /* arg0 = task, arg1 = the caller's frame, bound nowhere, arg2 = where in
+                          the task, arg3 = rights there -> 0 / -1. The frame is the task's own
+                          from then on, and on its count */
+    SYS_TASK_START = 65, /* arg0 = task, arg1 = entry -> 0 / -1 */
+    SYS_TASK_DROP = 66, /* arg0 = task -> 0 / -1: it is ended, never having run */
 #ifdef EXO_AHCI_PROBE_TEST
     SYS_PCI_CONFIG_READ = 40, /* arg0 = PCI cap, arg1 = BDF, arg2 = aligned offset */
     SYS_AHCI_PROBE_MMIO = 41, /* arg0 = PCI cap, arg1 = BDF -> read-only MMIO cap */
 #endif
 };
+
+#define EXO_OWN_IDENTITY UINT64_MAX /* SYS_TASK_CREATE */
 
 #define EXO_DISK_EIO (-5)
 #define EXO_TICK_HZ 100U /* Timer interrupt rate, and the unit of SYS_TICKS. */

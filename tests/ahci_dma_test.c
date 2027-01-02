@@ -8,7 +8,7 @@
 #define AHCI_STOP_TIMEOUT_US 4ULL
 #define AHCI_HANDOFF_TIMEOUT_US 4ULL
 #define AHCI_COMMAND_TIMEOUT_US 4ULL
-#include "../adapters/arch/x86_64/ahci_dma.c"
+#include "../adapters/arch/x86_common/ahci_dma.c"
 
 static volatile uint32_t registers[32];
 static struct ahci_command_header header;

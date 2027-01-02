@@ -178,18 +178,13 @@ static int request(struct virtio_blk *dev, uint32_t type, uint64_t lba, uint32_t
     return ok ? BLOCK_OK : BLOCK_ERR_IO;
 }
 
-/* As on every disk of this system: nothing outside the filesystem is ever written. */
-static bool write_allowed(uint64_t lba, uint32_t count) {
-    return lba >= EXOFS_BASE_LBA && lba < EXOFS_END_LBA && count <= EXOFS_END_LBA - lba;
-}
-
 static int virtio_blk_sync_io(void *ctx, uint64_t lba, uint32_t count, uint64_t phys_addr,
                               bool is_write) {
     struct virtio_blk *dev = ctx;
     if (!count || count > DISK_MAX_SECTORS_PER_IO || !phys_addr ||
         lba >= dev->ops.total_sectors || count > dev->ops.total_sectors - lba)
         return BLOCK_ERR_INVALID;
-    if (is_write && !write_allowed(lba, count)) return BLOCK_ERR_IO;
+    if (is_write && !block_write_allowed(lba, count)) return BLOCK_ERR_IO;
     if (dev->irq_active) return BLOCK_ERR_UNSUPPORTED;
 
     uint64_t flags = exo_spin_lock_irqsave(&dev->lock);
@@ -243,7 +238,7 @@ static int virtio_blk_submit_irq(void *ctx, struct block_irq_req *req) {
         !req->segment_count || req->segment_count > BLOCK_IRQ_MAX_SEGMENTS ||
         req->lba >= dev->ops.total_sectors || req->sector_count > dev->ops.total_sectors - req->lba)
         return BLOCK_ERR_INVALID;
-    if (req->is_write && !write_allowed(req->lba, req->sector_count)) return BLOCK_ERR_IO;
+    if (req->is_write && !block_write_allowed(req->lba, req->sector_count)) return BLOCK_ERR_IO;
     /* The pieces are frames of RAM, none crossing a page, and together the whole request.
      * The device takes them at any address and of any length. */
     uint32_t total = 0;

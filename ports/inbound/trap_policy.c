@@ -61,6 +61,10 @@ uint64_t exo_user_fault(struct trapframe *tf, const struct exo_fault *fault) {
     return sched_kill_current("Ring-3 hardware exception");
 }
 
+uint64_t exo_fpu_first_use(struct trapframe *tf, const struct exo_fault *fault) {
+    return sched_fpu_start(tf) ? (uint64_t)(uintptr_t)tf : exo_user_fault(tf, fault);
+}
+
 void exo_kernel_fault(const struct exo_fault *fault) {
     kprint("\n*** KERNEL RING-0 EXCEPTION ***\n  CPU ");
     kprint_hex(arch_cpu_id());

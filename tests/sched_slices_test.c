@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "../core/sched/sched.c"
+#include "no_fpu.h"
 
 static uint32_t this_cpu;
 static uint64_t current_space;

@@ -30,7 +30,7 @@ def main():
             with open(image, "rb") as source:
                 source.seek(137 * 512)
                 header = bytearray(source.read(512))
-            assert header[:8] == b"EXOFS003"
+            assert header[:8] == b"EXOFS004"
             stored_checksum = struct.unpack_from("<I", header, 64)[0]
             struct.pack_into("<I", header, 64, 0)
             assert stored_checksum == zlib.crc32(header), "Sharded superblock checksum mismatch"

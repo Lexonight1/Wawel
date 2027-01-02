@@ -290,10 +290,73 @@ static void test_any_order(void) {
     }
 }
 
+/* A page of a new task's image: the frame changes hands and counts, and is mapped where
+ * it was asked for with the rights it was asked for. */
+static void test_placing_a_frame(void) {
+    start();
+    assert(exo_cap_account_open(2) && exo_cap_room_give(1, 2, 2));
+    const uint64_t child_space = 20, at = 0x40000000;
+    const uint16_t code = CAP_RIGHT_READ | CAP_RIGHT_EXEC;
+    uint32_t room = exo_cap_room(1);
+    cap_id_t frame = exo_cap_mint(1, CAP_FRAME, 0, CAP_RIGHT_ALL);
+    uint64_t phys = exo_cap_lookup(1, frame, 0)->resource;
+    assert(exo_cap_room(1) == room - 1);
+
+    assert(!exo_cap_place(2, frame, 2, child_space, at, code));           /* not the caller's */
+    cap_id_t kept = exo_cap_mint(1, CAP_FRAME, 0, RW);
+    assert(!exo_cap_place(1, kept, 2, child_space, at, CAP_RIGHT_READ));  /* not its to give away */
+    cap_id_t dull = exo_cap_mint(1, CAP_FRAME, 0, CAP_RIGHT_READ | CAP_RIGHT_GRANT);
+    assert(!exo_cap_place(1, dull, 2, child_space, at, RW));              /* rights it has not */
+    cap_id_t device = exo_cap_mint(1, CAP_MMIO, 0xB8000, CAP_RIGHT_ALL);
+    assert(!exo_cap_place(1, device, 2, child_space, at, RW));            /* a device is no page of an image */
+    assert(exo_cap_bind_page(1, frame, 10, at, RW));
+    assert(!exo_cap_place(1, frame, 2, child_space, at, code));           /* the caller still has it mapped */
+    assert(exo_cap_unbind_page(1, frame));
+    assert(exo_cap_room(2) == 2 && exo_cap_room(1) == room - 4);
+    check_conserved(0);
+
+    assert(exo_cap_place(1, frame, 2, child_space, at, code));
+    assert(exo_cap_room(2) == 1 && exo_cap_room(1) == room - 3);
+    check_conserved(0);
+    const struct exo_cap *placed = exo_cap_lookup(2, frame, code);
+    assert(placed && placed->rights == code && !exo_cap_lookup(1, frame, 0)); /* not to write, nor to give on */
+    assert(placed->bound_space == child_space && placed->bound_vaddr == at);
+    assert(mmu_virt_to_phys(child_space, at) == phys);
+    assert(mmu_check_user_page(child_space, at, false) && !mmu_check_user_page(child_space, at, true));
+    assert(pages[0].flags == (MMU_MAP_USER | MMU_MAP_EXEC));
+    assert(!exo_cap_place(1, frame, 2, child_space, at + PAGE_SIZE, code));   /* it is the child's now */
+
+    /* The page cannot be mapped: the frame stays the caller's, and so does the count. */
+    for (int i = 1; i < 4; i++) pages[i].space = 99;
+    assert(!exo_cap_place(1, dull, 2, child_space, at + PAGE_SIZE, CAP_RIGHT_READ));
+    for (int i = 1; i < 4; i++) pages[i].space = 0;
+    placed = exo_cap_lookup(1, dull, CAP_RIGHT_READ | CAP_RIGHT_GRANT);
+    assert(placed && !placed->bound_space && exo_cap_room(2) == 1 && exo_cap_room(1) == room - 3);
+
+    /* One that may be written may be: and with that the child has no room for another. */
+    cap_id_t data = exo_cap_mint(1, CAP_FRAME, 0, CAP_RIGHT_ALL);
+    assert(exo_cap_place(1, data, 2, child_space, at + PAGE_SIZE, RW) && exo_cap_room(2) == 0);
+    assert(mmu_check_user_page(child_space, at + PAGE_SIZE, true));
+    assert(!exo_cap_place(1, dull, 2, child_space, at + 2 * PAGE_SIZE, CAP_RIGHT_READ));
+    assert(exo_cap_lookup(1, dull, CAP_RIGHT_READ) && exo_cap_room(1) == room - 3);
+    check_conserved(0);
+
+    /* The child lets a page go: the frame is free, and the room its own. */
+    unsigned out = frames_out;
+    assert(exo_cap_revoke(2, data) && frames_out == out - 1 && exo_cap_room(2) == 1);
+    assert(!mmu_virt_to_phys(child_space, at + PAGE_SIZE));
+    check_conserved(0);
+    exo_cap_revoke_by_owner(2);
+    exo_cap_account_close(2, 1);
+    exo_cap_revoke_by_owner(1);
+    assert(frames_out == 0);
+}
+
 int main(void) {
     test_counts();
     test_giving_room();
     test_change_of_owner();
+    test_placing_a_frame();
     test_reply_capability();
     test_pins();
     test_full_table();

@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "exo_config.h"
 
 struct boot_info;
 
@@ -18,6 +19,23 @@ enum block_status {
     BLOCK_ERR_BOOT_ID = -7,
     BLOCK_ERR_AGAIN = -8,
 };
+
+/* The disk's areas, none over another: the head of the kernel, the filesystem's tables, the
+ * rest of the kernel, the shell, the files' bytes. */
+_Static_assert(KERNEL_LBA + KERNEL_HEAD_SECTORS <= EXOFS_BASE_LBA &&
+               EXOFS_END_LBA + KERNEL_MAX_SECTORS - KERNEL_HEAD_SECTORS <= SHELL_DISK_LBA &&
+               SHELL_DISK_LBA + SHELL_DISK_SECTORS <= EXOFS_DATA_LBA, "areas of the disk overlap");
+
+static inline bool block_range_within(uint64_t lba, uint64_t count, uint64_t start, uint64_t end) {
+    return lba >= start && lba < end && count <= end - lba;
+}
+
+/* What may be written on a disk of this system, by whoever asks: the filesystem's two
+ * areas. Every disk's driver refuses the rest, and so do the calls that reach it. */
+static inline bool block_write_allowed(uint64_t lba, uint64_t count) {
+    return block_range_within(lba, count, EXOFS_BASE_LBA, EXOFS_END_LBA) ||
+           block_range_within(lba, count, EXOFS_DATA_LBA, EXOFS_DATA_END_LBA);
+}
 
 #define BLOCK_MAX_CANDIDATES 8
 #define BLOCK_IRQ_MAX_SEGMENTS 9

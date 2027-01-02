@@ -1,10 +1,11 @@
 /* For a test program that starts further copies of itself: its own ELF image, read from
- * the filesystem into memory of its own, ready for sys_spawn_elf() or sys_spawn_as(). */
+ * the filesystem into memory of its own, and started from there. */
 #ifndef _TESTS_SELF_IMAGE_H_
 #define _TESTS_SELF_IMAGE_H_
 
 #include "exo_fs.h"
 #include "exo_ns.h"
+#include "exo_spawn.h"
 
 #define SELF_IMAGE_VADDR USER_FS_BUF_VADDR
 #define SELF_IMAGE_PAGES 4
@@ -33,6 +34,13 @@ static bool self_image_load(exo_task_t ns, const char *name, uint32_t *size) {
     } while (offset < total);
     *size = total;
     return total != 0;
+}
+
+/* Another copy of this program, from what self_image_load() read, as user `uid` or the
+ * caller's own (EXO_OWN_IDENTITY). */
+static exo_task_t self_image_spawn(uint32_t size, const char *name, uint64_t uid) {
+    struct exo_image image = exo_memory_image((const void *)SELF_IMAGE_VADDR, size);
+    return exo_spawn(&image, SELF_IMAGE_VADDR + SELF_IMAGE_PAGES * ARCH_PAGE_SIZE, name, uid, 0);
 }
 
 #endif /* !_TESTS_SELF_IMAGE_H_ */

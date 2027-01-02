@@ -68,7 +68,7 @@ void cmd_write(const char *args) {
     }
     payload[tlen++] = '\n';
 
-    int status = exo_fs_rpc(fs_tid, USER_SCRATCH_VADDR, FS_OP_WRITE, filename,
+    int status = exo_fs_rpc(fs_tid, USER_SCRATCH_VADDR, FS_OP_WRITE_END, filename,
                             0, tlen, payload, NULL, 0, NULL, NULL);
     if (status == 0) {
         shell_puts("Wrote ");

@@ -3,8 +3,8 @@ kernel keeps as disks, which it offers to tasks, and what it does with one it ca
 
 Run it: python3 tests/broken_versions.py tests/broken_versions/tree_devices.py"""
 TARGET = "test-tree-devices"
-DEVICES = 'adapters/devicetree/tree_devices.c'
-STORAGE = 'adapters/devicetree/tree_storage.c'
+DEVICES = 'adapters/arch/arch_common/tree_devices.c'
+STORAGE = 'adapters/arch/arch_common/tree_storage.c'
 BROKEN = [
     # The devices for tasks.
     (DEVICES, 'a disk is offered to tasks',
@@ -39,6 +39,34 @@ BROKEN = [
     (DEVICES, 'a device of a kind the list has no name for is listed as a GPU',
      '    default:                  return EXO_DEVICE_VIRTIO_MMIO;',
      '    default:                  return EXO_DEVICE_VIRTIO_GPU;'),
+    # The serial port, and the list a task is given.
+    (DEVICES, 'a serial port that cannot interrupt is offered',
+     'if (machine_serial_port(&registers, &line) && line) {', 'if (machine_serial_port(&registers, &line)) {'),
+    (DEVICES, 'the serial port is offered again and again',
+     '        *cursor = 1;\n', ''),
+    (DEVICES, 'the serial port is not offered',
+     '    if (*cursor == 0) {', '    if (false) {'),
+    (DEVICES, 'the transport after the serial port is passed over',
+     '    unsigned looked_at = *cursor - 1;', '    unsigned looked_at = *cursor + 1;'),
+    (DEVICES, 'the same transport is looked at twice',
+     '    *cursor = looked_at + 1;', '    *cursor = looked_at;'),
+    (DEVICES, 'a serial port is listed as another kind',
+     '{machine_serial.kind, line, registers}', '{EXO_DEVICE_SERIAL_16550, line, registers}'),
+    (DEVICES, 'a port of any kind is taken',
+     'fdt_next_compatible(fdt, FDT_NONE, machine_serial.compatible, &parent)',
+     'fdt_first_child(fdt, fdt_node(fdt, "/"))'),
+    (DEVICES, 'a port that does not start a page is taken',
+     '*registers < USER_CODE_BASE && *registers % ARCH_PAGE_SIZE == 0;', '*registers < USER_CODE_BASE;'),
+    (DEVICES, 'a port the kernel has not mapped is taken',
+     'return *registers && *registers < USER_CODE_BASE && *registers % ARCH_PAGE_SIZE == 0;',
+     'return *registers && *registers % ARCH_PAGE_SIZE == 0;'),
+    (DEVICES, 'a port at address 0 is taken',
+     'return *registers && *registers < USER_CODE_BASE && *registers % ARCH_PAGE_SIZE == 0;',
+     'return *registers < USER_CODE_BASE && *registers % ARCH_PAGE_SIZE == 0;'),
+    # Not here: a "reg" of half an address. What follows it in the tree is a token from 1 to
+    # 9, so the address read would start no page and is refused for that.
+    (DEVICES, "a task's end is not told to its queues",
+     '    virtio_task_queue_task_exit(task);', '    (void)task;'),
     # Where a transport's registers may be.
     (STORAGE, "a transport's registers must start a page",
      '*registers % sizeof(uint32_t) == 0;', '*registers % ARCH_PAGE_SIZE == 0;'),

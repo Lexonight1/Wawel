@@ -95,7 +95,7 @@ void cmd_alloc(void) {
         return;
     }
 
-    volatile uint64_t *ptr = (volatile uint64_t *)vaddr;
+    volatile uint64_t *ptr = (volatile uint64_t *)(uintptr_t)vaddr;
     uint64_t before = *ptr;
     *ptr = 0xCAFEBABE12345678ULL;
     uint64_t after = *ptr;

@@ -13,12 +13,13 @@ import subprocess
 import tempfile
 import time
 from qemu_board import QEMU, cpu_options
+from mkfs_exo import parse_layout  # found through qemu_board
 
-STARTED = b"Reading shell.elf"
+STARTED = b"Starting shell.elf"
 TIMED_OUT = b"shell.elf capability ACK timed out!"
 EXPECTED_SECONDS = 5.0
 TOLERANCE = (0.97, 1.20)  # never early; late by at most what a busy host adds
-SHELL_SLOT_BYTES = 32768
+SHELL_SLOT_BYTES = parse_layout("ports/outbound/exo_config.h")["SHELL_DISK_SECTORS"] * 512
 
 
 def main():

@@ -37,19 +37,22 @@ static __attribute__((noreturn)) void fake_exit(uint64_t code);
 #include "../adapters/user/sdk/exo_fs.h"
 #include "../adapters/user/sdk/exo_fs_ring.h"
 
-static uint8_t disk[EXOFS_SECTORS * SECTOR_SIZE];
-static _Alignas(4096) uint8_t fs_buf[4 * ARCH_PAGE_SIZE];
+/* The disk from the superblock to the filesystem's end, and how much of it may be other
+ * than zero: what an image brought and what was written since. */
+static uint8_t disk[(EXOFS_DATA_END_LBA - EXOFS_BASE_LBA) * SECTOR_SIZE];
+static size_t disk_used;
 static _Alignas(4096) uint8_t pool[EXO_FS_POOL_SLOTS][ARCH_PAGE_SIZE];
 static struct user_block_req submitted[EXO_FS_POOL_SLOTS];
 static bool outstanding[EXO_FS_POOL_SLOTS];
-static bool fail_sync_write;
+static int64_t refuse_submit; /* what the kernel answers instead of taking a request */
+static bool fail_sync_write, fail_sync_read;
 static uint32_t last_sync_write_lba; /* where the worker's last blocking write went: a table's, after a write's data */
 static uint64_t power_budget = UINT64_MAX; /* sector writes left before power fails */
 static bool power_lost;
 static bool tear_on_power_loss;
 
 static uint8_t *sectors(uint64_t lba, uint32_t count) {
-    assert(lba >= EXOFS_BASE_LBA && count <= EXOFS_END_LBA - lba);
+    assert(lba >= EXOFS_BASE_LBA && count && count <= EXOFS_DATA_END_LBA - lba);
     return disk + (lba - EXOFS_BASE_LBA) * SECTOR_SIZE;
 }
 
@@ -60,8 +63,11 @@ static uint8_t *sectors(uint64_t lba, uint32_t count) {
 static bool disk_write(uint64_t lba, uint32_t count, const void *data) {
     for (uint32_t i = 0; i < count; i++) {
         if (power_lost) return false;
+        /* The kernel refuses any other (block_write_allowed()). */
+        assert((lba + i < EXOFS_END_LBA) || lba + i >= EXOFS_DATA_LBA);
         uint8_t *target = sectors(lba + i, 1);
         const uint8_t *source = (const uint8_t *)data + (size_t)i * SECTOR_SIZE;
+        if ((size_t)(target - disk) + SECTOR_SIZE > disk_used) disk_used = (size_t)(target - disk) + SECTOR_SIZE;
         if (power_budget == 0) {
             power_lost = true;
             if (tear_on_power_loss) memcpy(target, source, SECTOR_SIZE / 2);
@@ -75,6 +81,7 @@ static bool disk_write(uint64_t lba, uint32_t count, const void *data) {
 
 static int64_t fake_disk_read(cap_id_t cap, uint32_t lba, uint8_t count, void *buf) {
     (void)cap;
+    if (fail_sync_read) return EXO_DISK_EIO;
     memcpy(buf, sectors(lba, count), (size_t)count * SECTOR_SIZE);
     return 0;
 }
@@ -86,6 +93,10 @@ static int64_t fake_disk_write(cap_id_t cap, uint32_t lba, uint8_t count, const 
 static int64_t fake_block_submit(cap_id_t cap, const struct user_block_req *request) {
     (void)cap;
     assert(request->caller_tag < EXO_FS_POOL_SLOTS && !outstanding[request->caller_tag]);
+    /* As the kernel has it: up to a page, in one page. */
+    assert(request->sector_count && request->sector_count <= 8 &&
+           request->buf_vaddr % 4096 + request->sector_count * SECTOR_SIZE <= 4096);
+    if (refuse_submit) return refuse_submit;
     submitted[request->caller_tag] = *request;
     outstanding[request->caller_tag] = true;
     return 0;
@@ -100,8 +111,6 @@ static int64_t fake_print(const char *text) { (void)text; return 0; }
 static int64_t fake_alive(exo_task_t tid) { (void)tid; return 1; }
 static __attribute__((noreturn)) void fake_exit(uint64_t code) { (void)code; abort(); }
 
-#undef USER_FS_BUF_VADDR
-#define USER_FS_BUF_VADDR ((uint64_t)(uintptr_t)fs_buf)
 #undef USER_FS_POOL_VADDR
 #define USER_FS_POOL_VADDR ((uint64_t)(uintptr_t)pool)
 #define _start fs_server_test_start
@@ -111,25 +120,22 @@ static struct exo_fs_pool_channel channel;
 static struct block_cq cq;
 static struct block_cq_producer producer;
 
-/* Hand the worker one routed request, as the router would through slot `slot`. */
-static enum routed_result request(uint32_t slot, uint32_t op, const char *name,
-                                  const char *data) {
-    struct exo_fs_desc desc = {.sequence = 1, .op = op, .status = -1,
-                               .length = data ? (uint32_t)strlen(data) : 0};
+/* One routed request, as the router would put it into slot `slot`: by `uid`, with `length`
+ * bytes of `data` in the slot's page. */
+static void fill_slot(uint32_t slot, uint32_t op, const char *name, uint64_t uid, uint32_t offset,
+                      const void *data, uint32_t length) {
+    struct exo_fs_desc desc = {.sequence = 1, .op = op, .status = -1, .offset = offset, .length = length,
+                               .trusted_principal = uid, .trusted_group = uid};
     strcpy(desc.name, name);
-    if (data) memcpy(pool[slot], data, desc.length);
+    if (length) memcpy(pool[slot], data, length);
     channel.slots[slot] = desc;
-    return process_async_slot(slot);
 }
 
-/* The same request on a backend without async block I/O: the worker blocks on each write. */
-static __attribute__((unused)) bool request_sync(uint32_t slot, uint32_t op, const char *name, const char *data) {
-    struct exo_fs_desc desc = {.sequence = 1, .op = op, .status = -1,
-                               .length = data ? (uint32_t)strlen(data) : 0};
-    strcpy(desc.name, name);
-    if (data) memcpy(pool[slot], data, desc.length);
-    channel.slots[slot] = desc;
-    return process_routed_slot(slot);
+/* Hand the worker a request with a text, or none. */
+static __attribute__((unused)) enum routed_result request(uint32_t slot, uint32_t op, const char *name,
+                                                          const char *data) {
+    fill_slot(slot, op, name, 0, 0, data, data ? (uint32_t)strlen(data) : 0);
+    return process_async_slot(slot);
 }
 
 /* A freshly started worker on the disk as it is now. */
@@ -138,7 +144,7 @@ static void start_worker(void) {
     memset(submitted, 0, sizeof(submitted));
     memset(outstanding, 0, sizeof(outstanding));
     memset(&channel, 0, sizeof(channel));
-    snapshot_valid = async_write_pending = deferred_slot_valid = false;
+    directory_loaded = async_write_pending = deferred_slot_valid = false;
     async_count = 0;
     disk_cap = 1;
     resp_doorbell_cap = 2;
@@ -149,8 +155,11 @@ static void start_worker(void) {
 
 static void load_disk(const char *path) {
     FILE *image = fopen(path, "rb");
-    assert(image && fread(disk, 1, sizeof(disk), image) == sizeof(disk));
+    memset(disk, 0, sizeof(disk));
+    disk_used = image ? fread(disk, 1, sizeof(disk), image) : 0;
+    assert(disk_used == sizeof(disk) || disk_used == EXOFS_SECTORS * SECTOR_SIZE);
     fclose(image);
+    while (!disk[disk_used - 1]) disk_used--;
 }
 
 /* The disk finishes the request in `slot`; the worker then drains its completion queue. */
@@ -184,13 +193,47 @@ static __attribute__((unused)) void no_reply(void) {
     assert(exo_fs_pool_pop(&channel.replies, &replied) == EXO_FS_RING_EMPTY);
 }
 
-/* A file's size as a fresh mount would see it. */
-static __attribute__((unused)) uint32_t size_on_disk(const char *name) {
-    struct exofs_directory dir;
-    assert(read_superblock(&dir));
-    int index = find_entry(&dir, name);
-    assert(index >= 0);
-    return dir.entries[index].byte_size;
+/* The filesystem as a fresh mount finds it, whatever the worker holds in memory. */
+static struct exofs_directory on_disk;
+static bool mount_disk(void) {
+    static _Alignas(4096) uint8_t scratch[EXOFS_TABLE_MAX_BYTES];
+    return exofs_load_directory_shard(1, scratch, &on_disk, my_shard_id);
+}
+
+static __attribute__((unused)) const struct exofs_entry *file_on_disk(const char *name) {
+    for (uint32_t i = 0; i < on_disk.file_count; i++)
+        if (strcmp(on_disk.entries[i].name, name) == 0) return &on_disk.entries[i];
+    return NULL;
+}
+
+/* A file's size on the disk; -1 if it is not there. */
+static __attribute__((unused)) int64_t size_on_disk(const char *name) {
+    assert(mount_disk());
+    const struct exofs_entry *file = file_on_disk(name);
+    return file ? (int64_t)file->byte_size : -1;
+}
+
+/* A file's bytes on the disk, by following its blocks here and not with the format's own
+ * functions. `bytes` has room for the whole file. */
+static __attribute__((unused)) void read_on_disk(const struct exofs_entry *file, uint8_t *bytes) {
+    uint32_t block = (file->start_lba - EXOFS_DATA_LBA) / EXOFS_BLOCK_SECTORS;
+    for (uint32_t at = 0; at < file->byte_size; at += EXOFS_BLOCK_BYTES, block = on_disk.map[block]) {
+        uint32_t piece = file->byte_size - at < EXOFS_BLOCK_BYTES ? file->byte_size - at : EXOFS_BLOCK_BYTES;
+        memcpy(bytes + at, disk + (EXOFS_DATA_LBA - EXOFS_BASE_LBA + (size_t)block * EXOFS_BLOCK_SECTORS) * SECTOR_SIZE, piece);
+    }
+}
+
+/* What the worker keeps in memory is what the disk holds. */
+static __attribute__((unused)) void memory_is_disk(void) {
+    assert(mount_disk() && directory_loaded && on_disk.file_count == directory.file_count &&
+           on_disk.generation == directory.generation);
+    assert(memcmp(on_disk.map, directory.map, sizeof(directory.map)) == 0);
+    for (uint32_t i = 0; i < on_disk.file_count; i++) {
+        const struct exofs_entry *a = &on_disk.entries[i], *b = &directory.entries[i];
+        assert(strcmp(a->name, b->name) == 0 && a->start_lba == b->start_lba && a->byte_size == b->byte_size &&
+               a->sector_count == b->sector_count && a->owner_principal == b->owner_principal &&
+               a->group_principal == b->group_principal && a->mode == b->mode);
+    }
 }
 
 #endif

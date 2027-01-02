@@ -1,4 +1,4 @@
-/* Host test of the PC's ACPI table reader (adapters/arch/x86_64/acpi.c): which MADT a root
+/* Host test of the PC's ACPI table reader (adapters/arch/x86_common/acpi.c): which MADT a root
  * pointer leads to. The tables are built in a buffer that stands for physical memory,
  * every one at an odd address, as firmware may put them: run under the sanitizers
  * (make test-acpi SANITIZE=1) a field or an entry read as an aligned number is an error.

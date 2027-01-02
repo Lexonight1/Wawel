@@ -96,6 +96,13 @@ uint64_t exo_cap_time_slice_changes(void);
 bool exo_cap_bind_page(exo_task_t caller, cap_id_t id, uint64_t target_space,
                        uint64_t vaddr, uint16_t map_rights);
 bool exo_cap_unbind_page(exo_task_t caller, cap_id_t id);
+/* A page of a new task's image: the caller's frame, which it has mapped nowhere, becomes
+ * `child`'s, mapped at `vaddr` of its address space, with `map_rights` and no more. It is
+ * on the child's count from then on and off the caller's. All of it or nothing: false if
+ * the caller may not give the frame away or has not those rights, if the child has no
+ * room, or if something is mapped there. */
+bool exo_cap_place(exo_task_t caller, cap_id_t id, exo_task_t child, uint64_t child_space,
+                   uint64_t vaddr, uint16_t map_rights);
 bool exo_cap_grant(exo_task_t caller, cap_id_t id, exo_task_t new_owner, uint16_t new_rights);
 bool exo_cap_revoke(exo_task_t caller, cap_id_t id);
 cap_id_t exo_cap_dup(exo_task_t caller, cap_id_t id, exo_task_t new_owner, uint16_t new_rights);

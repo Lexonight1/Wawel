@@ -13,7 +13,7 @@
 #define VIRTIO_RESET_US 4ULL
 #include "../adapters/virtio/virtio_blk.c"
 
-enum { DISK_SECTORS = EXOFS_END_LBA + 16 };
+enum { DISK_SECTORS = EXOFS_DATA_LBA + 16 }; /* the beginning of the second area too */
 
 /* The device. */
 static struct virtio_device {
@@ -303,6 +303,24 @@ static void test_probe(void) {
     assert(untouched.last_used == 77); /* a failed probe leaves the caller's structure alone */
 }
 
+/* Which writes a disk takes, on every machine and by every driver (block.h): those that lie
+ * whole in one of the filesystem's two areas. Said here sector by sector. */
+static void test_where_writes_may_go(void) {
+    static bool open[EXOFS_DATA_END_LBA + 64];
+    for (uint32_t lba = 137; lba < 393; lba++) open[lba] = true;
+    for (uint32_t lba = 2048; lba < 2048 + 32768; lba++) open[lba] = true;
+    for (uint32_t lba = 0; lba < EXOFS_DATA_END_LBA; lba++) {
+        bool whole = true;
+        for (uint32_t count = 1; count <= 40; count++) {
+            whole = whole && open[lba + count - 1];
+            assert(block_write_allowed(lba, count) == whole);
+        }
+    }
+    assert(!block_write_allowed(137, 2048) && !block_write_allowed(137, UINT64_MAX) &&
+           !block_write_allowed(2048, UINT64_MAX - 2047) && !block_write_allowed(UINT64_MAX, 1) &&
+           !block_write_allowed((1ULL << 32) + 137, 1) && !block_write_allowed((1ULL << 32) + 2048, 1));
+}
+
 static void test_reads_and_writes(void) {
     struct virtio_blk dev;
     static _Alignas(4096) uint8_t buffer[DISK_MAX_SECTORS_PER_IO * SECTOR_SIZE];
@@ -343,7 +361,10 @@ static void test_reads_and_writes(void) {
     assert(io(&dev, EXOFS_BASE_LBA - 1, 1, buffer, true) == BLOCK_ERR_IO);
     assert(io(&dev, EXOFS_END_LBA - 1, 2, buffer, true) == BLOCK_ERR_IO);
     assert(io(&dev, EXOFS_END_LBA, 1, buffer, true) == BLOCK_ERR_IO);
+    assert(io(&dev, EXOFS_DATA_LBA - 1, 1, buffer, true) == BLOCK_ERR_IO);
+    assert(io(&dev, EXOFS_DATA_LBA - 1, 2, buffer, true) == BLOCK_ERR_IO);
     assert(device.requests == before);
+    assert(io(&dev, EXOFS_DATA_LBA, 8, buffer, true) == BLOCK_OK && device.requests > before);
     release(&dev);
 
     /* A disk without a cache gets no flush; a read-only one refuses the write. */
@@ -630,6 +651,7 @@ static void test_irq_writes(void) {
     unsigned before = device.requests;
     assert(submit(&dev, 5, true, EXOFS_BASE_LBA - 1) == BLOCK_ERR_IO);
     assert(submit(&dev, 5, true, EXOFS_END_LBA) == BLOCK_ERR_IO);
+    assert(submit(&dev, 5, true, EXOFS_DATA_LBA - 1) == BLOCK_ERR_IO);
     spread(request_n(5, true, EXOFS_END_LBA - 1), pages[0], 2);
     assert(dev.ops.submit_irq(&dev, &requests[5]) == BLOCK_ERR_IO);
     assert(device.requests == before && !results[5].completed);
@@ -850,6 +872,7 @@ static void test_irq_device_failures(void) {
 
 int main(void) {
     test_probe();
+    test_where_writes_may_go();
     test_reads_and_writes();
     test_device_faults();
     test_enable();

@@ -5,57 +5,65 @@
 #include "exo_config.h"
 #include "exofs/exofs.h"
 
-_Static_assert((1 + EXOFS_INODE_SECTORS) * SECTOR_SIZE <= ARCH_PAGE_SIZE,
-               "an ExoFS table copy exceeds one frame");
-
 #define FS_OP_LS    1
 #define FS_OP_READ  2
 #define FS_OP_TOUCH 3
+/* Put bytes at an offset, which is at most the file's size: nothing is ever left unwritten
+ * between. One request writes within one block of the file and is cut short at its end, so
+ * the answer's size says how much was written; the file is then either all as it was or
+ * all as asked, whatever happens to the machine. A file that is not there is made. */
 #define FS_OP_WRITE 4
 #define FS_OP_RM    5
 #define FS_OP_ATTACH_ROUTER 6
 #define FS_OP_AUTHORIZE_ROUTER 7
+/* The same, and the file ends behind those bytes: with offset 0 they replace the file,
+ * with no bytes at all it is cut to `offset`. */
+#define FS_OP_WRITE_END 8
 #define FS_ERR_ACCESS (-13)
 #define FS_ERR_READONLY (-30)
 #define FS_ERR_PIPE (-32)
 
 #define FS_MAX_CHUNK 3584  /* 7 sectors per 4 KiB RPC frame (leaves 512 B for header) */
 
-/* Read the live table copy of a v3 shard into `scratch` (header sector, then inodes)
+static inline bool exo_fs_op_writes(uint32_t op) { return op == FS_OP_WRITE || op == FS_OP_WRITE_END; }
+
+/* Read the live table copy of a shard into `scratch` (header sector, then its table)
  * and return its generation: the valid copy with the highest one. False if neither
  * copy is valid. */
 static inline bool exofs_load_table(cap_id_t disk, void *scratch,
                                     const struct exofs_shard_bounds *bounds, uint32_t shard,
                                     uint64_t *generation) {
-    uint32_t inode_sectors = (uint32_t)bounds->inode_lba_count;
-    uint8_t copy_sectors = (uint8_t)(1 + inode_sectors);
+    uint32_t table_sectors = (uint32_t)bounds->table_sectors;
+    uint8_t copy_sectors = (uint8_t)(1 + table_sectors);
     uint32_t live = EXOFS_TABLE_COPIES;
     *generation = 0;
     for (uint32_t copy = 0; copy < EXOFS_TABLE_COPIES; copy++) {
         if (sys_disk_read(disk, (uint32_t)bounds->copy_lba[copy], copy_sectors, scratch) != 0)
             return false;
         const struct exofs_table_header *header = (const struct exofs_table_header *)scratch;
-        if (exofs_table_valid(scratch, shard, inode_sectors) && header->generation > *generation) {
+        if (exofs_table_valid(scratch, shard, table_sectors) && header->generation > *generation) {
             *generation = header->generation;
             live = copy;
         }
     }
     if (live == EXOFS_TABLE_COPIES) return false;
-    /* The scratch frame holds the last copy read; fetch the live one again if it differs. */
+    /* The scratch memory holds the last copy read; fetch the live one again if it differs. */
     return live == EXOFS_TABLE_COPIES - 1 ||
            sys_disk_read(disk, (uint32_t)bounds->copy_lba[live], copy_sectors, scratch) == 0;
 }
 
-/* scratch_vaddr must already have a writable frame bound to it. */
-static inline bool exofs_load_directory_shard(cap_id_t disk, uint64_t scratch_vaddr,
+/* Load the tables of one shard, or of all (EXOFS_ALL_SHARDS). `scratch` is
+ * EXOFS_TABLE_MAX_BYTES of the caller's, aligned to a page. False, and a directory not to
+ * be used, if the disk cannot be read or what it holds is not a whole filesystem. */
+static inline bool exofs_load_directory_shard(cap_id_t disk, void *scratch,
                                                struct exofs_directory *dir, uint32_t shard) {
-    void *scratch = (void *)scratch_vaddr;
     exo_memset(dir, 0, sizeof(*dir));
     if (sys_disk_read(disk, EXOFS_BASE_LBA, 1, scratch) != 0) return false;
     const struct exofs_v1_superblock *v1 = (const struct exofs_v1_superblock *)scratch;
     if (exofs_magic_is(v1->magic, "EXOFS1\0")) {
         if (shard != EXOFS_ALL_SHARDS && shard != 0) return false;
         if (!exofs_validate_v1_superblock(v1)) return false;
+        dir->version = 1;
         dir->readonly = true;
         dir->shard_count = 1;
         for (uint32_t i = 0; i < v1->file_count; i++) {
@@ -67,10 +75,10 @@ static inline bool exofs_load_directory_shard(cap_id_t disk, uint64_t scratch_va
     if (!exofs_validate_superblock(&sb)) return false;
     uint32_t count = exofs_effective_shards(&sb);
     if (shard != EXOFS_ALL_SHARDS && shard >= count) return false;
+    dir->version = sb.version;
     dir->shard_count = count;
     dir->shard_id = shard;
-    /* Only v3 commits a table atomically, so only v3 is writable. */
-    dir->readonly = sb.version != EXOFS_V3_VERSION;
+    dir->readonly = sb.version != EXOFS_V4_VERSION; /* the one format that is written */
 
     uint32_t first = shard == EXOFS_ALL_SHARDS ? 0 : shard;
     uint32_t last = shard == EXOFS_ALL_SHARDS ? count - 1 : shard;
@@ -78,7 +86,7 @@ static inline bool exofs_load_directory_shard(cap_id_t disk, uint64_t scratch_va
         struct exofs_shard_bounds bounds;
         if (!exofs_compute_shard_bounds(&sb, s, &bounds)) return false;
         const struct exofs_inode *inodes = (const struct exofs_inode *)scratch;
-        if (sb.version == EXOFS_V3_VERSION) {
+        if (sb.version >= EXOFS_V3_VERSION) {
             uint64_t generation;
             if (!exofs_load_table(disk, scratch, &bounds, s, &generation)) return false;
             inodes = (const struct exofs_inode *)((const uint8_t *)scratch + SECTOR_SIZE);
@@ -88,16 +96,21 @@ static inline bool exofs_load_directory_shard(cap_id_t disk, uint64_t scratch_va
             return false;
         }
         if (shard != EXOFS_ALL_SHARDS) dir->bounds = bounds;
+        uint32_t first_file = dir->file_count;
         for (uint32_t i = 0; i < bounds.inode_idx_count; i++) {
             if (!exofs_add_inode(dir, &inodes[i], bounds.inode_idx_start + i, &sb)) return false;
         }
+        if (sb.version != EXOFS_V4_VERSION) continue;
+        uint32_t block = exofs_lba_block(bounds.data_lba_start), end = exofs_lba_block(bounds.data_lba_end);
+        exo_memcpy(&dir->map[block], (const uint8_t *)scratch + (1 + bounds.inode_lba_count) * SECTOR_SIZE,
+                   (end - block) * sizeof(dir->map[0]));
+        if (!exofs_check_map(dir, first_file, block, end)) return false;
     }
     return true;
 }
 
-static inline bool exofs_load_directory(cap_id_t disk, uint64_t scratch_vaddr,
-                                         struct exofs_directory *dir) {
-    return exofs_load_directory_shard(disk, scratch_vaddr, dir, EXOFS_ALL_SHARDS);
+static inline bool exofs_load_directory(cap_id_t disk, void *scratch, struct exofs_directory *dir) {
+    return exofs_load_directory_shard(disk, scratch, dir, EXOFS_ALL_SHARDS);
 }
 
 struct exo_fs_dir_entry {
@@ -105,15 +118,16 @@ struct exo_fs_dir_entry {
     uint32_t start_lba;
     uint32_t byte_size;
 };
+_Static_assert(EXOFS_MAX_FILES * sizeof(struct exo_fs_dir_entry) <= FS_MAX_CHUNK, "a listing does not fit a message");
 
 struct exo_fs_msg {
     cap_id_t reply_cap;
     uint64_t seq;
     uint32_t op;
     int32_t  status;      /* 0 = OK, < 0 = error */
-    uint32_t offset;      /* Byte offset for FS_OP_READ */
-    uint32_t size;        /* Bytes read/written, or entry count for FS_OP_LS */
-    uint32_t total_size;  /* Total file byte_size returned by FS_OP_READ */
+    uint32_t offset;      /* Byte offset to read or write at */
+    uint32_t size;        /* Bytes to write; bytes read or written, which may be fewer */
+    uint32_t total_size;  /* The file's size, after a read or a write */
     uint64_t trusted_principal;
     uint64_t trusted_group;
     cap_id_t ring_cap;    /* FS_OP_ATTACH_ROUTER: the shared ring the router is sending */
@@ -162,7 +176,7 @@ static inline int exo_fs_rpc(exo_task_t fs_tid, uint64_t scratch_vaddr,
         return -1;
     }
 
-    struct exo_fs_msg *pkt = (struct exo_fs_msg *)scratch_vaddr;
+    struct exo_fs_msg *pkt = (struct exo_fs_msg *)(uintptr_t)scratch_vaddr;
     exo_memset(pkt, 0, sizeof(struct exo_fs_msg) - FS_MAX_CHUNK);
     pkt->reply_cap = reply_cap;
     pkt->seq       = 1;
