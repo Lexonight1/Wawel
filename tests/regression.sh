@@ -5,7 +5,11 @@
 # RISC-V machine's suite and the PC's suites again on that machine, the same for the ARM
 # machine, and three boot loops (460 boots). About 48 minutes, 15 of them the broken copies.
 #
-#   tests/regression.sh [log-directory]        (default: build/regression)
+#   tests/regression.sh [log-directory] [part ...]   (default: build/regression, every part)
+#
+# The parts are host, broken, riscv, pc, arm, boots and final, and they need nothing of
+# one another but the tree they run in: in a copy of the tree each (git worktree), they
+# can run at the same time. LISTS='[a-e]*' gives the part broken those lists only.
 #
 # One PASS or FAIL line per step, a summary, and a non-zero exit status if anything
 # failed. Each step's output is in <log-directory>/<step>.log. Run it at a milestone;
@@ -17,8 +21,13 @@ set -u
 cd "$(dirname "$0")/.."
 
 # An option is not a log directory: print the text above and run nothing.
-case "${1:-}" in -*) sed -n '2,15p' "$0"; exit 2 ;; esac
+case "${1:-}" in -*) sed -n '2,19p' "$0"; exit 2 ;; esac
 LOGS=${1:-build/regression}
+[ $# -eq 0 ] || shift
+PARTS=${*:-host broken riscv pc arm boots final}
+for part in $PARTS; do
+    case $part in host|broken|riscv|pc|arm|boots|final) ;; *) echo "no such part: $part"; exit 2 ;; esac
+done
 mkdir -p "$LOGS" || exit 2
 ROUTER="python3 tests/fs_router_qemu.py"
 steps=0
@@ -53,6 +62,7 @@ build() {
     fi
 }
 
+part_host() {
 echo "## host tests"
 build
 for target in $(grep -o '^test-[a-z0-9-]*' Makefile); do
@@ -65,11 +75,11 @@ for target in $(awk -F: '/^test-[a-z0-9-]*:/ {t=$1} /^\t.*call host_test/ {print
     run "san-${target#test-}" make -j1 "$target" SANITIZE=1
 done
 
-# The same as programs of 32 bits, the width of a 32-bit machine; not the one that tests
+# The same as programs of 32 bits, the width of a 32-bit machine; not the ones that test
 # the code of the 64-bit PC itself. The host needs the 32-bit C library.
 echo "## host tests in 32 bits"
 for target in $(awk -F: '/^test-[a-z0-9-]*:/ {t=$1} /^\t.*call host_test/ {print t}' Makefile | uniq); do
-    [ "$target" = test-x86-fpu ] || run "b32-${target#test-}" make -j1 "$target" BITS=32
+    [[ $target = test-x86-* ]] || run "b32-${target#test-}" make -j1 "$target" BITS=32
 done
 
 # A report here is a fault in the kernel's code or in the fuzz target, never a flake:
@@ -80,17 +90,18 @@ for target in $(grep -o '^fuzz-[a-z0-9-]*' Makefile); do
 done
 run "fuzz-spawn-32" make -j1 fuzz-spawn BITS=32
 
+}
+
+part_broken() {
 # Each host test against broken copies of the code it tests (tests/broken_versions.py):
 # a list goes out of date without a word when the code moves under it, or when a later
 # change takes away what a test's case stood on, and only running it again shows that.
 echo "## the tests against broken versions of their code"
-for list in tests/broken_versions/*.py; do
+for list in tests/broken_versions/${LISTS:-*}.py; do
     STEP_SECONDS=900 run "broken-$(basename "$list" .py)" python3 tests/broken_versions.py "$list"
 done
 
-# The RISC-V kernel is built in a directory of its own and does not disturb the PC's.
-echo "## RISC-V"
-run riscv_boot       python3 tests/riscv_boot_qemu.py
+}
 
 # The suites below, on another machine: ARCH names the machine to them as it does to make
 # (tests/qemu_board.py). All under TCG: this host cannot run such a guest under KVM.
@@ -114,6 +125,12 @@ rv() { on riscv_64 "$@"; }
 rv_build() { build_for riscv_64 "${1:-}"; }
 arm() { on arm_64 "$@"; }
 arm_build() { build_for arm_64 "${1:-}"; }
+
+part_riscv() {
+# The RISC-V kernel is built in a directory of its own and does not disturb the PC's.
+echo "## RISC-V"
+rv_build
+run riscv_boot       python3 tests/riscv_boot_qemu.py
 echo "## the suites on RISC-V"
 rv rv_router_1       $ROUTER --cpus 1 --normal-build
 rv rv_router_4       $ROUTER --cpus 4 --normal-build
@@ -171,7 +188,10 @@ rv rv_restart_4      python3 tests/driver_restart_qemu.py --cpus 4
 rv_build -DEXO_DRIVER_RESTART_TEST=2
 rv rv_restart_left   python3 tests/driver_restart_qemu.py --cpus 4
 rv_build
+}
 
+part_pc() {
+echo "## the PC"
 build
 run idle_kvm_ahci    python3 tests/idle_qemu.py --cpus 4 --kvm --ahci --max-wakeups 5
 run idle_kvm_ide     python3 tests/idle_qemu.py --cpus 4 --kvm --max-wakeups 5
@@ -264,10 +284,14 @@ run restart_left     python3 tests/driver_restart_qemu.py --cpus 4 --kvm
 build -DEXO_NO_DISPLAY_TEST
 run no_display_kvm   $ROUTER --cpus 4 --normal-build --no-display --ahci --ahci-irq --kvm
 run no_display_tcg   $ROUTER --cpus 1 --no-apic --normal-build --no-display
+build
+}
 
+part_arm() {
 # The ARM system, in a build directory of its own too: its own suite, then the PC's suites
 # on it as on the RISC-V machine, typed on a virtio keyboard with the display attached.
 echo "## ARM"
+arm_build
 run arm64_boot     python3 tests/arm64_boot_qemu.py
 echo "## the suites on ARM"
 arm arm_router_1     $ROUTER --cpus 1 --normal-build
@@ -318,13 +342,21 @@ arm arm_restart_4    python3 tests/driver_restart_qemu.py --cpus 4
 arm_build -DEXO_DRIVER_RESTART_TEST=2
 arm arm_restart_left python3 tests/driver_restart_qemu.py --cpus 4
 arm_build
+}
 
+part_boots() {
 echo "## boot loops"
 run boots_ahci_kvm   python3 tests/boot_loop_qemu.py 300 --ahci --ahci-irq --kvm
 run boots_ide_kvm    python3 tests/boot_loop_qemu.py 100 --kvm
 run boots_ahci_tcg   python3 tests/boot_loop_qemu.py 60 --ahci --ahci-irq
-
 build
+}
+
+part_final() {
+echo "## the normal build"
+build
+rv_build
+arm_build
 # A normal kernel has nothing of the flight recorder in it: not a function, not a byte of
 # its ring. A hook that was not compiled out would show here as a symbol.
 if readelf -sW build/kernel.elf build/riscv_64/kernel.elf build/arm_64/kernel.elf | grep -q 'exo_trace\| ring$'; then
@@ -337,6 +369,10 @@ if grep -q -- '-DEXO_' build/.cflags build/riscv_64/.cflags build/arm_64/.cflags
 else
     report PASS 0 normal_build "restored, no test flag in any of the three build directories"
 fi
+
+}
+
+for part in $PARTS; do "part_$part"; done
 
 echo "## $((steps - failed)) of $steps steps passed; logs in $LOGS"
 [ "$failed" -eq 0 ]

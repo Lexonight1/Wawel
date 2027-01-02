@@ -11,7 +11,10 @@ uint64_t arch_init_user_context(uint64_t kstack_top, uint64_t entry_vaddr, uint6
     tf->rip    = entry_vaddr;
     tf->cs     = USER_CS;
     tf->rflags = 0x202; /* IF=1 (interrupts enabled in Ring 3) */
-    tf->rsp    = user_stack_top;
+    /* The entry is a C function and is entered as if called: its return address is at the
+     * stack pointer, 8 bytes below a multiple of 16. A function that aligns its stack
+     * copies that address, and with nothing there it read past the top of the page. */
+    tf->rsp    = user_stack_top - sizeof(uint64_t);
     tf->ss     = USER_DS;
     return tf_addr;
 }

@@ -180,6 +180,9 @@ def main():
             def wait_for(needle, start=0, timeout=30):
                 deadline = time.monotonic() + timeout
                 while needle not in output[start:]:
+                    # A test program that has failed says why, and nothing follows it.
+                    if verdict := re.search(rb"\[[A-Z ]+ TEST\] FAIL[^\n]*\n", output[start:]):
+                        raise RuntimeError(f"The test program failed: {verdict[0].decode().strip()}")
                     remaining = deadline - time.monotonic()
                     if remaining <= 0 or process.poll() is not None:
                         raise RuntimeError(f"Timed out waiting for {needle!r}")
@@ -486,11 +489,13 @@ def main():
                 print(f"A program that takes all it can leaves the rest alone ({args.cpus} CPU(s))")
                 return
             if args.fpu_test:
-                run_program("fpu.elf", b"[FPU TEST] PASS", timeout=120)
+                start = run_program("fpu.elf", b"[FPU TEST] PASS", timeout=120)
+                print_tagged(start, b"[FPU TEST]")
                 return
             if args.large_test:
                 for _ in range(2):
-                    run_program("large.elf", b"[LARGE TEST] PASS", timeout=180)
+                    start = run_program("large.elf", b" a file of 200001 bytes", timeout=180)
+                    print_tagged(start, b"[LARGE TEST]")
                 return
             if args.time_test:
                 # time.elf runs three copies of itself on turns it lends them, 3:2:1, and

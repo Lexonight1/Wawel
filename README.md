@@ -25,7 +25,7 @@ make ARCH=arm_64 run    # ARM, on this terminal
 
 Type `help` at the `exo>` prompt. On a machine with a display, F11 shows the sign-in console (the password of an image the build makes is `wawel`), F12 then shows the kernel's console log, and F10 goes back to the shell. What you need installed is under [Building & Running](#building--running).
 
-Wawel is source-available, not open source: it may be read and run for a noncommercial purpose, and not passed on or changed, without a licence from its author. See [Licence](#licence). It runs under QEMU only and is not in production use. The version of 2027-01-02 has passed its tests on the host and has not been booted yet: the emulator's test suites were last run on the version of 2026-12-30. Bug reports are welcome; patches are not accepted for now ([CONTRIBUTING.md](CONTRIBUTING.md)), and a security hole is reported privately ([SECURITY.md](SECURITY.md)).
+Wawel is source-available, not open source: it may be read and run for a noncommercial purpose, and not passed on or changed, without a licence from its author. See [Licence](#licence). It runs under QEMU only and is not in production use. Bug reports are welcome; patches are not accepted for now ([CONTRIBUTING.md](CONTRIBUTING.md)), and a security hole is reported privately ([SECURITY.md](SECURITY.md)).
 
 The rest of this file is reference: how the source is laid out, the design's main points, the memory and disk layout, the system calls, the ports, the shell's commands and the AHCI driver. The rules the code is built to, each with its reason, its date and the test that holds it, and what is known not to work yet, are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
